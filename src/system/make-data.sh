@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# 制作 iPadOS 数据卷的起始镜像。在 Windows 的 Git Bash 里运行。
+#   make-data.sh [大小]      例如 8g，默认 8g；镜像是稀疏文件，实际只占几 MB
+# 格式化 APFS 需要 macOS，由 MacBook 完成：只用一个临时目录，结束或中断时卸载并删除，结果直接经 SSH 传回。
+# 环境变量：PAD_SSH 为 MacBook 的 SSH 主机名，DATA 为 WSL 里的工作目录
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+export MSYS_NO_PATHCONV=1
+
+SIZE=${1:-8g}
+MAC=${PAD_SSH:-t870-mac}
+DATA=${DATA:-\$HOME/unixnu/data}
+SYSTEM=${SYSTEM:-\$HOME/unixnu/boot/system.img}
+[[ $SIZE =~ ^[0-9]+g$ ]] || { echo "大小的写法是 8g"; exit 2; }
+linux() { wsl -d Ubuntu-26.04 -- bash -c "$1"; }
+
+# 在 MacBook 上执行：标准输入是 tar，标准输出是 gzip 压缩的镜像
+read -r -d '' ON_MAC <<'M' || true
+set -euo pipefail
+work=$(mktemp -d "${TMPDIR:-/tmp}/t870-data.XXXXXX") device=
+clean() {
+  cd /
+  if [ -n "$device" ]; then hdiutil detach "$device" -force > /dev/null 2>&1 || true; fi
+  rm -rf "$work"
+}
+trap clean EXIT
+trap "exit 1" HUP INT TERM PIPE
+attach() {
+  hdiutil attach -imagekey diskimage-class=CRawDiskImage -nobrowse "$@" "$work/data.img" > "$work/attached"
+  device=$(awk "NR == 1 { print \$1 }" "$work/attached")
+}
+cat > "$work/var.tar"
+mkfile -n SIZE "$work/data.img"
+attach -nomount
+newfs_apfs -e -v Data "$device" >&2
+hdiutil detach "$device" > /dev/null; device=
+mkdir "$work/volume"
+attach -owners off -mountpoint "$work/volume"
+COPYFILE_DISABLE=1 tar -xpf "$work/var.tar" -C "$work/volume"
+rm -rf "$work/volume/.fseventsd" "$work/volume/.Trashes" "$work/volume/.Spotlight-V100"
+sync
+hdiutil detach "$device" > /dev/null; device=
+gzip -1 < "$work/data.img"
+M
+ON_MAC=${ON_MAC//SIZE/$SIZE}
+images() { ssh -o BatchMode=yes "$MAC" 'hdiutil info | grep -c "^image-path"; ls "$TMPDIR" | grep -c "^t870-data" || true' 2> /dev/null | tr '\n' ' '; }
+
+before=$(images)
+linux "mkdir -p $DATA && python3 src/system/make-data.py pack $SYSTEM $DATA/data.tar"
+linux "cat $DATA/data.tar" | ssh -o BatchMode=yes "$MAC" "bash -c '$ON_MAC'" | linux "cat > $DATA/data.img.gz"
+after=$(images)
+# 前一个数是挂载的映像个数，后一个是临时目录个数
+[ "$before" = "$after" ] && [[ $after = *" 0 " ]] || { echo "MacBook 上可能有残留：之前 $before，之后 $after"; exit 1; }
+echo "MacBook 上没有残留"
+linux "set -e; cd $DATA; rm -f data.new; gzip -dc data.img.gz | dd of=data.new bs=1M iflag=fullblock conv=sparse status=none; rm data.img.gz
+cd - > /dev/null; python3 src/system/make-data.py finish $DATA/data.tar $DATA/data.new; mv $DATA/data.new $DATA/data.img
+ls -ls $DATA/data.img | cut -d' ' -f1,6-; sha256sum $DATA/data.img | cut -c1-16"
