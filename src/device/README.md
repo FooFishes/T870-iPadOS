@@ -12,6 +12,7 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `package/Gts7lUfs` | UFS 存储驱动；只有 `ipados-data` 分区可写，系统卷逐块校验 |
 | `package/Gts7lDisplay` | 把引导程序点亮的帧缓冲交给上游组件 `GopFramebuffer`，iPadOS 的画面由 CPU 复制到屏幕 |
 | `package/Gts7lTouch` | 触摸屏驱动：经 I2C 读取 NT36523 的触点，作为标准触摸屏交给系统；边缘手势的标记也在这里补上 |
+| `package/Gts7lGpu` | Adreno 650 驱动：供电、GMU、GPU 的 SMMU、命令处理器、中断。内存管理、进程隔离和用户接口用上游的 `drivers/Adreno740`，命令环和 SMMU 上下文是自己写的。硬件之外的计算是纯 C，在 `tests/` 里有电脑上的测试 |
 | `package/Common` | 各驱动共用的寄存器访问函数 |
 | `scripts/` | 编译上面各部分，并对照内核缓存核对苹果驱动的布局 |
 
@@ -27,7 +28,14 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `gts7l-top=N` | 每 N 秒报告占用 CPU 最多的进程 |
 | `gts7l-cpufreq=N` | 1 记录 CPU 频率表和实测频率；2 另外切到最高频 |
 | `gts7l-touch=N` | 1 启用触摸屏；2 不碰硬件，只向系统登记设备，供模拟器测试 |
+| `gts7l-gpu=N` | GPU 启动到第几步：1 读命令数据库，3 供电，4 GMU 时钟，5 GMU 固件，6 图形核心供电，7 命令处理器，8 退出安全模式并写内存，9 接上中断并登记 GPU 服务，10 登记 iPadOS 的 Metal 能找到的加速器；0 关闭 |
 | `gts7l-touch-demo=N` | 从第 N 秒起，每 10 秒自动上滑、左滑、点按一次；0 关闭 |
+
+## GPU 固件
+
+GPU 需要三个固件：`a650_gmu.bin`、`a650_sqe.fw`、`a650_zap`。它们取自平板自己的分区备份，放在 `t870/firmware/gpu`，编译时由 `scripts/build-gts7l-gpu.py` 装进内核。仓库里没有这些文件；缺少时照样能编译，驱动会在用到它们之前停下。
+
+GMU 运行过之后再重启，ramoops 里的内核日志会丢失（原因未查明，先停 GMU 也一样）。这时从数据卷取系统日志，里面也有内核的输出。
 
 ## 内存布局
 

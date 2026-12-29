@@ -59,9 +59,12 @@ static int haltRestart (unsigned int type)
   return -1;
 }
 
+extern "C" void gts7l_gpu_stop (void);  // package/Gts7lGpu
+
 static void autoReset (thread_call_param_t, thread_call_param_t)
 {
   IOLog ("Gts7lPlatform: autoreset\n");
+  gts7l_gpu_stop ();
   haltRestart (kPERestartCPU);
 }
 
@@ -175,6 +178,7 @@ extern "C" void gts7l_top_start (void);  // SyscallTrace.cpp
 extern "C" void gts7l_cpufreq_start (void);  // CpuFrequency.cpp
 extern "C" void gts7l_ufs_start (void);  // package/Gts7lUfs
 extern "C" void gts7l_touch_start (void);  // package/Gts7lTouch
+extern "C" void gts7l_gpu_start (void);  // package/Gts7lGpu
 
 extern "C" void gts7l_platform_start (void)
 {
@@ -214,4 +218,5 @@ extern "C" void gts7l_platform_start (void)
 
   gts7l_ufs_start ();
   gts7l_touch_start ();
+  gts7l_gpu_start ();
 }

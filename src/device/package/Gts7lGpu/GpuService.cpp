@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: MIT
+#include "GpuService.h"
+#include "GpuCore.h"
+#include "GpuStreams.h"
+#include "NativeAdrenoABI.h"
+#include "NativeAdrenoGpuContext.h"
+#include "NativeAdrenoRing.h"
+#include "NativeAdrenoSubmit.h"
+#include "NativeAdrenoTimer.h"
+#include <kern/clock.h>
+
+#define LOG(format, ...) IOLog("Gts7lGpu: " format "\n", ##__VA_ARGS__)
+
+extern "C" {
+IOReturn native_adreno_publish(NativeAdrenoVm *, NativeAdrenoSubmit *, NativeAdrenoRing *, const NativeAdrenoRingClock *, const NativeAdrenoTimer *,
+                               const NativeAdrenoAbiDeviceInfo *, uint32_t input_bits, uint32_t output_bits);
+IOService *native_adreno_accelerator_allocate(void);
+unsigned native_adreno_accelerator_instance_size(void);
+IOService *native_adreno_published_service(void);
+OSReturn OSKextLoadKextWithIdentifier(const char *);
+void native_adreno_gpu_interrupt(uint32_t status);
+IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
+extern volatile uint64_t native_adreno_fence_wake[8];
+extern volatile uint32_t native_adreno_cp_aperture[4], native_adreno_cp_check[6], native_adreno_table_switches[8];
+}
+
+namespace {
+// 上下文 0 归图形核心（固件切换页表时按这个约定），1 归 GMU
+enum : unsigned { Bank = 0, AddressSpace = 2, FirstRoute = 1 };
+enum : unsigned { Microcode, Ring, Shared, PowerUp, Scratch };  // NativeAdrenoGpuContext 里几块内存的次序
+constexpr size_t lineBytes = 64;
+static_assert(GpuSqeIova >= 0x1000000 && GpuMemptrsIova >= 0x1000000, "these addresses are on-chip memory on the A650");
+// 图形核心的中断是第 300 个共享中断，电平触发；编号从 32 起算。要处理的位取自 Linux 的 A6XX_INT_MASK，
+// 去掉了只用于调试的 CP_IB1、CP_IB2 和 CP_RB
+constexpr uint32_t gpuInterrupt = 32 + 300, fenceBit = 1u << 20;
+constexpr uint32_t errorBits = 1u << 1 | 1u << 6 | 1u << 9 | 1u << 22 | 1u << 23 | 1u << 24 | 1u << 25;
+constexpr uint32_t errorLimit = 1000;
+
+GpuServiceWindows at;
+NativeAdrenoRing ring;
+NativeAdrenoSubmit submissions;
+NativeAdrenoTimer timer;
+unsigned outputBits;
+bool prepared;
+
+// ---- 回调 ----
+
+uint32_t readRegister(uint32_t reg) { return at.gpu->read(4 * reg); }
+uint32_t coreRead(void *, uint32_t reg) { return readRegister(reg); }
+void coreWrite(void *, uint32_t reg, uint32_t value) { at.gpu->write(4 * reg, value); }
+int ringRead(void *, uint32_t reg, uint32_t *value) { *value = readRegister(reg); return 0; }
+int ringWrite(void *, uint32_t reg, uint32_t value) { at.gpu->write(4 * reg, value); return 0; }
+int order(void *) { barrier(); return 0; }
+uint64_t microseconds(void *) {
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  return ns / 1000;
+}
+int pause(void *) { IOSleep(1); return 0; }
+
+// 这几块内存 CPU 经过缓存访问，GPU 直接访问内存：写完要写回，读之前要丢掉缓存里的旧内容
+int cleanLines(void *, const volatile uint32_t *words, size_t bytes) {
+  uintptr_t line = reinterpret_cast<uintptr_t>(words) & ~(lineBytes - 1), end = reinterpret_cast<uintptr_t>(words) + bytes;
+  for (; line < end; line += lineBytes) __asm__ volatile("dc cvac, %0" : : "r"(line) : "memory");
+  barrier();
+  return 0;
+}
+int dropLines(void *, volatile uint32_t *words, size_t bytes) {
+  uintptr_t line = reinterpret_cast<uintptr_t>(words) & ~(lineBytes - 1), end = reinterpret_cast<uintptr_t>(words) + bytes;
+  barrier();
+  for (; line < end; line += lineBytes) __asm__ volatile("dc civac, %0" : : "r"(line) : "memory");
+  barrier();
+  return 0;
+}
+
+// 在中断里运行：清掉状态、通知完成。错误只记下来，由 gpu_service_tick 打印；出错太多就不再接收错误中断
+volatile uint32_t interruptErrors, errorStatus, errorCp;
+void interrupted(void *) {
+  uint32_t status = readRegister(GPU_RBBM_INT_0_STATUS);
+  at.gpu->write(4 * GPU_RBBM_INT_CLEAR_CMD, status);
+  if (status & errorBits) {
+    errorStatus = errorStatus | (status & errorBits);
+    errorCp = readRegister(GPU_CP_INTERRUPT_STATUS);
+    interruptErrors = interruptErrors + 1;
+    if (interruptErrors == errorLimit) at.gpu->write(4 * GPU_RBBM_INT_0_MASK, fenceBit);
+  }
+  native_adreno_gpu_interrupt(status);
+}
+
+const gpu_io coreIo = {nullptr, coreRead, coreWrite};
+const NativeAdrenoRingIo ringIo = {nullptr, ringWrite, ringRead, order, nullptr, nullptr};
+const NativeAdrenoRingCache ringCache = {nullptr, cleanLines, dropLines};
+const NativeAdrenoRingClock ringClock = {nullptr, microseconds, pause};
+
+volatile uint32_t *words(unsigned buffer) { return static_cast<volatile uint32_t *>(NativeAdrenoGpuContextObject()->buffer(buffer).mapping()); }
+
+// 执行几条命令，等 CP 空闲
+bool run(const char *what, const gpu_ring &commands) {
+  uint64_t begin = microseconds(nullptr);
+  IOReturn status = ring.submitUnfenced(const_cast<const uint32_t *>(commands.words), commands.next);
+  if (!status) status = ring.idle(&ringClock, 100000);
+  if (status) { LOG("%s: error %x", what, status); gpu_service_log(what); return false; }
+  LOG("%s: done in %llu us, interrupts %08x", what, microseconds(nullptr) - begin, readRegister(GPU_RBBM_INT_0_STATUS));
+  return true;
+}
+}  // namespace
+
+void gpu_service_log(const char *when) {
+  LOG("%s: read %x write %x, status %08x %08x, interrupts %08x, cp fault %08x interrupts %08x protect %08x status1 %08x, ib %08x%08x %x", when,
+      readRegister(GPU_CP_RB_RPTR), readRegister(GPU_CP_RB_WPTR), readRegister(GPU_RBBM_STATUS), readRegister(GPU_RBBM_STATUS3),
+      readRegister(GPU_RBBM_INT_0_STATUS), readRegister(GPU_CP_HW_FAULT), readRegister(GPU_CP_INTERRUPT_STATUS), readRegister(GPU_CP_PROTECT_STATUS),
+      readRegister(GPU_CP_STATUS_1), readRegister(GPU_CP_IB1_BASE + 1), readRegister(GPU_CP_IB1_BASE), readRegister(GPU_CP_IB1_REM_SIZE));
+  uint32_t id1 = at.smmu->read(0x24), page = id1 >> 31 ? 0x10000 : 0x1000, bank = (page << ((id1 >> 28 & 7) + 1)) + Bank * page;
+  LOG("SMMU global fault %08x, GPU fault %08x address %08x%08x syndrome %08x", at.smmu->read(0x48), at.smmu->read(bank + 0x58), at.smmu->read(bank + 0x64),
+      at.smmu->read(bank + 0x60), at.smmu->read(bank + 0x68));
+}
+
+void gpu_service_tick() {
+  static uint32_t reported;
+  uint32_t errors = interruptErrors;
+  if (errors == reported) return;
+  reported = errors;
+  LOG("%u error interrupts, kinds %08x, cp %08x", errors, errorStatus, errorCp);
+  gpu_service_log("error interrupt");
+}
+
+bool gpu_service_start_interrupts() {
+  uint32_t line = 0;
+  uint64_t core = 0;
+  at.gpu->write(4 * GPU_RBBM_INT_CLEAR_CMD, 0xffffffff);
+  IOReturn status = armcpu_spi_attach(gpuInterrupt, false, interrupted, nullptr, &line, &core);
+  if (status) { LOG("interrupt %u: error %x", gpuInterrupt, status); return false; }
+  at.gpu->write(4 * GPU_RBBM_INT_0_MASK, errorBits | fenceBit);
+  barrier();
+  // 提交一次空的完成标志，确认中断能到
+  uint32_t fence = 0, seen = 0;
+  uint64_t before = native_adreno_fence_wake[1];
+  const uint32_t nothing = 0;
+  uint32_t space[16];
+  gpu_ring commands = {space, 0, sizeof space, 0, 0, 0};
+  if (!gpu_ring_packet(&commands, 0, GPU_OP_NOP, &nothing, 1)) return false;
+  status = ring.submit(space, commands.next, &fence);
+  if (!status) ring.wait(fence, &ringClock, 100000, &seen);
+  IOSleep(2);
+  LOG("interrupt %u: line %x core %llx, fence %u of %u error %x, arrived %llu", gpuInterrupt, line, core, seen, fence, status, native_adreno_fence_wake[1] - before);
+  return native_adreno_fence_wake[1] != before;
+}
+
+bool gpu_service_prepare(const GpuServiceWindows &windows, unsigned firmwareSlot, const uint8_t *microcode, size_t bytes) {
+  at = windows;
+  if (bytes < 8 || bytes % 4 || bytes - 4 > GpuSqeBytes) { LOG("microcode has %zu bytes", bytes); return false; }
+  // 固件用一条带掩码的登记放行 GPU 的四个编号，这里换成四条。先让这四个位置都处于“拒绝”状态，别人占用的不动
+  for (unsigned slot = FirstRoute; slot < FirstRoute + 4; slot++) {
+    if (slot != firmwareSlot && at.smmu->read(0x800 + 4 * slot) >> 31) { LOG("SMMU entry %u is in use: %08x", slot, at.smmu->read(0x800 + 4 * slot)); return false; }
+    at.smmu->write(0xc00 + 4 * slot, GPU_S2CR_FAULT);
+    at.smmu->write(0x800 + 4 * slot, 0);
+  }
+  barrier();
+  NativeAdrenoGmuContextReport report = {};
+  IOReturn status = NativeAdrenoGpuContextBringup(reinterpret_cast<volatile uint8_t *>(const_cast<uint32_t *>(at.smmu->base)), at.smmuBytes, Bank, AddressSpace,
+                                                  FirstRoute, 0, FirstRoute + 1, 1, nullptr, &report);
+  LOG("GPU address space: status %x step %u, program %u phase %u, routes %u phase %u verified %u, %u bits in %u bits out, tcr %08x ttbr %llx", status,
+      report.step, report.program_status, report.program_phase, report.route_status, report.route_phase, report.routes_verified,
+      NativeAdrenoGpuContextInputBits(), report.output_bits, report.image.tcr, report.image.ttbr0);
+  if (status) return false;
+  outputBits = report.output_bits;
+  volatile uint32_t *code = words(Microcode);
+  for (size_t i = 4; i < bytes; i += 4) {
+    uint32_t word;
+    memcpy(&word, microcode + i, 4);
+    code[i / 4 - 1] = word;
+  }
+  cleanLines(nullptr, code, bytes - 4);
+  LOG("microcode version %x", code[0] & 0xfff);
+  return prepared = true;
+}
+
+bool gpu_service_start_core() {
+  if (!prepared) return false;
+  gpu_core_setup(&coreIo);
+  LOG("core set up, status %08x, modes %08x %08x", readRegister(GPU_RBBM_STATUS), readRegister(GPU_CP_ADDR_MODE_CNTL), readRegister(GPU_RB_NC_MODE_CNTL));
+  IOReturn status = ring.attach(&ringIo, &ringCache, const_cast<uint32_t *>(words(Ring)), GpuRingBytes, GpuRingIova, const_cast<uint32_t *>(words(Shared)),
+                                GpuPageBytes, GpuMemptrsIova);
+  if (status) { LOG("ring: error %x", status); return false; }
+  gpu_ring hardware = {words(Ring), GpuRingIova, GpuRingBytes, 0, 0, GpuMemptrsIova};
+  gpu_core_start(&coreIo, &hardware, GpuSqeIova);
+  uint32_t space[64];
+  gpu_ring commands = {space, 0, sizeof space, 0, 0, 0};
+  return gpu_ring_me_init(&commands, 0) && run("CP start", commands);
+}
+
+bool gpu_service_leave_secure_mode() {
+  uint32_t space[64];
+  gpu_ring commands = {space, 0, sizeof space, 0, 0, 0};
+  const uint32_t off = 0;
+  if (!gpu_ring_packet(&commands, 0, GPU_OP_SET_SECURE_MODE, &off, 1) || !run("secure mode off", commands)) return false;
+  // 让 GPU 写一个数，再用完成标志确认
+  const uint32_t store[3] = {static_cast<uint32_t>(GpuScratchIova), static_cast<uint32_t>(GpuScratchIova >> 32), 0x650a870};
+  commands.next = 0;
+  if (!gpu_ring_packet(&commands, 0, GPU_OP_MEM_WRITE, store, 3)) return false;
+  uint32_t fence = 0, seen = 0;
+  uint64_t begin = microseconds(nullptr);
+  IOReturn status = ring.submit(space, commands.next, &fence);
+  NativeAdrenoRingFence result = status ? NativeAdrenoRingFenceArgument : ring.wait(fence, &ringClock, 100000, &seen);
+  volatile uint32_t *scratch = words(Scratch);
+  dropLines(nullptr, scratch, 64);
+  LOG("GPU wrote %08x (expected %08x), fence %u of %u, error %x result %d, %llu us", scratch[0], store[2], seen, fence, status, result, microseconds(nullptr) - begin);
+  if (result == NativeAdrenoRingFenceComplete && scratch[0] == store[2]) return true;
+  gpu_service_log("memory write");
+  return false;
+}
+
+bool gpu_service_publish() {
+  // 数值来自 Linux v6.6 的 adreno_device.c、a6xx_gpu.c 和本机设备树（最高 bank 位 16，UBWC 4.0）
+  static NativeAdrenoAbiDeviceInfo info;
+  unsigned inputBits = NativeAdrenoGpuContextInputBits();
+  info.chip_id = 0x06050002;
+  info.gmem_bytes = 1152 * 1024;
+  info.gmem_base = 0;   // A650 这一代从 0 开始，其他 A6xx 是 0x100000
+  info.uche_trap_base = 0x1fffffffff000;
+  info.va_start = GpuClientVaStart;
+  info.va_size = (1ull << inputBits) - GpuClientVaStart;
+  info.highest_bank_bit = 16;
+  info.ubwc_swizzle = 6;
+  info.macrotile_mode = 0;
+  info.ubwc_version = 4;
+  info.flags = NativeAdrenoDeviceClientIova;
+  static const NativeAdrenoTimeIo timeIo = {nullptr, ringRead};
+  IOReturn status = timer.attach(&timeIo, NativeAdrenoTimeCp);
+  if (!status) status = submissions.attach(NativeAdrenoGpuContextVm(), &ring);
+  if (status) { LOG("submission: error %x", status); return false; }
+  ring.setTimeline(true);
+  // 由 CP 切换每个程序的页表；上游发布时会实际试一次，不成功就改由 CPU 切换
+  native_adreno_cp_aperture[0] = 1;
+  native_adreno_cp_aperture[1] = 0;
+  status = native_adreno_publish(NativeAdrenoGpuContextVm(), &submissions, &ring, &ringClock, &timer, &info, inputBits, outputBits);
+  LOG("published: status %x, table mode %u, check %x (%x %x %x %x %x %x), %u switches", status, native_adreno_cp_aperture[3], native_adreno_cp_aperture[2],
+      native_adreno_cp_check[0], native_adreno_cp_check[1], native_adreno_cp_check[2], native_adreno_cp_check[3], native_adreno_cp_check[4],
+      native_adreno_cp_check[5], native_adreno_table_switches[0]);
+  if (status || native_adreno_cp_aperture[2]) gpu_service_log("publish");
+  return !status;
+}
+
+// iPadOS 的 Metal 按 IOAcceleratorES 查找 GPU，再按下面两个属性从 /System/Library/Extensions 加载插件
+bool gpu_service_publish_metal() {
+  // 父类在预链接的 IOGPUFamily 里，必须先启动它
+  OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
+  const OSSymbol *name = OSSymbol::withCString("IOAcceleratorES");
+  const OSMetaClass *parent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+  OSSafeReleaseNULL(name);
+  if (loaded != kOSReturnSuccess || !parent || parent->getClassSize() != native_adreno_accelerator_instance_size()) {
+    LOG("Metal: IOGPUFamily %x, base class %u bytes, expected %u", loaded, parent ? parent->getClassSize() : 0, native_adreno_accelerator_instance_size());
+    return false;
+  }
+  IOService *provider = native_adreno_published_service(), *accelerator = provider ? native_adreno_accelerator_allocate() : nullptr;
+  OSDictionary *properties = OSDictionary::withCapacity(2);
+  bool ok = accelerator && properties;
+  const char *const values[][2] = {{"MetalPluginName", "NativeAdrenoMetal"}, {"MetalPluginClassName", "NativeAdrenoMetalDevice"}};
+  for (auto &v : values) {
+    OSString *text = ok ? OSString::withCString(v[1]) : nullptr;
+    ok = text && properties->setObject(v[0], text);
+    OSSafeReleaseNULL(text);
+  }
+  ok = ok && accelerator->init(properties) && accelerator->attach(provider);
+  if (ok && !accelerator->start(provider)) { accelerator->detach(provider); ok = false; }
+  if (ok) accelerator->registerService(); else OSSafeReleaseNULL(accelerator);
+  OSSafeReleaseNULL(properties);
+  LOG("Metal: accelerator %s", ok ? "registered" : "FAILED");
+  return ok;
+}

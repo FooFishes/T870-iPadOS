@@ -293,7 +293,10 @@ def main():
             name, kind, _, description, _ = struct.unpack_from('<IBBHQ', data, symbols + 16 * i)
             if kind & 0xe == 0 and description & 0x40:
                 weak.add(data[strings + name:data.index(b'\0', strings + name)].decode())
-    absent = weak - defined - bindings.keys()
+    # GPU 驱动在这之前编译，它提供的接口用真的：显示一帧之前要等 GPU 画完
+    gpu = ROOT / 'build/gts7l-gpu/exports.json'
+    provided = set(json.loads(gpu.read_text())) if gpu.is_file() else set()
+    absent = weak - defined - bindings.keys() - provided
     foreign = [name for name in absent if not name.startswith(('_native_', '_sheng_', '_qcom_'))]
     expect(not foreign, f'不认识的可选接口 {foreign}')
     calls = redirect_calls(ufs, objects[0], absent, '_native_legacy_backend_guard')

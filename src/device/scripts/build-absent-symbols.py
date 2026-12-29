@@ -25,11 +25,21 @@ ABSENT = {
     'native_legacy_panel_off': 'GopFramebuffer：面板是否关闭',
     'native_external_display_active': '外接显示器是否启用',
     'sheng_system_sleeping': '系统是否正在休眠',
+    'native_gpu_dcvs': 'GPU 频率档位的记录',
 }
 
-# 函数会被 bl 直接调用，跳不到地址 0。只有“存在且返回真”才起作用的查询函数，返回 false 与不存在等价
-FALSE_QUERIES = {
-    'sheng_sched_has_active_gpu_render': 'GPU 是否正在渲染',
+# 函数会被 bl 直接调用，跳不到地址 0，所以给一个只返回固定值的实现，值的选取使调用者按“没有这个功能”处理
+UNSUPPORTED = 0xe00002c7  # kIOReturnUnsupported
+CONSTANTS = {
+    'sheng_sched_has_active_gpu_render': (0, 'GPU 是否正在渲染'),
+    # 以下由上游 GPU 驱动（drivers/Adreno740）引用
+    'sheng_sched_note_gpu_client_thread': (0, '调度器对 GPU 程序线程的提示'),
+    'native_pmap_user_mappings': (0, '诊断：释放内存时还有没有程序映射着它，0 是没有'),
+    'iokit_physical_descriptor_close_notify': (5, 'XNU 补丁 gpupool-device-pager-close，失败时改为等映射释放'),
+    'boot_log_export_put': (0xffffffff, '上游启动画面的日志导出，非 0 是没有保存'),
+    # 直接由 GPU 显示画面需要 GopFramebuffer 的 NativeGOPPresenter，现在用的是它的 NativeLegacyDisplay
+    'native_gop_handoff_call': (UNSUPPORTED, 'GPU 直接输出到屏幕'),
+    'native_gop_handoff_memory': (0, 'GPU 可以直接写的屏幕内存，0 是没有'),
 }
 
 
@@ -38,7 +48,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     objects = []
     bodies = {name: f'.set _{name}, 0' for name in ABSENT}
-    bodies.update({name: f'.text\n.p2align 2\n_{name}:\nmov w0, #0\nret' for name in FALSE_QUERIES})
+    bodies.update({name: f'.text\n.p2align 2\n_{name}:\nmovz x0, #{value & 0xffff:#x}\nmovk x0, #{value >> 16:#x}, lsl #16\nret'
+                   for name, (value, _) in CONSTANTS.items()})
     for name, body in bodies.items():
         source, target = out / f'{name}.s', out / f'{name}.o'
         source.write_text(f'.globl _{name}\n{body}\n')
