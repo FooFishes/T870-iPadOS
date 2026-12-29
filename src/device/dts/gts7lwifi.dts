@@ -1,0 +1,18 @@
+/dts-v1/;
+/include/ "sm8250.dtsi"
+
+/ {
+    model = "Samsung Galaxy Tab S7 Wi-Fi (SM-T870)";
+    compatible = "samsung,gts7lwifi", "qcom,sm8250";
+
+    // Bootloader 上报三段内存：
+    //   0x080000000 + 0x3bb00000   hyp、smem、各 PIL、splash、ramoops、tima、rkp 都在这一段
+    //   0x0c0000000 + 0xc0000000
+    //   0x180000000 + 0x100000000
+    // 后两段首尾相接，共 7 GiB。XNU 只用这部分，第一段留给固件和协处理器。
+    // 其中 0x100000000 + 0x0ad00000 是 sec_debug 转储区，由 UEFI 内存表保留。
+    memory@c0000000 {
+        device_type = "memory";
+        reg = <0x0 0xc0000000 0x1 0xc0000000>;
+    };
+};

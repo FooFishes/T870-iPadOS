@@ -1,0 +1,3 @@
+# 上游 zzz-boot-progress.patch 的上下文依赖这个补丁，但 iPadOS 17.7.11 的清单没有列出。
+# 代码受 XNU_SHENG_PMGR 控制，本机不开启，不会编进内核。
+arch:../../../patches/xnu/sheng-platform-power.patch

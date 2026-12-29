@@ -1,0 +1,45 @@
+# SM-T870（gts7lwifi）的 UniXNU 设备描述。硬件数值来自本机实测，见 ../../t870/hardware.md
+schema_version = 2
+
+[board]
+name = "gts7lwifi"
+soc = "SM8250"
+soc_source = "sm8250"
+os_profile = "ipados-17.7.11-21H461"
+description = "Samsung Galaxy Tab S7 Wi-Fi (SM-T870), bring-up"
+kit = "gts7lwifi"
+
+# 第一阶段只求内核启动并输出日志。存储、显示、触摸等驱动在各自阶段再加入
+[components]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot"]
+
+[kernel]
+defconfig = "gts7lwifi_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8250.config", "os:configs/ipados.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "device:patches/xnu/upstream-deps.series", "os:patches/xnu/series", "device:patches/xnu/series"]
+# 数组会整体替换继承值：前八项与上游 arm64 配置相同，最后一项是本机的
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:SoftwareAES",
+  "build-software-aes-bindings.py",
+  "build-mockfs-fixture.py",
+  "build-libpthread-kernel.py",
+  "build-absent-symbols.py",
+]
+
+[device_tree]
+source = "device:dts/gts7lwifi.dts"
+include_dirs = ["soc:dts"]
+
+[payload]
+kernel_args = ["-v", "serial=3", "debug=0x14e"]
+
+[payload.adt]
+chip_id = "8011" # iPad7,1 的 A10X，与系统镜像一致
+unique_chip_id = "required"
+# 0xc0000000 起的 1 GiB 里没有任何保留区，第一阶段只用这一段。
+# 跑通后再扩大到连续的 7 GiB，并在 UEFI 内存表里排除 0x100000000 起的 sec_debug 转储区
+owned_memory_size = "0x40000000"

@@ -2,7 +2,7 @@
 
 在三星 Galaxy Tab S7 Wi‑Fi（SM‑T870，`gts7lwifi`，骁龙 865+ / SM8250）上移植 iPadOS 17.7.11，基于 [UniXNU](https://github.com/UniXNU/UniXNU)。
 
-> **当前状态：准备阶段。** 已完成平板的只读探查；还没有编译过，也没有写入过平板。进度见 [PROGRESS.md](PROGRESS.md)。
+> **当前状态：自己的第一份内核已编译成功，尚未在平板上运行。** 平板的分区还没有写入过任何内容。进度见 [PROGRESS.md](PROGRESS.md)。
 
 ## 目标
 
@@ -10,8 +10,8 @@
 |---|---|---|
 | 系统 | iPadOS 17.7.11（21H461） | 属于 arm64；SM8250 没有硬件 PAC，不满足 iPadOS 27 / macOS 27 的 arm64e 要求 |
 | 系统来源 | iPad Pro 12.9 英寸第二代（iPad7,1）的 IPSW | UniXNU 的 `ipados-17.7.11-21H461` 配置使用它 |
-| 起点 | `randwardatake/unixnu-gts7lwifi` | 同型号，作者记录已启动到 launchd，未进入桌面 |
-| 驱动参考 | `rui12366B/UniXNU-gts7xlwifi` | 同 SoC 的 S7+（SM‑T970），作者记录桌面、触摸、Wi‑Fi、声音可用 |
+| 设备层 | 自己编写，见 [`src/device`](src/device/README.md) | 以上游 UniXNU 和公共组件为依赖，硬件数值来自本机实测 |
+| 参考 | `randwardatake/unixnu-gts7lwifi`（同型号）、`rui12366B/UniXNU-gts7xlwifi`（S7+） | 只用于了解已知问题和对照结果，不复制代码 |
 
 ## 目录
 
@@ -25,7 +25,7 @@
 
 ## 构建环境
 
-使用 Linux 或 WSL2。UniXNU 不支持在 Windows 上直接构建；用 WSL2 时，源码要放在 WSL 自己的文件系统里（如 `~/unixnu/`），不要放在 `/mnt/c/`。
+使用 Linux 或 WSL2。UniXNU 不支持在 Windows 上直接构建；用 WSL2 时，上游源码和构建输出要放在 WSL 自己的文件系统里，不要放在 `/mnt/c/`。编译方法见 [`src/kernel`](src/kernel/README.md)。
 
 ## 安全规则
 
