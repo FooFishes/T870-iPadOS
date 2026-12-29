@@ -4,6 +4,7 @@
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 #include <PiPei.h>
+#include <ResetMark.h>
 #include <Library/ArmSmmuDetachLib.h>
 #include <Library/IoLib.h>
 #include <Library/PlatformSecLib.h>
@@ -21,4 +22,9 @@ PlatformInitialize (
 
   MmioWrite32 (APSS_WDT_ENABLE, 0);
   ArmSmmuDetach (DisplayStreams, ARRAY_SIZE (DisplayStreams));
+
+  // QEMU 没有这些寄存器
+ #ifndef QEMU_TEST
+  MarkResetToRecovery ();
+ #endif
 }

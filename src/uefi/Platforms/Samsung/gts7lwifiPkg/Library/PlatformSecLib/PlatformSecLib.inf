@@ -8,6 +8,7 @@
 
 [Sources]
   PlatformSec.c
+  ResetMark.c
 
 [Sources.AArch64]
   Entry.S

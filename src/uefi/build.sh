@@ -2,7 +2,7 @@
 # 在 WSL 里编译自己的 UEFI，并打包 boot 镜像。只做编译，不接触平板。
 #   build.sh setup   取 Mu-Silicium 和 EDK2 子模块，打补丁
 #   build.sh boot    编译固件，打包 payload 和真机用的 boot 镜像
-#   build.sh qemu    编译 QEMU 测试版并运行，SECONDS_TO_RUN 为运行秒数
+#   build.sh qemu [内核参数...]  编译 QEMU 测试版并运行，每个参数是一项测试；SECONDS_TO_RUN 为运行秒数
 # 环境变量：CORE 是 src/kernel/build.sh 编译好内核的 UniXNU 目录，UEFI 是 Mu-Silicium 目录，
 #           VENV 是装有 edk2-pytool 的 Python 环境，OUT_DIR 存放结果
 # 系统软件包：nasm acpica-tools uuid-dev mtools device-tree-compiler clang lld llvm；QEMU 测试另需 qemu-system-arm
@@ -18,6 +18,7 @@ UEFI_REV=e97f9b0
 DTB=$IPADOS/t870/firmware/boot/base.dtb
 SEED=$IPADOS/t870/firmware/boot/chip-seed
 BUILD=$CORE/out/gts7lwifi/ipados-17.7.11-21H461/gts7lwifi
+QEMU_DEFAULT_ARGS='"autoreset=30", "gts7l-pmgr=1"'
 export NO_COLOR=1 CLANG_BIN=${CLANG_BIN:-/usr/bin} PATH=$VENV/bin:$PATH
 
 setup() {
@@ -69,6 +70,9 @@ qemu_device() {
     for i in 1 2 3 4 5 6 7; do echo "cpu@${i}00 { reg = <0 $i>; };"; done
     echo '}; };'
   } >> "$OUT_DIR/device/dts/gts7lwifi.dts"
+  # QEMU 没有 PS_HOLD，重启走 PSCI。其余测试参数由 QEMU_ARGS 给出
+  grep -q '"ps-hold=0xc264000", "autoreset=120", "gts7l-pmgr=1"' "$OUT_DIR/device/board.toml"
+  sed -i "s/\"ps-hold=0xc264000\", \"autoreset=120\", \"gts7l-pmgr=1\"/${QEMU_ARGS:-$QEMU_DEFAULT_ARGS}/" "$OUT_DIR/device/board.toml"
   export UNIXNU_DEVICE=$OUT_DIR/device
 }
 
@@ -77,8 +81,18 @@ case ${1:-} in
   setup) setup ;;
   boot) firmware QEMU_TEST=0; pack boot.img ;;
   qemu)
-    qemu_device; firmware QEMU_TEST=1; pack boot-qemu.img
-    python3 "$IPADOS/src/uefi/qemu/run.py" "$OUT_DIR/boot-qemu.img" "$OUT_DIR/qemu" --seconds "${SECONDS_TO_RUN:-25}" --kernel "$BUILD/kernel/kernel.macho"
+    # 每个参数是一项测试的内核参数，不给时用默认参数。先依次打包，再同时运行
+    qemu_device; firmware QEMU_TEST=1
+    [ $# -gt 1 ] || set -- qemu "$QEMU_DEFAULT_ARGS"
+    shift
+    n=0
+    for QEMU_ARGS in "$@"; do n=$((n + 1)); qemu_device; pack "boot-qemu$n.img"; done
+    for n in $(seq $n); do
+      python3 "$IPADOS/src/uefi/qemu/run.py" "$OUT_DIR/boot-qemu$n.img" "$OUT_DIR/qemu$n" --seconds "${SECONDS_TO_RUN:-60}" \
+        --kernel "$BUILD/kernel/kernel.macho" > "$OUT_DIR/qemu$n.txt" 2>&1 &
+    done
+    wait
+    for n in $(seq $n); do echo "== 测试 $n"; cat "$OUT_DIR/qemu$n.txt"; done
     ;;
   *) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

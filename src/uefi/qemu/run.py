@@ -170,7 +170,7 @@ def main():
     sock.unlink(missing_ok=True)
     load = lambda f, addr: ["-device", f"loader,file={out / f},addr={addr:#x},force-raw=on"]
     qemu = subprocess.Popen(["qemu-system-aarch64", "-M", "virt,gic-version=3,virtualization=on", "-cpu", "cortex-a76", "-smp", "8", "-m", "8G",
-                             "-nic", "none", "-display", "none", "-serial", "none", "-monitor", "none", "-no-reboot", "-qmp", f"unix:{sock},server=on,wait=off",
+                             "-nic", "none", "-display", "none", "-serial", "none", "-monitor", "none", "-no-reboot", "-no-shutdown", "-qmp", f"unix:{sock},server=on,wait=off",
                              "-d", "int,guest_errors,unimp", "-D", str(out / "qemu.log"),
                              *load("kernel.bin", KERNEL), *load("abl.dtb", device_tree), *load("ramdisk.bin", initrd),
                              "-device", f"loader,file={out / 'abl.elf'},cpu-num=0"])
@@ -179,8 +179,12 @@ def main():
         stopped = 0
         for _ in range(a.seconds * 2):
             if qemu.poll() is not None:
-                raise SystemExit("QEMU 提前退出（固件重启或关机）")
+                raise SystemExit("QEMU 提前退出")
             time.sleep(0.5)
+            # -no-reboot 加 -no-shutdown：系统请求重启时 QEMU 停住，内存还在，照常收集日志
+            if monitor.call("query-status")["return"]["status"] == "shutdown":
+                print("系统请求了重启")
+                break
             # 内核 panic 后一直停在 handle_debugger_trap，连续两次看到就不必再等
             pc = int(re.search(r"PC=([0-9a-f]+)", read_registers(monitor))[1], 16)
             stopped = stopped + 1 if trap[0] <= pc < trap[1] else 0

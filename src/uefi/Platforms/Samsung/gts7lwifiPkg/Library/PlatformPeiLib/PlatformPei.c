@@ -7,6 +7,7 @@
 **/
 #include <PiPei.h>
 #include <BootInputs.h>
+#include <ResetMark.h>
 #include <Library/DebugLib.h>
 #include <Library/HobLib.h>
 #include <Library/PcdLib.h>
@@ -22,6 +23,14 @@ PlatformPeim (
   VOID
   )
 {
+  DEBUG ((
+    DEBUG_ERROR,
+    "T870: reset to recovery: imem %x -> %x, spmi %x apid %u status %x, pon %x ps-hold %x spare %x -> %x %a\n",
+    gResetMark.ImemBefore, gResetMark.ImemAfter, gResetMark.ArbiterVersion, gResetMark.Apid, gResetMark.SpmiStatus,
+    gResetMark.PonSubtype, gResetMark.PsHoldControl, gResetMark.SpareBefore, gResetMark.SpareAfter,
+    gResetMark.PmicWritten ? "ok" : "not written"
+    ));
+
   BuildFvHob (PcdGet64 (PcdFvBaseAddress), PcdGet32 (PcdFvSize));
 
   // 只有这一段映射过。地址不在其中时不能访问，否则会在找到原因之前就异常
