@@ -105,7 +105,9 @@ class Volume:
         kind, extents_kind = struct.unpack_from('<I', self.super, 116)[0], struct.unpack_from('<I', self.super, 1040)[0]
         objects, root = struct.unpack_from('<QQ', self.super, 128)
         resolve = None if kind >> 30 == 1 else self.omap(objects)
-        self.files = Tree(self, resolve(root) if resolve else root, resolve)
+        sealed = struct.unpack_from('<Q', self.super, 56)[0] & 0x20
+        # 封装卷里子节点的编号是相对根节点的
+        self.files = Tree(self, resolve(root) if resolve else root, (lambda oid: resolve(oid + root)) if resolve and sealed else resolve)
         self.hashed = bool(struct.unpack_from('<Q', self.super, 56)[0] & 0x29)   # 不区分大小写、规范化或封装的卷
         extents = struct.unpack_from('<Q', self.super, 1032)[0]
         self.extents = Tree(self, extents) if extents and extents_kind >> 30 == 1 else None

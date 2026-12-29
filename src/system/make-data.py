@@ -39,6 +39,12 @@ SETTINGS = {
     # 跳过设置助理
     'mobile/Library/Preferences/com.apple.purplebuddy': {
         'SetupDone': True, 'SetupFinishedAllSteps': True, 'SetupVersion': 11, 'daemonizeNeedsToRun': False},
+    # 主屏幕：不自动调暗和锁屏（还没有按键和触摸，熄屏后回不来），程序启动慢时不结束它
+    'mobile/Library/Preferences/com.apple.springboard': {
+        'SBDisableAutoDim': True, 'SBDontDimOrLockOnAC': True, 'SBDisableIdleSleep': True,
+        'BKNoWatchdogs': True, 'MCForceShowCloudConfigurationUI': False},
+    'mobile/Library/Preferences/com.apple.managedconfiguration.notbackedup': {
+        'LockdownActivationIndicatesCloudConfigurationAvailable': False},
     # 没有升级过，不需要迁移数据
     'mobile/Library/Preferences/com.apple.migration': {
         'LastSystemVersion': BUILD, 'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD}},
