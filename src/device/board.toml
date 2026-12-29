@@ -35,11 +35,36 @@ source = "device:dts/gts7lwifi.dts"
 include_dirs = ["soc:dts"]
 
 [payload]
-kernel_args = ["-v", "serial=3", "debug=0x14e"]
+# ramoops 是 patches/xnu/ramoops-console.patch 加的控制台，地址与 UEFI 的日志区相同
+kernel_args = ["-v", "serial=3", "debug=0x14e", "ramoops=0x9fa40000"]
 
 [payload.adt]
 chip_id = "8011" # iPad7,1 的 A10X，与系统镜像一致
 unique_chip_id = "required"
-# 0xc0000000 起的 1 GiB 里没有任何保留区，第一阶段只用这一段。
+# 0xc0000000 起的 1 GiB 里没有任何保留区。内核用低端的 896 MiB，UEFI 用顶部的 128 MiB。
 # 跑通后再扩大到连续的 7 GiB，并在 UEFI 内存表里排除 0x100000000 起的 sec_debug 转储区
-owned_memory_size = "0x40000000"
+owned_memory_size = "0x38000000"
+
+[firmware]
+config = "gts7lwifi"
+dsc = "Platforms/Samsung/gts7lwifiPkg/gts7lwifi.dsc"
+fd = "Build/gts7lwifiPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+packages = [
+  "{uefi}/Platforms/Samsung",
+  "{tree}/package",
+  "{tree}/drivers/DarwinBoot",
+  "{uefi}/Common/Mu",
+  "{uefi}/Common/Mu_OEM_Sample",
+  "{edk2}",
+  "{uefi}/Silicon/Qualcomm",
+  "{uefi}/Silicon/Silicium",
+  "{uefi}/Silicium-ACPI",
+  "{uefi}",
+]
+
+[bootimg]
+# 首次上机只写 boot 分区，整个系统都在这一个镜像里
+max_image_bytes = 71303168
+
+[bootimg.image]
+ramdisk_compression = "uefi-chunks"

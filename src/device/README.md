@@ -7,7 +7,7 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `board.toml` | 组件选择、内核配置与补丁顺序、启动参数、内存窗口 |
 | `dts/gts7lwifi.dts` | 板级设备树，数值来自[本机实测](../../t870/hardware.md) |
 | `configs/gts7lwifi_defconfig` | 本机的内核选项 |
-| `patches/xnu/` | 补丁清单；`upstream-deps.series` 补上上游漏列的一个依赖 |
+| `patches/xnu/` | 补丁清单；`ramoops-console.patch` 把内核日志写到屏幕和重启后可读的内存区；`upstream-deps.series` 补上上游漏列的一个依赖 |
 | `scripts/build-absent-symbols.py` | 告诉静态链接器哪些可选接口本机没有 |
 
 ## 当前阶段

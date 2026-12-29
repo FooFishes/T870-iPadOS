@@ -1,0 +1,207 @@
+--- a/pexpert/pexpert/arm/protos.h
++++ b/pexpert/pexpert/arm/protos.h
+@@ -47,7 +47,8 @@
+ 	SERIAL_DOCKCHANNEL=0x2,
+ 	SERIAL_PI3_UART=0x4,
+ 	SERIAL_VMAPPLE_UART=0x8,
+-	SERIAL_DCC_UART=0x10
++	SERIAL_DCC_UART=0x10,
++	SERIAL_RAMOOPS=0x20
+ } serial_device_t;
+ 
+ kern_return_t serial_irq_enable(serial_device_t device);
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -740,6 +740,175 @@
+ 	const char *str,
+ 	struct pe_serial_functions *fns);
+ 
++/*****************************************************************************/
++
++/*
++ * A console for devices without a reachable UART. The output continues the
++ * firmware log in the Linux ramoops console zone, which survives a warm reset
++ * and which Android and TWRP export as /sys/fs/pstore/console-ramoops-0. It is
++ * also drawn on the framebuffer that the bootloader left on.
++ *
++ * boot-args: ramoops=<physical address> ramoops-size=<bytes>
++ *            ramoops-screen=0 keeps the output off the screen
++ */
++extern unsigned char iso_font[]; /* osfmk/console/iso_font.c */
++
++#define RAMOOPS_SIGNATURE 0x43474244 /* struct persistent_ram_buffer */
++#define RAMOOPS_SCALE     2
++#define RAMOOPS_CELL_W    (8 * RAMOOPS_SCALE)
++#define RAMOOPS_CELL_H    (16 * RAMOOPS_SCALE)
++
++struct ramoops_zone {
++	uint32_t signature;
++	uint32_t start;
++	uint32_t size;
++	uint8_t  data[];
++};
++
++static volatile struct ramoops_zone *ramoops_zone;
++static uint32_t ramoops_capacity;
++static volatile uint32_t *ramoops_pixels;
++static uint32_t ramoops_stride, ramoops_width, ramoops_columns, ramoops_rows;
++static uint32_t ramoops_column, ramoops_row;
++
++static void
++ramoops_clear_row(uint32_t row)
++{
++	volatile uint32_t *line = ramoops_pixels + (size_t)row * RAMOOPS_CELL_H * ramoops_stride;
++
++	for (uint32_t y = 0; y < RAMOOPS_CELL_H; y++, line += ramoops_stride) {
++		for (uint32_t x = 0; x < ramoops_width; x++) {
++			line[x] = 0;
++		}
++	}
++}
++
++static void
++ramoops_next_row(void)
++{
++	ramoops_column = 0;
++	ramoops_row = (ramoops_row + 1 >= ramoops_rows) ? 0 : ramoops_row + 1;
++	ramoops_clear_row(ramoops_row);
++}
++
++static void
++ramoops_draw(uint8_t c)
++{
++	if (c == '\n') {
++		ramoops_next_row();
++		return;
++	}
++	if (c < ' ' || c > '~') {
++		return;
++	}
++	if (ramoops_column >= ramoops_columns) {
++		ramoops_next_row();
++	}
++
++	volatile uint32_t *line = ramoops_pixels +
++	    (size_t)ramoops_row * RAMOOPS_CELL_H * ramoops_stride + ramoops_column * RAMOOPS_CELL_W;
++	for (uint32_t y = 0; y < RAMOOPS_CELL_H; y++, line += ramoops_stride) {
++		uint32_t bits = iso_font[c * 16 + y / RAMOOPS_SCALE];
++		for (uint32_t x = 0; x < RAMOOPS_CELL_W; x++) {
++			line[x] = (bits >> (x / RAMOOPS_SCALE)) & 1 ? 0xffffffff : 0;
++		}
++	}
++	ramoops_column++;
++}
++
++static void
++ramoops_init(void)
++{
++}
++
++static unsigned int
++ramoops_transmit_ready(void)
++{
++	return 1;
++}
++
++static void
++ramoops_transmit_data(uint8_t c)
++{
++	uint32_t start = ramoops_zone->start;
++
++	if (start >= ramoops_capacity) {
++		start = 0;
++	}
++	ramoops_zone->data[start] = c;
++	ramoops_zone->start = (start + 1 == ramoops_capacity) ? 0 : start + 1;
++	if (ramoops_zone->size < ramoops_capacity) {
++		ramoops_zone->size = ramoops_zone->size + 1;
++	}
++	__builtin_arm_dsb(DSB_SY);
++
++	if (ramoops_pixels != NULL) {
++		ramoops_draw(c);
++	}
++}
++
++static unsigned int
++ramoops_receive_ready(void)
++{
++	return 0;
++}
++
++static uint8_t
++ramoops_receive_data(void)
++{
++	return 0;
++}
++
++static struct pe_serial_functions ramoops_serial_functions =
++{
++	.init = ramoops_init,
++	.transmit_ready = ramoops_transmit_ready,
++	.transmit_data = ramoops_transmit_data,
++	.receive_ready = ramoops_receive_ready,
++	.receive_data = ramoops_receive_data,
++	.device = SERIAL_RAMOOPS
++};
++
++static bool
++ramoops_probe(void)
++{
++	uint64_t base = 0;
++	uint32_t size = 0x40000;
++	uint32_t screen = 1;
++	const PE_Video *video = &PE_state.video;
++
++	if (!PE_parse_boot_argn("ramoops", &base, sizeof(base)) || base == 0 || (base & PAGE_MASK) != 0) {
++		return false;
++	}
++	PE_parse_boot_argn("ramoops-size", &size, sizeof(size));
++	PE_parse_boot_argn("ramoops-screen", &screen, sizeof(screen));
++	if (size <= sizeof(struct ramoops_zone) || (size & PAGE_MASK) != 0) {
++		return false;
++	}
++
++	ramoops_zone = (volatile struct ramoops_zone *)ml_io_map_wcomb(base, size);
++	ramoops_capacity = size - (uint32_t)sizeof(struct ramoops_zone);
++	if (ramoops_zone->signature != RAMOOPS_SIGNATURE || ramoops_zone->start >= ramoops_capacity ||
++	    ramoops_zone->size > ramoops_capacity) {
++		ramoops_zone->start = 0;
++		ramoops_zone->size = 0;
++		ramoops_zone->signature = RAMOOPS_SIGNATURE;
++	}
++
++	if (screen != 0 && video->v_baseAddr != 0 && video->v_depth == 32) {
++		ramoops_stride = (uint32_t)(video->v_rowBytes / sizeof(uint32_t));
++		ramoops_width = (uint32_t)video->v_width;
++		ramoops_columns = ramoops_width / RAMOOPS_CELL_W;
++		ramoops_rows = (uint32_t)video->v_height / RAMOOPS_CELL_H;
++		ramoops_pixels = (volatile uint32_t *)ml_io_map_wcomb(video->v_baseAddr & ~(vm_offset_t)PAGE_MASK,
++		    round_page(video->v_rowBytes * video->v_height));
++		ramoops_clear_row(0);
++	}
++	return true;
++}
++
++/*****************************************************************************/
++
+ static void
+ register_serial_functions(struct pe_serial_functions *fns)
+ {
+@@ -819,11 +988,15 @@
+ 		return gPESF != NULL;
+ 	}
+ 
++	if (ramoops_probe()) {
++		register_serial_functions(&ramoops_serial_functions);
++	}
++
+ 	soc_base = pe_arm_get_soc_base_phys();
+ 
+ 	if (soc_base == 0) {
+ 		uart_initted = true;
+-		return 0;
++		return gPESF != NULL;
+ 	}
+ 
+ 	PE_parse_boot_argn("disable-uart-irq", &disable_uart_irq, sizeof(disable_uart_irq));
