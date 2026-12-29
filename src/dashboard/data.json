@@ -579,7 +579,7 @@
    "id": "remote",
    "path": "src/remote/README.md",
    "title": "远程调试",
-   "md": "# 远程调试\n\n平板可以接在本机，也可以接在 MacBook 上，两种方式用同一条命令，随时切换：\n\n```sh\nbash src/remote/pad.sh where          # 平板在哪里\nbash src/remote/pad.sh shell id       # 之后的参数与 adb 相同，push 和 pull 直接使用本机路径\n```\n\n接在 MacBook 上时，脚本经 Tailscale 建立一条临时 SSH 隧道，使用 MacBook 的 adb。端口只监听两边的 `127.0.0.1`，命令结束就关闭。两边的 adb 版本要一致，否则会互相重启服务。\n\n## 准备\n\n- 本机 `~/.ssh/config` 里有主机 `t870-mac`，使用专用密钥 `id_ed25519_t870_macbook`。要取消授权，删除 MacBook 的 `~/.ssh/authorized_keys` 中以 `t870-remote` 结尾的一行。\n- MacBook 打开“远程登录”，用 Homebrew 安装 `android-platform-tools`；使用期间接电源，并运行 `caffeinate -dims`。\n\n## 限制\n\nOdin 只有 Windows 版。首次写入和恢复演练要把平板直接接到本机。\n"
+   "md": "# 远程调试\n\n平板可以接在本机，也可以接在远程电脑上，两种方式用同一条命令，随时切换：\n\n```sh\nbash src/remote/pad.sh where          # 平板在哪里\nbash src/remote/pad.sh shell id       # 之后的参数与 adb 相同，push 和 pull 直接使用本机路径\nPAD_SSH=t870-mac bash src/remote/pad.sh where    # 接在 MacBook 上时\n```\n\n接在远程电脑上时，脚本经 Tailscale 建立一条临时 SSH 隧道，使用那台电脑的 adb。端口只监听两边的 `127.0.0.1`，命令结束就关闭。两边的 adb 协议版本要一致，否则会互相重启服务。\n\n## 远程电脑\n\n两台电脑使用同一把专用密钥 `id_ed25519_t870_macbook`，主机名写在本机的 `~/.ssh/config`。\n\n| 主机名 | 电脑 | 用途 | 取消授权 |\n| --- | --- | --- | --- |\n| `t870-win`（默认） | Windows 笔记本 | 有 Odin，用于写入和恢复 | 删除 `~\\.ssh\\authorized_keys` 和 `C:\\ProgramData\\ssh\\administrators_authorized_keys` 中以 `t870` 结尾的一行 |\n| `t870-mac` | MacBook | 日常 adb 调试 | 删除 `~/.ssh/authorized_keys` 中以 `t870-remote` 结尾的一行 |\n\n- Windows：开启 OpenSSH 服务器，防火墙只允许 `100.64.0.0/10`；安装 adb 和三星 USB 驱动。`authorized_keys` 只能由 SYSTEM、管理员和本人访问，否则 SSH 会忽略它。\n- MacBook：打开“远程登录”，用 Homebrew 安装 `android-platform-tools`。\n- 使用期间接电源，不要休眠。\n\n## 限制\n\nOdin 是图形界面程序，只有 Windows 版，需要有人在那台电脑前操作。进入下载模式和 TWRP 也要有人按平板的实体键。\n"
   },
   {
    "id": "kernel",

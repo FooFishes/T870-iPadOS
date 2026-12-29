@@ -8,6 +8,7 @@
 /t870/firmware/
 /t870/device-tree/
 /t870/logs/
+/t870/build/
 
 # 任何位置都不提交的系统镜像、固件和设备备份
 *.ipsw
