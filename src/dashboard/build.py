@@ -7,7 +7,7 @@ DOCS = [("readme", "README.md", "项目说明"), ("progress", "PROGRESS.md", "�
         ("hardware", "t870/hardware.md", "本机硬件实测"), ("t870", "t870/README.md", "本机资料目录"),
         ("ref", "ref/README.md", "参考仓库索引"), ("ref-t870", "ref/t870-hardware.md", "他人的 T870 资料"),
         ("third-party", "third-party/README.md", "第三方文件说明"), ("src", "src/README.md", "代码目录说明"),
-        ("device", "src/device/README.md", "设备层说明"), ("kernel", "src/kernel/README.md", "内核构建说明")]
+        ("device", "src/device/README.md", "设备层说明"), ("remote", "src/remote/README.md", "远程调试"), ("kernel", "src/kernel/README.md", "内核构建说明")]
 read = lambda p: (ROOT / p).read_text(encoding="utf-8")
 plain = lambda s: re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s).replace("**", "").replace("`", "").strip()
 
