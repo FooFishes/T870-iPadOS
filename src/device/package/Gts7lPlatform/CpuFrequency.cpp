@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: MIT
+// 处理器频率。三个频率域（4 个 A55、3 个 A77、1 个高频 A77）各有一组 EPSS 寄存器，
+// 里面有厂商固件写好的频率表；写入表中的序号后，由硬件同时调整频率和电压，过热时也由硬件自行降频。
+// 引导程序把频率停在哪一档，系统就一直用哪一档，因为 iPadOS 没有这颗芯片的调频驱动。
+//
+// 启动参数
+//   gts7l-cpufreq=1  只记录频率表、当前档位和实测频率
+//   gts7l-cpufreq=2  另外把每个域切到最高一档
+#include "../Common/Registers.h"
+#include <pexpert/pexpert.h>
+
+extern "C" unsigned int cpu_broadcast_xcall_simple (boolean_t self, void (*function)(void *), void *argument);
+extern "C" int cpu_number (void);
+
+namespace {
+struct Domain { uint32_t Address, FirstCpu, Cpus; };
+constexpr Domain  mDomains[] = { { 0x18591000, 0, 4 }, { 0x18592000, 4, 3 }, { 0x18593000, 7, 1 } };
+enum : unsigned { State = 0x20, Control = 0xb0, Table = 0x100, Request = 0x320, Rows = 40 };
+
+unsigned  mMode;
+unsigned  mMeasured[8];  // MHz
+
+// 频率表的一行：[31:30] 为 0 时固定用 300 MHz，否则是 19.2 MHz 的倍数
+unsigned Megahertz (uint32_t row) { return (row >> 30) == 0 ? 300 : (row & 0xff) * 192 / 10; }
+
+// 每条加法依赖上一条，正好一个周期。运行时中断是关着的，300 MHz 时约 3 毫秒
+void Measure (void *)
+{
+  uint64_t  loops = 125000, value = 0;
+  uint64_t  start = __builtin_arm_rsr64 ("CNTVCT_EL0");
+  __asm__ volatile ("isb\n1:\n"
+                    "add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n"
+                    "add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n"
+                    "subs %0, %0, #1\n b.ne 1b\n isb\n" : "+r" (loops), "+r" (value) : : "cc");
+  uint64_t  ticks = __builtin_arm_rsr64 ("CNTVCT_EL0") - start;
+  int       cpu = cpu_number ();
+  if ((cpu >= 0) && (cpu < 8) && (ticks != 0)) {
+    mMeasured[cpu] = static_cast<unsigned>(value * (__builtin_arm_rsr64 ("CNTFRQ_EL0") / 1000) / ticks / 1000);
+  }
+}
+
+void LogDomain (const Domain &domain)
+{
+  Registers  registers;
+  if (!registers.adopt (mapPhysical (domain.Address, 0x1000, 0))) {
+    IOLog ("Gts7lCpuFrequency: cannot map %x\n", domain.Address);
+    return;
+  }
+  // 表的末尾重复最后一行
+  unsigned  last = 0;
+  while ((last + 1 < Rows) && (Megahertz (registers.read (Table + 4 * (last + 1))) > Megahertz (registers.read (Table + 4 * last)))) { last++; }
+  uint32_t  state = registers.read (State), request = registers.read (Request);
+  IOLog ("Gts7lCpuFrequency: cpu %u-%u, enable %x control %x, state %x = %u MHz, request %u, %u rows %u to %u MHz\n", domain.FirstCpu,
+         domain.FirstCpu + domain.Cpus - 1, registers.read (0), registers.read (Control), state, (state & 0xff) * 192 / 10, request, last + 1,
+         Megahertz (registers.read (Table)), Megahertz (registers.read (Table + 4 * last)));
+  if ((mMode >= 2) && (last != 0)) {
+    // 控制寄存器的最低位表示每个核心有自己的请求
+    unsigned  requests = (registers.read (Control) & 1) != 0 ? domain.Cpus : 1;
+    for (unsigned i = 0; i < requests; i++) { registers.write (Request + 4 * i, last); }
+  }
+  registers.release ();
+}
+}  // namespace
+
+extern "C" void gts7l_cpufreq_start (void)
+{
+  if (!PE_parse_boot_argn ("gts7l-cpufreq", &mMode, sizeof (mMode)) || (mMode == 0)) { return; }
+  Measure (nullptr);
+  int  cpu = cpu_number ();
+  IOLog ("Gts7lCpuFrequency: cpu %d runs at %u MHz\n", cpu, (cpu >= 0) && (cpu < 8) ? mMeasured[cpu] : 0);
+  for (const Domain &domain : mDomains) { LogDomain (domain); }
+}
+
+// 所有核心都启动之后调用
+extern "C" void gts7l_cpufreq_log (void)
+{
+  if (mMode == 0) { return; }
+  cpu_broadcast_xcall_simple (TRUE, Measure, nullptr);
+  IOLog ("Gts7lCpuFrequency: measured %u %u %u %u, %u %u %u, %u MHz\n", mMeasured[0], mMeasured[1], mMeasured[2], mMeasured[3],
+         mMeasured[4], mMeasured[5], mMeasured[6], mMeasured[7]);
+}

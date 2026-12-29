@@ -152,11 +152,14 @@ static bool publishFactoryData ()
   return done;
 }
 
+extern "C" void gts7l_cpufreq_log (void);  // CpuFrequency.cpp
+
 // 在单独的线程里等其他核心都启动之后再读，不影响自动重启
 static void LogCores (void *, wait_result_t)
 {
   IOSleep (10000);
   LogCoreStartup ();
+  gts7l_cpufreq_log ();
   cpu_broadcast_xcall_simple (TRUE, ReadCore, nullptr);
   // 为 0 时线程池不会派出任何线程，通常是设备树里缺少 unixnu,cluster-type
   IOLog ("Gts7lPlatform: thread pool width %u background, %u default\n", qos_max_parallelism (2, 1), qos_max_parallelism (4, 1));
@@ -169,6 +172,7 @@ static void LogCores (void *, wait_result_t)
 extern "C" void gts7l_trace_start (void);  // SyscallTrace.cpp
 extern "C" void gts7l_stuck_start (void);
 extern "C" void gts7l_top_start (void);  // SyscallTrace.cpp
+extern "C" void gts7l_cpufreq_start (void);  // CpuFrequency.cpp
 extern "C" void gts7l_ufs_start (void);  // package/Gts7lUfs
 extern "C" void gts7l_touch_start (void);  // package/Gts7lTouch
 
@@ -198,6 +202,7 @@ extern "C" void gts7l_platform_start (void)
     IOLog ("Gts7lPlatform: factory data %s\n", publishFactoryData () ? "published" : "FAILED");
   }
 
+  gts7l_cpufreq_start ();
   gts7l_trace_start ();
   gts7l_stuck_start ();
   gts7l_top_start ();
