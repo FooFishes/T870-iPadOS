@@ -1,2 +1,3 @@
 # 本机的 XNU 补丁，每行一个，按应用顺序
 ramoops-console.patch
+platform-start.patch

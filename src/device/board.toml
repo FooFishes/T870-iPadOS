@@ -17,7 +17,7 @@ include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot"]
 defconfig = "gts7lwifi_defconfig"
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8250.config", "os:configs/ipados.config"]
 patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "device:patches/xnu/upstream-deps.series", "os:patches/xnu/series", "device:patches/xnu/series"]
-# 数组会整体替换继承值：前八项与上游 arm64 配置相同，最后一项是本机的
+# 数组会整体替换继承值：前八项与上游 arm64 配置相同，最后两项是本机的
 archives = [
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
@@ -28,6 +28,7 @@ archives = [
   "build-mockfs-fixture.py",
   "build-libpthread-kernel.py",
   "build-absent-symbols.py",
+  "build-gts7l-platform.py",
 ]
 
 [device_tree]
@@ -36,7 +37,8 @@ include_dirs = ["soc:dts"]
 
 [payload]
 # ramoops 是 patches/xnu/ramoops-console.patch 加的控制台，地址与 UEFI 的日志区相同
-kernel_args = ["-v", "serial=3", "debug=0x14e", "ramoops=0x9fa40000"]
+# debug 里的 0x100000 使 panic 后直接重启；ps-hold、autoreset、gts7l-pmgr 见 package/Gts7lPlatform
+kernel_args = ["-v", "serial=3", "debug=0x10014e", "ramoops=0x9fa40000", "ps-hold=0xc264000", "autoreset=120", "gts7l-pmgr=1"]
 
 [payload.adt]
 chip_id = "8011" # iPad7,1 的 A10X，与系统镜像一致

@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MIT
+// SM-T870 的平台服务：给 AMFI 提供电源管理器服务，以及重启。
+//
+// 启动参数
+//   gts7l-pmgr=1        发布 ApplePMGRNub
+//   ps-hold=<物理地址>  PS_HOLD 寄存器，写 0 使电源芯片复位；不给时只用 PSCI
+//   autoreset=<秒>      启动后经过这段时间就重启，用于无按键的测试
+//
+// 重启后进入哪个系统由 UEFI 写好的重启原因决定，见 src/uefi 的 ResetMark.c
+#include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOService.h>
+#include <libkern/OSKextLib.h>
+#include <pexpert/pexpert.h>
+extern "C" {
+#include <kern/clock.h>
+#include <kern/thread_call.h>
+// osfmk/arm64/machine_routines.h 只对 Mach 内部公开这个函数
+vm_offset_t ml_io_map (vm_offset_t physical, vm_size_t size);
+}
+
+static volatile uint32_t *psHold;
+
+static uint64_t psci (uint64_t function)
+{
+  register uint64_t x0 __asm__ ("x0") = function;
+  register uint64_t x1 __asm__ ("x1") = 0;
+  register uint64_t x2 __asm__ ("x2") = 0;
+  register uint64_t x3 __asm__ ("x3") = 0;
+  __asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+                    "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+  return x0;
+}
+
+// panic 时中断已关闭，只能直接数计数器
+static void spin (unsigned milliseconds)
+{
+  const uint64_t frequency = __builtin_arm_rsr64 ("CNTFRQ_EL0");
+  const uint64_t start = __builtin_arm_rsr64 ("CNTVCT_EL0");
+  while (__builtin_arm_rsr64 ("CNTVCT_EL0") - start < frequency / 1000 * milliseconds) { __asm__ volatile ("isb"); }
+}
+
+static int haltRestart (unsigned int type)
+{
+  const bool restart = type == kPERestartCPU || type == kPEPanicRestartCPU;
+  if (!restart && type != kPEHaltCPU) { return 0; }
+  __asm__ volatile ("dsb sy");
+  if (restart && psHold) {
+    *psHold = 0;
+    __asm__ volatile ("dsb sy");
+    spin (2000);
+  }
+  psci (restart ? 0x84000009 : 0x84000008);  // SYSTEM_RESET : SYSTEM_OFF
+  spin (2000);
+  return -1;
+}
+
+static void autoReset (thread_call_param_t, thread_call_param_t)
+{
+  IOLog ("Gts7lPlatform: autoreset\n");
+  haltRestart (kPERestartCPU);
+}
+
+// AMFI 等待 ApplePMGRNub 服务，然后读写它的 AON 寄存器。没有绑定 ApplePMGR 的 nub 读出 0xffffffff，
+// 写入被忽略，这正是没有苹果电源管理器时应有的结果，因此直接发布一个原版对象，不伪造驱动。
+static bool publishPowerManagerNub ()
+{
+  if (OSKextLoadKextWithIdentifier ("com.apple.driver.ApplePMGR") != kOSReturnSuccess) { return false; }
+  IOService *platform = IOService::getPlatform ();
+  OSObject *object = OSMetaClass::allocClassWithName ("ApplePMGRNub");
+  IOService *nub = OSDynamicCast (IOService, object);
+  if (!platform || !nub || !nub->init ()) {
+    OSSafeReleaseNULL (object);
+    return false;
+  }
+  nub->setName ("gts7l-pmgr");
+  if (!nub->attach (platform)) {
+    nub->release ();
+    return false;
+  }
+  nub->registerService ();
+  nub->release ();
+  return true;
+}
+
+extern "C" void gts7l_platform_start (void)
+{
+  unsigned value = 0;
+  if (PE_parse_boot_argn ("ps-hold", &value, sizeof (value)) && value) {
+    psHold = reinterpret_cast<volatile uint32_t *> (ml_io_map (value & ~PAGE_MASK, PAGE_SIZE) + (value & PAGE_MASK));
+  }
+  PE_halt_restart = haltRestart;
+
+  unsigned seconds = 0;
+  if (PE_parse_boot_argn ("autoreset", &seconds, sizeof (seconds)) && seconds) {
+    uint64_t deadline;
+    clock_interval_to_deadline (seconds, kSecondScale, &deadline);
+    thread_call_enter_delayed (thread_call_allocate (autoReset, nullptr), deadline);
+  }
+  IOLog ("Gts7lPlatform: ps-hold 0x%x, autoreset %u s\n", psHold ? value : 0, seconds);
+
+  unsigned pmgr = 0;
+  if (PE_parse_boot_argn ("gts7l-pmgr", &pmgr, sizeof (pmgr)) && pmgr) {
+    IOLog ("Gts7lPlatform: ApplePMGRNub %s\n", publishPowerManagerNub () ? "published" : "FAILED");
+  }
+}

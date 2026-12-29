@@ -1,0 +1,14 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -782,6 +782,10 @@
+ 	boot_progress_stage("original PMGR nub returned");
+ #endif
+ 
++	/* package/Gts7lPlatform：重启、电源管理器服务 */
++	extern void gts7l_platform_start(void);
++	gts7l_platform_start();
++
+ 	/*
+ 	 * Initialize the calendar.
+ 	 */

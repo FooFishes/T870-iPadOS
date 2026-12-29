@@ -1,5 +1,5 @@
 # 在 arch、soc、os 三层配置之后应用，只写本机需要改变的项
 # 面板 framebuffer 等保留区不在 XNU 的内存窗口里，panic 日志区由设备树给出
 CONFIG_XNU_DT_PANIC_REGION=y
-# 本机没有提供的可选接口，见 scripts/build-absent-symbols.py
-CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/absent-symbols/libAbsentSymbols.a"
+# 本机没有提供的可选接口（scripts/build-absent-symbols.py）和本机的内核模块（package/Gts7lPlatform）
+CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/absent-symbols/libAbsentSymbols.a {tree}/build/gts7l-platform/libGts7lPlatform.a"
