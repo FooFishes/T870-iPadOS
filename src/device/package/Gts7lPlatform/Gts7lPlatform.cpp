@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-// SM-T870 的平台服务：给 AMFI 提供电源管理器服务，以及重启。
+// SM-T870 的平台服务：给 AMFI 提供电源管理器服务，发布一份空的出厂信息，以及重启。
 //
 // 启动参数
 //   gts7l-pmgr=1        发布 ApplePMGRNub
+//   gts7l-syscfg=1      发布空的出厂信息
 //   ps-hold=<物理地址>  PS_HOLD 寄存器，写 0 使电源芯片复位；不给时只用 PSCI
 //   autoreset=<秒>      启动后经过这段时间就重启，用于无按键的测试
 //
@@ -18,6 +19,8 @@ extern "C" {
 #include <kern/thread.h>
 // osfmk/arm64/machine_routines.h 只对 Mach 内部公开这个函数
 vm_offset_t ml_io_map (vm_offset_t physical, vm_size_t size);
+// osfmk/kern/sched_prim.h
+uint32_t qos_max_parallelism (int qos, uint64_t options);
 }
 
 static volatile uint32_t *psHold;
@@ -124,12 +127,39 @@ static void ReadCore (void *)
   }
 }
 
+// 苹果设备把序列号、地区等出厂信息存在 SysCfg 里，由同名的驱动提供给 MobileGestalt。
+// 没有这个服务时，MobileGestaltHelper 每次查询都要持锁等待 5 秒以上，backboardd 等进程全排在后面，画面出不来。
+// 这里发布一份条目数为 0 的 SysCfg，查询会立即得到“没有”。
+class AppleDiagnosticDataAccessReadOnly : public IOService
+{
+  OSDeclareDefaultStructors (AppleDiagnosticDataAccessReadOnly)
+};
+OSDefineMetaClassAndStructors (AppleDiagnosticDataAccessReadOnly, IOService)
+
+static bool publishFactoryData ()
+{
+  static const uint32_t header[6] = { 0x53436667, sizeof (header), sizeof (header), 1, 0, 0 };  // 标记、长度、上限、版本、大端、条目数
+  auto    *service = new AppleDiagnosticDataAccessReadOnly;
+  OSData  *data = OSData::withBytes (header, sizeof (header));
+  bool    done = false;
+  if ((service != nullptr) && (data != nullptr) && service->init () && service->attach (IOService::getResourceService ())) {
+    service->setProperty ("AppleDiagnosticDataSysCfg", data);
+    service->registerService ();
+    done = true;
+  }
+  OSSafeReleaseNULL (data);
+  OSSafeReleaseNULL (service);
+  return done;
+}
+
 // 在单独的线程里等其他核心都启动之后再读，不影响自动重启
 static void LogCores (void *, wait_result_t)
 {
   IOSleep (10000);
   LogCoreStartup ();
   cpu_broadcast_xcall_simple (TRUE, ReadCore, nullptr);
+  // 为 0 时线程池不会派出任何线程，通常是设备树里缺少 unixnu,cluster-type
+  IOLog ("Gts7lPlatform: thread pool width %u background, %u default\n", qos_max_parallelism (2, 1), qos_max_parallelism (4, 1));
   for (int i = 0; i < 8; i++) {
     IOLog ("Gts7lPlatform: cpu %d midr 0x%llx mmfr0 0x%llx, 16K pages %s\n", i, mCores[i].Midr, mCores[i].Mmfr0,
            mCores[i].Midr == 0 ? "unknown (core not running)" : ((mCores[i].Mmfr0 >> 20) & 15) != 0 ? "yes" : "no");
@@ -137,6 +167,8 @@ static void LogCores (void *, wait_result_t)
 }
 
 extern "C" void gts7l_trace_start (void);  // SyscallTrace.cpp
+extern "C" void gts7l_stuck_start (void);
+extern "C" void gts7l_top_start (void);  // SyscallTrace.cpp
 extern "C" void gts7l_ufs_start (void);  // package/Gts7lUfs
 
 extern "C" void gts7l_platform_start (void)
@@ -160,7 +192,14 @@ extern "C" void gts7l_platform_start (void)
     IOLog ("Gts7lPlatform: ApplePMGRNub %s\n", publishPowerManagerNub () ? "published" : "FAILED");
   }
 
+  unsigned factory = 0;
+  if (PE_parse_boot_argn ("gts7l-syscfg", &factory, sizeof (factory)) && factory) {
+    IOLog ("Gts7lPlatform: factory data %s\n", publishFactoryData () ? "published" : "FAILED");
+  }
+
   gts7l_trace_start ();
+  gts7l_stuck_start ();
+  gts7l_top_start ();
 
   thread_t  thread;
   if (kernel_thread_start (LogCores, nullptr, &thread) == KERN_SUCCESS) {
