@@ -18,6 +18,10 @@ bool gpu_service_leave_secure_mode();
 bool gpu_service_start_interrupts();
 // 定时调用，打印中断里记下的错误
 void gpu_service_tick();
+// 停下图形核心的总线，返回没有回应的步骤
+unsigned gpu_service_halt();
+// 故意让 GPU 停在一条永远等不到的命令上，再复位并确认它能继续工作。只用于测试
+bool gpu_service_test_restart();
 // 登记 NativeAdrenoGpu 服务。之后系统里的程序可以打开它
 bool gpu_service_publish();
 // 登记 iPadOS 的 Metal 能找到的 AGXAccelerator。它需要数据卷里的 Metal 插件

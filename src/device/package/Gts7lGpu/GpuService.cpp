@@ -19,6 +19,7 @@ unsigned native_adreno_accelerator_instance_size(void);
 IOService *native_adreno_published_service(void);
 OSReturn OSKextLoadKextWithIdentifier(const char *);
 void native_adreno_gpu_interrupt(uint32_t status);
+void native_adreno_set_restart(NativeAdrenoRestart restart, void *cookie);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
 extern volatile uint64_t native_adreno_fence_wake[8];
 extern volatile uint32_t native_adreno_cp_aperture[4], native_adreno_cp_check[6], native_adreno_table_switches[8];
@@ -51,6 +52,7 @@ void coreWrite(void *, uint32_t reg, uint32_t value) { at.gpu->write(4 * reg, va
 int ringRead(void *, uint32_t reg, uint32_t *value) { *value = readRegister(reg); return 0; }
 int ringWrite(void *, uint32_t reg, uint32_t value) { at.gpu->write(4 * reg, value); return 0; }
 int order(void *) { barrier(); return 0; }
+void delay(void *, unsigned us) { IODelay(us); }
 uint64_t microseconds(void *) {
   uint64_t ns = 0;
   absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
@@ -103,7 +105,47 @@ bool run(const char *what, const gpu_ring &commands) {
   LOG("%s: done in %llu us, interrupts %08x", what, microseconds(nullptr) - begin, readRegister(GPU_RBBM_INT_0_STATUS));
   return true;
 }
+
+bool leaveSecureMode() {
+  uint32_t space[64];
+  gpu_ring commands = {space, 0, sizeof space, 0, 0, 0};
+  const uint32_t off = 0;
+  return gpu_ring_packet(&commands, 0, GPU_OP_SET_SECURE_MODE, &off, 1) && run("secure mode off", commands);
+}
+bool initializeProcessor() {
+  uint32_t space[64];
+  gpu_ring commands = {space, 0, sizeof space, 0, 0, 0};
+  return gpu_ring_me_init(&commands, 0) && run("CP start", commands);
+}
+
+volatile bool interruptsOn;
+// GPU 停住时由公共组件调用：复位图形核心，从编号 completed 之后继续。安全固件已经在运行，不用再加载
+IOReturn restart(void *, NativeAdrenoRing *target, uint32_t completed) {
+  uint64_t begin = microseconds(nullptr);
+  gpu_service_log("before the restart");
+  unsigned silent = gpu_core_reset(&coreIo, delay);
+  gpu_core_setup(&coreIo);
+  IOReturn status = target->restart(completed);
+  if (status) { LOG("restart: ring error %x", status); return status; }
+  gpu_ring hardware = {words(Ring), GpuRingIova, GpuRingBytes, 0, 0, GpuMemptrsIova};
+  gpu_core_start(&coreIo, &hardware, GpuSqeIova);
+  bool ok = initializeProcessor() && leaveSecureMode();
+  if (interruptsOn) at.gpu->write(4 * GPU_RBBM_INT_0_MASK, errorBits | fenceBit);
+  LOG("restart: %s, bus %x, %llu us", ok ? "done" : "FAILED", silent, microseconds(nullptr) - begin);
+  return ok ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+// 图形核心的实际频率：CP 的 0 号计数器数的是核心时钟
+unsigned coreKilohertz() {
+  uint64_t begin = microseconds(nullptr);
+  uint32_t first = readRegister(GPU_RBBM_PERFCTR_CP_0);
+  IODelay(2000);
+  uint32_t second = readRegister(GPU_RBBM_PERFCTR_CP_0);
+  return static_cast<unsigned>((second - first) * 1000ull / (microseconds(nullptr) - begin));
+}
 }  // namespace
+
+unsigned gpu_service_halt() { return gpu_core_halt_bus(&coreIo, delay); }
 
 void gpu_service_log(const char *when) {
   LOG("%s: read %x write %x, status %08x %08x, interrupts %08x, cp fault %08x interrupts %08x protect %08x status1 %08x, ib %08x%08x %x", when,
@@ -131,6 +173,7 @@ bool gpu_service_start_interrupts() {
   IOReturn status = armcpu_spi_attach(gpuInterrupt, false, interrupted, nullptr, &line, &core);
   if (status) { LOG("interrupt %u: error %x", gpuInterrupt, status); return false; }
   at.gpu->write(4 * GPU_RBBM_INT_0_MASK, errorBits | fenceBit);
+  interruptsOn = true;
   barrier();
   // 提交一次空的完成标志，确认中断能到
   uint32_t fence = 0, seen = 0;
@@ -184,19 +227,16 @@ bool gpu_service_start_core() {
   if (status) { LOG("ring: error %x", status); return false; }
   gpu_ring hardware = {words(Ring), GpuRingIova, GpuRingBytes, 0, 0, GpuMemptrsIova};
   gpu_core_start(&coreIo, &hardware, GpuSqeIova);
-  uint32_t space[64];
-  gpu_ring commands = {space, 0, sizeof space, 0, 0, 0};
-  return gpu_ring_me_init(&commands, 0) && run("CP start", commands);
+  return initializeProcessor();
 }
 
 bool gpu_service_leave_secure_mode() {
+  if (!leaveSecureMode()) return false;
+  LOG("core clock %u kHz", coreKilohertz());
   uint32_t space[64];
   gpu_ring commands = {space, 0, sizeof space, 0, 0, 0};
-  const uint32_t off = 0;
-  if (!gpu_ring_packet(&commands, 0, GPU_OP_SET_SECURE_MODE, &off, 1) || !run("secure mode off", commands)) return false;
   // 让 GPU 写一个数，再用完成标志确认
   const uint32_t store[3] = {static_cast<uint32_t>(GpuScratchIova), static_cast<uint32_t>(GpuScratchIova >> 32), 0x650a870};
-  commands.next = 0;
   if (!gpu_ring_packet(&commands, 0, GPU_OP_MEM_WRITE, store, 3)) return false;
   uint32_t fence = 0, seen = 0;
   uint64_t begin = microseconds(nullptr);
@@ -208,6 +248,23 @@ bool gpu_service_leave_secure_mode() {
   if (result == NativeAdrenoRingFenceComplete && scratch[0] == store[2]) return true;
   gpu_service_log("memory write");
   return false;
+}
+
+bool gpu_service_test_restart() {
+  // 等一个永远不会出现的值（CP_WAIT_REG_MEM：相等时继续，读内存）
+  const uint64_t target = GpuScratchIova + 0x40;
+  const uint32_t forever[6] = {3 | 1u << 4, static_cast<uint32_t>(target), static_cast<uint32_t>(target >> 32), 0xdead, 0xffffffff, 16}, nothing = 0;
+  uint32_t space[64], hung = 0, next = 0, seen = 0;
+  gpu_ring commands = {space, 0, sizeof space, 0, 0, 0};
+  if (!gpu_ring_packet(&commands, 0, GPU_OP_WAIT_REG_MEM, forever, 6) || ring.submit(space, commands.next, &hung)) return false;
+  NativeAdrenoRingFence stuck = ring.wait(hung, &ringClock, 20000, &seen);
+  if (stuck != NativeAdrenoRingFenceTimeout) { LOG("hang test: the GPU did not stop (%d)", stuck); return false; }
+  if (restart(nullptr, &ring, hung)) return false;
+  commands.next = 0;
+  IOReturn status = gpu_ring_packet(&commands, 0, GPU_OP_NOP, &nothing, 1) ? ring.submit(space, commands.next, &next) : kIOReturnError;
+  NativeAdrenoRingFence result = status ? NativeAdrenoRingFenceArgument : ring.wait(next, &ringClock, 100000, &seen);
+  LOG("hang test: %s, fence %u of %u after the restart, error %x", result == NativeAdrenoRingFenceComplete ? "passed" : "FAILED", seen, next, status);
+  return result == NativeAdrenoRingFenceComplete;
 }
 
 bool gpu_service_publish() {
@@ -231,6 +288,7 @@ bool gpu_service_publish() {
   if (status) { LOG("submission: error %x", status); return false; }
   ring.setTimeline(true);
   // 由 CP 切换每个程序的页表；上游发布时会实际试一次，不成功就改由 CPU 切换
+  native_adreno_set_restart(restart, nullptr);
   native_adreno_cp_aperture[0] = 1;
   native_adreno_cp_aperture[1] = 0;
   status = native_adreno_publish(NativeAdrenoGpuContextVm(), &submissions, &ring, &ringClock, &timer, &info, inputBits, outputBits);

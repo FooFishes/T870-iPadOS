@@ -267,6 +267,7 @@ AdrenoHfiStartupConfig startup;
 bool startGmu(uint32_t id1) {
   size_t size = static_cast<size_t>(gts7l_gpu_gmu_end - gts7l_gpu_gmu_start);
   if (size < 16) { LOG("the image has no GMU firmware"); return false; }
+  A650GmuDdrVote = 1;   // 由 GMU 为 GPU 请求内存带宽，这个内核没有别的地方会请求
   AdrenoHfiStartupStatus tables = A650GmuBuildStartup(resources.gfx, resources.gfx_bytes, resources.mx, resources.mx_bytes, resources.cx,
                                                       resources.cx_bytes, resources.mc0, resources.sh0, resources.acv, resources.cn0, &startup);
   if (tables != AdrenoHfiStartupSuccess) { LOG("performance tables: status %d", tables); return false; }
@@ -295,22 +296,15 @@ bool gmuRunning, coreRunning;
 
 // 停下 GMU 并撤销它的供电请求，顺序同 Linux 的 a6xx_bus_clear_pending_transactions、a6xx_gmu_force_off 和 a6xx_rpmh_stop
 void stopGmu() {
-  const Registers &gpu = windows[A650GpuWinGpu], &core = windows[A650GpuWinGmu];
-  unsigned halted = 0, stopped = 0;
-  if (coreRunning) {
-    gpu.write(4 * GPU_RBBM_GBIF_HALT, 1);
-    while (halted < 1000 && !(gpu.read(4 * (GPU_RBBM_GBIF_HALT + 1)) & 1)) { IODelay(1); halted++; }
-    gpu.write(4 * GPU_GBIF_HALT, 1);
-    while (halted < 2000 && !(gpu.read(4 * (GPU_GBIF_HALT + 1)) & 1)) { IODelay(1); halted++; }
-    gpu.write(4 * GPU_GBIF_HALT, 2);
-    while (halted < 3000 && !(gpu.read(4 * (GPU_GBIF_HALT + 1)) & 2)) { IODelay(1); halted++; }
-  }
+  const Registers &core = windows[A650GpuWinGmu];
+  unsigned stopped = 0;
+  int halted = coreRunning ? static_cast<int>(gpu_service_halt()) : -1;
   core.write(GmuReset, 1);
   core.write(GmuSequencerRequest, 1);
   while (stopped < 1000 && !(windows[A650GpuWinRscc].read(sequencerStatus) & 1u << 16)) { IODelay(10); stopped++; }
   core.write(GmuSequencerRequest, 0);
   coreRunning = gmuRunning = false;
-  LOG("stopped: bus halt %u us, GMU reset %x, sequencer %08x after %u us", halted, core.read(GmuReset), windows[A650GpuWinRscc].read(sequencerStatus), stopped * 10);
+  LOG("stopped: bus halt %d, GMU reset %x, sequencer %08x after %u us", halted, core.read(GmuReset), windows[A650GpuWinRscc].read(sequencerStatus), stopped * 10);
 }
 
 // ---- 图形核心 ----
@@ -419,8 +413,12 @@ void watch(uint32_t id1) {
 void startGraphics(uint32_t id0, uint32_t id1) {
   LOG("step 5: GX power");
   A650GmuGxResult gx;
-  A650GmuStatus status = A650GmuPowerGx(&gmu, 1, &gx);
-  LOG("GX: status %d, vote %u error %x, %u polls info %08x, power %08x -> %08x, %s", status, gx.vote_status, gx.vote_error, gx.oob_polls, gx.oob_info,
+  // 档位 1 到 7 对应 305、400、441.6、490、525、587、670 MHz。本机芯片（Adreno650v3）的原厂驱动也用到 670
+  unsigned speed = 7;
+  PE_parse_boot_argn("gts7l-gpu-speed", &speed, sizeof(speed));
+  if (speed < 1 || speed > 7) speed = 1;
+  A650GmuStatus status = A650GmuPowerGx(&gmu, speed, &gx);
+  LOG("GX: speed %u status %d, vote %u error %x, %u polls info %08x, power %08x -> %08x, %s", speed, status, gx.vote_status, gx.vote_error, gx.oob_polls, gx.oob_info,
       gx.gx_before, gx.gx_after, gx.gx_on ? "on" : "OFF");
   if (!gx.gx_on) { logFault(gmuSpace, id1); return; }
   const Registers &gpu = windows[A650GpuWinGpu];
@@ -442,6 +440,8 @@ void startGraphics(uint32_t id0, uint32_t id1) {
   LOG("step 7: secure mode");
   if (!startZap() || !gpu_service_leave_secure_mode() || level < 9) return;
   LOG("step 8: service");
+  uint32_t hang = 0;
+  if (PE_parse_boot_argn("gts7l-gpu-hang", &hang, sizeof(hang)) && hang && !gpu_service_test_restart()) return;
   gpu_service_start_interrupts();   // 收不到中断时公共组件会改用定时查看，不影响继续
   if (!gpu_service_publish() || level < 10) return;
   LOG("step 9: Metal");

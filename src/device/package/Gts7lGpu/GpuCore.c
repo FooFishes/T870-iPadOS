@@ -50,6 +50,34 @@ void gpu_core_setup(const struct gpu_io *io) {
   for (unsigned i = 0; i < sizeof settings / sizeof settings[0]; i++) io->write(io->cookie, settings[i].reg, settings[i].value);
 }
 
+unsigned gpu_core_halt_bus(const struct gpu_io *io, void (*delay)(void *cookie, unsigned us)) {
+  static const struct { uint16_t reg; uint8_t bit; } steps[3] = {{GPU_RBBM_GBIF_HALT, 1}, {GPU_GBIF_HALT, 1}, {GPU_GBIF_HALT, 2}};
+  unsigned silent = 0;
+  for (unsigned i = 0; i < 3; i++) {
+    unsigned waited = 0;
+    io->write(io->cookie, steps[i].reg, steps[i].bit);
+    /* 紧跟在后面的一个寄存器是回应 */
+    while (!(io->read(io->cookie, steps[i].reg + 1u) & steps[i].bit) && waited < 1000) { delay(io->cookie, 1); waited++; }
+    if (waited == 1000) silent |= 1u << i;
+  }
+  return silent;
+}
+
+unsigned gpu_core_reset(const struct gpu_io *io, void (*delay)(void *cookie, unsigned us)) {
+  io->write(io->cookie, GPU_RBBM_INT_0_MASK, 0);
+  io->write(io->cookie, GPU_CP_SQE_CNTL, 3);
+  unsigned silent = gpu_core_halt_bus(io, delay);
+  io->write(io->cookie, GPU_GBIF_HALT, 0);
+  /* 读一次保证写入已经到达；复位至少保持 100 微秒 */
+  io->write(io->cookie, GPU_RBBM_SW_RESET_CMD, 1);
+  (void)io->read(io->cookie, GPU_RBBM_SW_RESET_CMD);
+  delay(io->cookie, 101);
+  io->write(io->cookie, GPU_RBBM_SW_RESET_CMD, 0);
+  (void)io->read(io->cookie, GPU_RBBM_SW_RESET_CMD);
+  delay(io->cookie, 1);
+  return silent;
+}
+
 static unsigned log2_of(uint32_t value) {
   unsigned result = 0;
   while (value >>= 1) result++;

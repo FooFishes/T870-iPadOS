@@ -13,8 +13,8 @@ extern "C" {
 /* 寄存器编号，以 4 字节为单位，从 GPU 寄存器区的开头算起 */
 enum {
   GPU_RBBM_GBIF_CLIENT_QOS_CNTL = 0x0011, GPU_RBBM_GBIF_HALT = 0x0016, GPU_RBBM_INTERFACE_HANG_INT_CNTL = 0x001f,
-  GPU_RBBM_INT_CLEAR_CMD = 0x0037, GPU_RBBM_INT_0_MASK = 0x0038, GPU_RBBM_CLOCK_CNTL = 0x00ae, GPU_RBBM_INT_0_STATUS = 0x0201,
-  GPU_RBBM_STATUS = 0x0210, GPU_RBBM_STATUS3 = 0x0213, GPU_RBBM_PERFCTR_CNTL = 0x0500, GPU_RBBM_PERFCTR_GPU_BUSY_MASKED = 0x050b,
+  GPU_RBBM_INT_CLEAR_CMD = 0x0037, GPU_RBBM_INT_0_MASK = 0x0038, GPU_RBBM_SW_RESET_CMD = 0x0043, GPU_RBBM_CLOCK_CNTL = 0x00ae, GPU_RBBM_INT_0_STATUS = 0x0201,
+  GPU_RBBM_STATUS = 0x0210, GPU_RBBM_STATUS3 = 0x0213, GPU_RBBM_PERFCTR_CP_0 = 0x0400, GPU_RBBM_PERFCTR_CNTL = 0x0500, GPU_RBBM_PERFCTR_GPU_BUSY_MASKED = 0x050b,
   GPU_CP_RB_BASE = 0x0800, GPU_CP_RB_CNTL = 0x0802, GPU_CP_RB_RPTR_ADDR = 0x0804, GPU_CP_RB_RPTR = 0x0806, GPU_CP_RB_WPTR = 0x0807,
   GPU_CP_SQE_CNTL = 0x0808, GPU_CP_HW_FAULT = 0x0821, GPU_CP_INTERRUPT_STATUS = 0x0823, GPU_CP_PROTECT_STATUS = 0x0824,
   GPU_CP_STATUS_1 = 0x0825, GPU_CP_SQE_INSTR_BASE = 0x0830, GPU_CP_ADDR_MODE_CNTL = 0x0842, GPU_CP_APRIV_CNTL = 0x0844,
@@ -31,7 +31,7 @@ enum {
 };
 
 /* 命令的操作码（adreno_pm4.xml） */
-enum { GPU_OP_NOP = 0x10, GPU_OP_WAIT_FOR_IDLE = 0x26, GPU_OP_MEM_WRITE = 0x3d, GPU_OP_EVENT_WRITE = 0x46, GPU_OP_ME_INIT = 0x48, GPU_OP_SET_SECURE_MODE = 0x66 };
+enum { GPU_OP_NOP = 0x10, GPU_OP_WAIT_FOR_IDLE = 0x26, GPU_OP_WAIT_REG_MEM = 0x3c, GPU_OP_MEM_WRITE = 0x3d, GPU_OP_EVENT_WRITE = 0x46, GPU_OP_ME_INIT = 0x48, GPU_OP_SET_SECURE_MODE = 0x66 };
 /* CACHE_FLUSH_TS 事件：冲刷缓存之后写入命令里给的编号，作为“做完了”的标志。
    不能加上第 30 位（TIMESTAMP）：那样 GPU 写的是 64 位时间戳，不是编号 */
 #define GPU_EVENT_CACHE_FLUSH_TS 4u
@@ -54,6 +54,11 @@ struct gpu_ring {
   uint32_t size, next, fence;     /* next：下一个要写的位置；fence：已经发出的最后一个编号 */
   uint64_t fence_iova;
 };
+/* 让总线停止接受新的请求，并等已经发出的完成，顺序同 Linux 的 a6xx_bus_clear_pending_transactions。
+   返回没有回应的步骤（位 0 到 2），0 表示都停下了。之后由 gpu_core_setup 或 gpu_core_reset 恢复 */
+unsigned gpu_core_halt_bus(const struct gpu_io *io, void (*delay)(void *cookie, unsigned us));
+/* 停下命令处理器和总线，再复位图形核心。之后要从 gpu_core_setup 重新开始。返回值同上 */
+unsigned gpu_core_reset(const struct gpu_io *io, void (*delay)(void *cookie, unsigned us));
 /* 写入微码、环形缓冲区的地址并启动命令处理器 */
 void gpu_core_start(const struct gpu_io *io, const struct gpu_ring *ring, uint64_t microcode);
 /* 把命令放进环形缓冲区，不通知 GPU。空间不足或参数不对时返回 0，什么也不写。read_pointer 是 CP 当前读到的位置 */

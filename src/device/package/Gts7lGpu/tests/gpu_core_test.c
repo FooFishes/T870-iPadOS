@@ -28,6 +28,38 @@ static void write_register(void *c, uint32_t reg, uint32_t value) {
 }
 static const struct gpu_io io = {0, read_register, write_register};
 
+/* 复位流程用的模拟总线：收到停止请求后过一段时间才回应 */
+static uint32_t log_reg[16], log_value[16], bus[2], answer_after, clock_us, asked_at[2], reset_from, reset_for;
+static unsigned logged;
+static uint32_t bus_read(void *c, uint32_t reg) {
+  (void)c;
+  unsigned side = reg == GPU_GBIF_HALT + 1;
+  if (reg != GPU_RBBM_GBIF_HALT + 1 && !side) return 0;
+  return clock_us - asked_at[side] >= answer_after ? bus[side] : 0;
+}
+static void bus_write(void *c, uint32_t reg, uint32_t value) {
+  (void)c;
+  if (logged < 16) { log_reg[logged] = reg; log_value[logged++] = value; }
+  if (reg == GPU_RBBM_GBIF_HALT || reg == GPU_GBIF_HALT) { bus[reg == GPU_GBIF_HALT] = value; asked_at[reg == GPU_GBIF_HALT] = clock_us; }
+  if (reg == GPU_RBBM_SW_RESET_CMD) { if (value) reset_from = clock_us; else reset_for = clock_us - reset_from; }
+}
+static void bus_delay(void *c, unsigned us) { (void)c; clock_us += us; }
+static void test_reset(void) {
+  static const struct gpu_io bus_io = {0, bus_read, bus_write};
+  static const uint32_t expected[8][2] = {{GPU_RBBM_INT_0_MASK, 0}, {GPU_CP_SQE_CNTL, 3}, {GPU_RBBM_GBIF_HALT, 1}, {GPU_GBIF_HALT, 1}, {GPU_GBIF_HALT, 2},
+    {GPU_GBIF_HALT, 0}, {GPU_RBBM_SW_RESET_CMD, 1}, {GPU_RBBM_SW_RESET_CMD, 0}};
+  for (unsigned round = 0; round < 40; round++) {
+    /* 前 20 轮总线会回应，后 20 轮不回应：要能放弃，并且仍然完成复位 */
+    int silent = round >= 20;
+    logged = 0; reset_for = 0; clock_us = 0; answer_after = silent ? 1u << 30 : round * 7;
+    unsigned result = gpu_core_reset(&bus_io, bus_delay);
+    check(result == (silent ? 7u : 0u), "总线的回应");
+    check(logged == 8, "复位的步骤数");
+    for (unsigned i = 0; i < 8 && i < logged; i++) check(log_reg[i] == expected[i][0] && log_value[i] == expected[i][1], "复位的步骤");
+    check(reset_for >= 100 && clock_us <= 3200, "复位的时间");
+  }
+}
+
 /* 独立实现的命令头解析：校验位使每个字段（连同校验位）中 1 的个数为奇数 */
 static int parse(uint32_t header, uint32_t *opcode, uint32_t *count) {
   if (header >> 28 != 7 || (header >> 24 & 0xf) || (header & 0x4000)) return 0;
@@ -39,7 +71,7 @@ int main(void) {
 #ifdef MESA_REGISTERS
 #define SAME(name) check((uint32_t)GPU_##name == (uint32_t)REG_A6XX_##name, #name)
   SAME(RBBM_GBIF_CLIENT_QOS_CNTL); SAME(RBBM_GBIF_HALT); SAME(RBBM_INTERFACE_HANG_INT_CNTL); SAME(RBBM_INT_CLEAR_CMD); SAME(RBBM_INT_0_MASK);
-  SAME(RBBM_CLOCK_CNTL); SAME(RBBM_INT_0_STATUS); SAME(RBBM_STATUS); SAME(RBBM_STATUS3); SAME(RBBM_PERFCTR_CNTL); SAME(RBBM_PERFCTR_GPU_BUSY_MASKED);
+  SAME(RBBM_CLOCK_CNTL); SAME(RBBM_SW_RESET_CMD); SAME(RBBM_INT_0_STATUS); SAME(RBBM_STATUS); SAME(RBBM_STATUS3); SAME(RBBM_PERFCTR_CNTL); SAME(RBBM_PERFCTR_GPU_BUSY_MASKED);
   SAME(CP_RB_BASE); SAME(CP_RB_CNTL); SAME(CP_RB_RPTR_ADDR); SAME(CP_RB_RPTR); SAME(CP_RB_WPTR); SAME(CP_SQE_CNTL); SAME(CP_HW_FAULT);
   SAME(CP_INTERRUPT_STATUS); SAME(CP_PROTECT_STATUS); SAME(CP_STATUS_1); SAME(CP_SQE_INSTR_BASE); SAME(CP_ADDR_MODE_CNTL); SAME(CP_APRIV_CNTL);
   SAME(CP_ROQ_THRESHOLDS_1); SAME(CP_ROQ_THRESHOLDS_2); SAME(CP_MEM_POOL_SIZE); SAME(CP_SQE_STAT_ADDR); SAME(CP_SQE_STAT_DATA); SAME(CP_IB1_BASE);
@@ -51,11 +83,14 @@ int main(void) {
   SAME(RBBM_SECVID_TSB_CNTL); SAME(RBBM_SECVID_TSB_ADDR_MODE_CNTL);
   check(GPU_CP_PERFCTR_CP_SEL_0 == REG_A6XX_CP_PERFCTR_CP_SEL(0), "CP_PERFCTR_CP_SEL");
   check(GPU_TPL1_BICUBIC_WEIGHTS_TABLE_0 == REG_A6XX_TPL1_BICUBIC_WEIGHTS_TABLE(0), "TPL1_BICUBIC_WEIGHTS_TABLE");
+  check(GPU_RBBM_PERFCTR_CP_0 == REG_A6XX_RBBM_PERFCTR_CP(0) && GPU_RBBM_GBIF_HALT + 1 == REG_A6XX_RBBM_GBIF_HALT_ACK &&
+        GPU_GBIF_HALT + 1 == REG_A6XX_GBIF_HALT_ACK, "计数器和总线回应");
   check(GPU_GBIF_QSB_SIDE0 + 3 == REG_A6XX_GBIF_QSB_SIDE3, "GBIF_QSB_SIDE3");
 #define SAME_OP(name) check((int)GPU_OP_##name == (int)CP_##name, "CP_" #name)
-  SAME_OP(NOP); SAME_OP(WAIT_FOR_IDLE); SAME_OP(MEM_WRITE); SAME_OP(EVENT_WRITE); SAME_OP(ME_INIT); SAME_OP(SET_SECURE_MODE);
+  SAME_OP(NOP); SAME_OP(WAIT_FOR_IDLE); SAME_OP(MEM_WRITE); SAME_OP(WAIT_REG_MEM); SAME_OP(EVENT_WRITE); SAME_OP(ME_INIT); SAME_OP(SET_SECURE_MODE);
   check(GPU_EVENT_CACHE_FLUSH_TS == CACHE_FLUSH_TS && !(GPU_EVENT_CACHE_FLUSH_TS & CP_EVENT_WRITE_0_TIMESTAMP), "完成事件");
 #endif
+  test_reset();
   gpu_core_setup(&io);
   for (unsigned i = 0; i < 0x10000; i++) if (written[i]) check(written[i] == 1, "同一个寄存器写了两次");
   check(writes > 50 && !written[GPU_CP_SQE_CNTL] && !written[GPU_CP_RB_WPTR], "设置阶段不能启动命令处理器");
