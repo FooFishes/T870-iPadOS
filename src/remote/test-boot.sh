@@ -11,6 +11,8 @@ BACKUP=t870/backup/partitions/boot.img
 BACKUP_SHA=567452725cd9514e610dfab85d64bd7a7f1a2d965a6f0c8dab24102975faeab4
 pad() { bash src/remote/pad.sh "$@" < /dev/null; }
 state() { pad where 2>/dev/null | sed 's/.*：//' || true; }
+# 每次开机都不同，用来确认平板真的重启过
+boot_id() { pad shell 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null | tr -d '\r' | tail -1 || true; }
 push() { pad push "$(cygpath -m "$1")" "$2" | tail -1; }
 
 wait_recovery() {
@@ -61,7 +63,7 @@ collect() {
 }
 
 run() {
-  local size sha
+  local size sha before after
   size=$(stat -c %s "$1") sha=$(sha256sum "$1" | cut -d' ' -f1)
   [ "$(sha256sum $BACKUP | cut -d' ' -f1)" = $BACKUP_SHA ] || { echo "本机的 boot 备份不对"; exit 1; }
   if [ "$(state)" != recovery ]; then
@@ -76,11 +78,19 @@ run() {
     restore
     exit 1
   fi
+  before=$(boot_id)
+  [ ${#before} = 36 ] || { echo "读不到平板的开机编号"; restore; exit 1; }
   pad shell 'twrp reboot system' || true
   echo "$(date +%T) 已重启，等平板自己回到 TWRP"
   sleep 20
   local start=$SECONDS
-  wait_recovery "${WAIT:-240}" || { echo "$((SECONDS - start + 20)) 秒内没有回到 TWRP，请用按键进入后执行 collect"; exit 2; }
+  after=
+  while wait_recovery $((${WAIT:-240} - SECONDS + start)); do
+    after=$(boot_id)
+    [ ${#after} = 36 ] && [ "$after" != "$before" ] && break
+    sleep 3
+  done
+  [ ${#after} = 36 ] && [ "$after" != "$before" ] || { echo "$((SECONDS - start + 20)) 秒内没有回到 TWRP，请用按键进入后执行 collect"; exit 2; }
   echo "$(date +%T) 已回到 TWRP，共 $((SECONDS - start + 20)) 秒"
   collect "$2"
 }

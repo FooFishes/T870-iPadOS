@@ -87,6 +87,31 @@ static bool publishPowerManagerNub ()
 extern "C" unsigned int cpu_broadcast_xcall_simple (boolean_t self, void (*function)(void *), void *argument);
 extern "C" int cpu_number (void);
 
+// 上游 ArmCpu 的诊断变量，含义见 ArmCpu.cpp。step 为 7 表示核心已运行，fail 为 0 表示启动没有出错
+extern "C" {
+extern volatile uint32_t  armcpu_smp_requested, armcpu_smp_running, armcpu_smp_step[], armcpu_smp_fail[], armcpu_smp_mpidr[], armcpu_smp_seen_mpidr[];
+extern volatile int32_t   armcpu_smp_psci_rc[];
+extern volatile uint32_t  armcpu_core_timer[], armcpu_core_sgi[], armcpu_gic_boot[], armcpu_boot_mpidr;
+extern volatile uint64_t  armcpu_ipi_sent, armcpu_ipi_interrupts;
+void armcpu_gic_diag (uint64_t affinity, uint32_t *out);
+}
+
+static void LogCoreStartup (void)
+{
+  IOLog ("Gts7lPlatform: smp requested %u running %u, signals sent %llu taken %llu, boot mpidr 0x%x\n", armcpu_smp_requested,
+         armcpu_smp_running, armcpu_ipi_sent, armcpu_ipi_interrupts, armcpu_boot_mpidr);
+  IOLog ("Gts7lPlatform: gic igroupr0 %x isenabler0 %x ctlr %x typer %x igrpmodr0 %x pmr %x igrpen1 %x sre %x\n", armcpu_gic_boot[0], armcpu_gic_boot[1],
+         armcpu_gic_boot[2], armcpu_gic_boot[3], armcpu_gic_boot[4], armcpu_gic_boot[5], armcpu_gic_boot[6], armcpu_gic_boot[7]);
+  for (int i = 0; i < 8; i++) {
+    uint32_t  gic[8];
+    uint32_t  affinity = armcpu_smp_mpidr[i] != 0 ? armcpu_smp_mpidr[i] : armcpu_boot_mpidr;
+    armcpu_gic_diag (affinity & 0xffffff, gic);
+    IOLog ("Gts7lPlatform: cpu %d mpidr %x seen %x step %u fail %u psci %d timer %u signal %u, group %x enable %x pending %x mod %x waker %x prio %x\n", i,
+           armcpu_smp_mpidr[i], armcpu_smp_seen_mpidr[i], armcpu_smp_step[i], armcpu_smp_fail[i], armcpu_smp_psci_rc[i],
+           armcpu_core_timer[i], armcpu_core_sgi[i], gic[0], gic[1], gic[2], gic[3], gic[4], gic[6]);
+  }
+}
+
 // 每个核心的型号和内存特性。TGran16（MMFR0 的 [23:20]）非 0 表示支持 16 KiB 页
 struct CoreRegisters { uint64_t Midr, Mmfr0; };
 static CoreRegisters  mCores[8];
@@ -103,6 +128,7 @@ static void ReadCore (void *)
 static void LogCores (void *, wait_result_t)
 {
   IOSleep (10000);
+  LogCoreStartup ();
   cpu_broadcast_xcall_simple (TRUE, ReadCore, nullptr);
   for (int i = 0; i < 8; i++) {
     IOLog ("Gts7lPlatform: cpu %d midr 0x%llx mmfr0 0x%llx, 16K pages %s\n", i, mCores[i].Midr, mCores[i].Mmfr0,
