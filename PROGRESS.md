@@ -26,7 +26,7 @@
 ## 2. 构建环境与输入
 
 - [ ] 在 WSL2 中安装 UniXNU 的 Linux 工具链
-- [ ] 下载 IPSW 并校验 SHA‑256
+- [x] 下载 IPSW 并校验 SHA‑256
 - [x] 从本机平板提取 GPU、Wi‑Fi、蓝牙、ADSP、SLPI 固件并比对
 - [x] 导出本机平板运行中的设备树
 

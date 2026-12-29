@@ -12,8 +12,8 @@ path = "ipsw/iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw"
 description = "iPadOS 17.7.11（21H461），iPad7,1"
 url = "https://updates.cdn-apple.com/2025SpringFCS/fullrestores/122-77166/DCA6CFE8-90E9-4B92-880D-3DE171798E40/iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw"
 size = 6835124840
-sha256 = "c84ad24b6981a859eec499b1802be9ac593acfd3dc0a185a76d06e4d767a1451" # 取自 Apple CDN 响应头，未在本机校验
-status = "missing"
+sha256 = "c84ad24b6981a859eec499b1802be9ac593acfd3dc0a185a76d06e4d767a1451" # 取自 Apple CDN 响应头，已在本机校验
+status = "verified"
 
 [[file]]
 path = "ipsw/kernelcache.decompressed"
@@ -23,5 +23,5 @@ status = "missing"
 
 [[file]]
 path = "stock/"
-description = "三星原厂固件包，版本待体检后确定"
+description = "三星原厂固件包，选用港版（TGY）T870XXS8DXH1，与本机 bootloader 一致"
 status = "missing"
