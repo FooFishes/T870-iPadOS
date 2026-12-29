@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "GpuCore.h"
+#include "GpuTables.h"
 
 struct setting { uint16_t reg; uint32_t value; };
 
@@ -48,6 +49,26 @@ static const struct setting settings[] = {
 
 void gpu_core_setup(const struct gpu_io *io) {
   for (unsigned i = 0; i < sizeof settings / sizeof settings[0]; i++) io->write(io->cookie, settings[i].reg, settings[i].value);
+}
+
+void gpu_core_protect(const struct gpu_io *io) {
+  enum { slots = 48, ranges = sizeof gpu_protected / sizeof gpu_protected[0] };
+  _Static_assert(ranges <= slots, "保护区段太多");
+  /* 开启保护，违反时报错，最后一段不限长度 */
+  io->write(io->cookie, GPU_CP_PROTECT_CNTL, 1u | 1u << 1 | 1u << 3);
+  for (unsigned i = 0; i < ranges; i++) {
+    uint32_t value = (uint32_t)gpu_protected[i].hidden << 31 | (uint32_t)gpu_protected[i].more << 18 | gpu_protected[i].first;
+    /* 不限长度的一段必须放在最后一个位置 */
+    io->write(io->cookie, GPU_CP_PROTECT_0 + (i + 1 < ranges ? i : slots - 1), value);
+  }
+}
+
+void gpu_core_gate_clocks(const struct gpu_io *io) {
+#define X(name, reg, value) {reg, value},
+  static const struct setting gates[] = {GPU_CLOCK_GATES(X)};
+#undef X
+  for (unsigned i = 0; i < sizeof gates / sizeof gates[0]; i++) io->write(io->cookie, gates[i].reg, gates[i].value);
+  io->write(io->cookie, GPU_RBBM_CLOCK_CNTL, 0x8aa8aa82);
 }
 
 unsigned gpu_core_halt_bus(const struct gpu_io *io, void (*delay)(void *cookie, unsigned us)) {

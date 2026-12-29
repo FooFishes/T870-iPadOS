@@ -1,5 +1,6 @@
 /* 验证 GpuCore.c。编译：gcc -I. [-DMESA_REGISTERS -I<Mesa 生成的头文件目录>] tests/gpu_core_test.c GpuCore.c */
 #include "GpuCore.h"
+#include "GpuTables.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,6 +61,46 @@ static void test_reset(void) {
   }
 }
 
+/* 按写进寄存器的内容判断一次访问是否允许：任何一个区段禁止就不允许 */
+static int allowed(uint32_t reg, int write) {
+  for (unsigned i = 0; i < 48; i++) {
+    uint32_t v = registers[GPU_CP_PROTECT_0 + i], first = v & 0x3ffff, more = v >> 18 & 0x1fff;
+    if (!v || reg < first || (i < 47 && reg > first + more)) continue;
+    if (write || v >> 31) return 0;
+  }
+  return 1;
+}
+static void test_protection(void) {
+  memset(written, 0, sizeof written); writes = 0;
+  gpu_core_protect(&io);
+  check(registers[GPU_CP_PROTECT_CNTL] == 0xb, "开启保护");
+  for (unsigned i = 0; i < 48; i++) {
+    uint32_t v = registers[GPU_CP_PROTECT_0 + i];
+    check(written[GPU_CP_PROTECT_0 + i] == (i < 38 || i == 47), "用到的位置");
+    if (i && i < 38) check((v & 0x3ffff) > (registers[GPU_CP_PROTECT_0 + i - 1] & 0x3ffff), "按地址排列");
+  }
+  check(writes == 40, "只写保护用的寄存器");
+  /* 应用不能碰的：微码和命令环、保护本身、中断、复位、总线、安全设置、电源管理（GMU）、末尾之后的全部 */
+  static const uint32_t closed[] = {GPU_CP_SQE_INSTR_BASE, GPU_CP_SQE_CNTL, GPU_CP_RB_BASE, GPU_CP_RB_WPTR, GPU_CP_PROTECT_CNTL, GPU_CP_PROTECT_0, GPU_CP_PROTECT_0 + 47,
+    GPU_CP_APRIV_CNTL, GPU_UCHE_TRAP_BASE, GPU_UCHE_WRITE_THRU_BASE, GPU_GBIF_HALT, GPU_GBIF_QSB_SIDE0, GPU_RBBM_PERFCTR_GPU_BUSY_MASKED, 0x1a800, 0x1f8c0, 0x20000, 0x3ffff};
+  for (unsigned i = 0; i < sizeof closed / sizeof *closed; i++) check(!allowed(closed[i], 1), "管理用的寄存器不能写");
+  static const uint32_t readable[] = {GPU_RBBM_INT_0_MASK, GPU_RBBM_INT_CLEAR_CMD, GPU_RBBM_SW_RESET_CMD, GPU_RBBM_GBIF_HALT, GPU_RBBM_CLOCK_CNTL, GPU_RBBM_PERFCTR_CP_0};
+  for (unsigned i = 0; i < sizeof readable / sizeof *readable; i++) check(!allowed(readable[i], 1) && allowed(readable[i], 0), "只能读");
+  /* 应用绘图要写的：GRAS、RB、VPC、PC、VFD、SP、TPL1、HLSQ 的状态，还有 CP 的暂存寄存器；计时器要能读 */
+  static const uint32_t open[][2] = {{0x8000, 0x862f}, {0x8800, 0x8dff}, {0x9100, 0x9623}, {0x9800, 0x9e5f}, {0xa000, 0xa62f}, {0xa800, 0xae01}, {0xb180, 0xb603}, {0xb800, 0xbe01}, {0x0883, 0x088a}};
+  for (unsigned i = 0; i < sizeof open / sizeof *open; i++) for (uint32_t r = open[i][0]; r <= open[i][1]; r++) check(allowed(r, 1), "绘图用的寄存器要能写");
+  check(allowed(GPU_CP_ALWAYS_ON_COUNTER, 0), "计时器要能读");
+}
+static void test_gates(void) {
+  uint32_t last = 0, count = 0;
+  memset(written, 0, sizeof written); writes = 0;
+  gpu_core_gate_clocks(&io);
+#define X(name, reg, value) check(registers[reg] == value && written[reg] == 1, "时钟门控：" #name); count++; last = reg;
+  GPU_CLOCK_GATES(X)
+#undef X
+  check(count == 49 && writes == 50 && last && registers[GPU_RBBM_CLOCK_CNTL] == 0x8aa8aa82, "时钟门控的总开关");
+}
+
 /* 独立实现的命令头解析：校验位使每个字段（连同校验位）中 1 的个数为奇数 */
 static int parse(uint32_t header, uint32_t *opcode, uint32_t *count) {
   if (header >> 28 != 7 || (header >> 24 & 0xf) || (header & 0x4000)) return 0;
@@ -73,7 +114,7 @@ int main(void) {
   SAME(RBBM_GBIF_CLIENT_QOS_CNTL); SAME(RBBM_GBIF_HALT); SAME(RBBM_INTERFACE_HANG_INT_CNTL); SAME(RBBM_INT_CLEAR_CMD); SAME(RBBM_INT_0_MASK);
   SAME(RBBM_CLOCK_CNTL); SAME(RBBM_SW_RESET_CMD); SAME(RBBM_INT_0_STATUS); SAME(RBBM_STATUS); SAME(RBBM_STATUS3); SAME(RBBM_PERFCTR_CNTL); SAME(RBBM_PERFCTR_GPU_BUSY_MASKED);
   SAME(CP_RB_BASE); SAME(CP_RB_CNTL); SAME(CP_RB_RPTR_ADDR); SAME(CP_RB_RPTR); SAME(CP_RB_WPTR); SAME(CP_SQE_CNTL); SAME(CP_HW_FAULT);
-  SAME(CP_INTERRUPT_STATUS); SAME(CP_PROTECT_STATUS); SAME(CP_STATUS_1); SAME(CP_SQE_INSTR_BASE); SAME(CP_ADDR_MODE_CNTL); SAME(CP_APRIV_CNTL);
+  SAME(CP_INTERRUPT_STATUS); SAME(CP_PROTECT_STATUS); SAME(CP_PROTECT_CNTL); SAME(CP_STATUS_1); SAME(CP_SQE_INSTR_BASE); SAME(CP_ADDR_MODE_CNTL); SAME(CP_APRIV_CNTL);
   SAME(CP_ROQ_THRESHOLDS_1); SAME(CP_ROQ_THRESHOLDS_2); SAME(CP_MEM_POOL_SIZE); SAME(CP_SQE_STAT_ADDR); SAME(CP_SQE_STAT_DATA); SAME(CP_IB1_BASE);
   SAME(CP_IB1_REM_SIZE); SAME(CP_ALWAYS_ON_COUNTER); SAME(CP_AHB_CNTL); SAME(VSC_ADDR_MODE_CNTL); SAME(UCHE_ADDR_MODE_CNTL); SAME(UCHE_MODE_CNTL);
   SAME(UCHE_WRITE_RANGE_MAX); SAME(UCHE_WRITE_THRU_BASE); SAME(UCHE_TRAP_BASE); SAME(UCHE_CACHE_WAYS); SAME(UCHE_FILTER_CNTL); SAME(UCHE_CLIENT_PF);
@@ -85,6 +126,10 @@ int main(void) {
   check(GPU_TPL1_BICUBIC_WEIGHTS_TABLE_0 == REG_A6XX_TPL1_BICUBIC_WEIGHTS_TABLE(0), "TPL1_BICUBIC_WEIGHTS_TABLE");
   check(GPU_RBBM_PERFCTR_CP_0 == REG_A6XX_RBBM_PERFCTR_CP(0) && GPU_RBBM_GBIF_HALT + 1 == REG_A6XX_RBBM_GBIF_HALT_ACK &&
         GPU_GBIF_HALT + 1 == REG_A6XX_GBIF_HALT_ACK, "计数器和总线回应");
+  check(GPU_CP_PROTECT_0 == REG_A6XX_CP_PROTECT(0), "CP_PROTECT");
+#define X(name, reg, value) check(reg == REG_A6XX_RBBM_##name, #name);
+  GPU_CLOCK_GATES(X)
+#undef X
   check(GPU_GBIF_QSB_SIDE0 + 3 == REG_A6XX_GBIF_QSB_SIDE3, "GBIF_QSB_SIDE3");
 #define SAME_OP(name) check((int)GPU_OP_##name == (int)CP_##name, "CP_" #name)
   SAME_OP(NOP); SAME_OP(WAIT_FOR_IDLE); SAME_OP(MEM_WRITE); SAME_OP(WAIT_REG_MEM); SAME_OP(EVENT_WRITE); SAME_OP(ME_INIT); SAME_OP(SET_SECURE_MODE);
@@ -96,6 +141,9 @@ int main(void) {
   check(writes > 50 && !written[GPU_CP_SQE_CNTL] && !written[GPU_CP_RB_WPTR], "设置阶段不能启动命令处理器");
   check(registers[GPU_RB_NC_MODE_CNTL] == 0x816 && registers[GPU_TPL1_NC_MODE_CNTL] == 6 && registers[GPU_SP_NC_MODE_CNTL] == 0x26 &&
         registers[GPU_UCHE_MODE_CNTL] == 0x600000, "压缩格式");
+
+  test_protection();
+  test_gates();
 
   static uint32_t words[2048];
   struct gpu_ring ring = {words, 0x1000100000ull, sizeof words, 0, 0, 0x1000200040ull};

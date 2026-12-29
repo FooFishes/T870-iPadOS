@@ -16,7 +16,7 @@ enum {
   GPU_RBBM_INT_CLEAR_CMD = 0x0037, GPU_RBBM_INT_0_MASK = 0x0038, GPU_RBBM_SW_RESET_CMD = 0x0043, GPU_RBBM_CLOCK_CNTL = 0x00ae, GPU_RBBM_INT_0_STATUS = 0x0201,
   GPU_RBBM_STATUS = 0x0210, GPU_RBBM_STATUS3 = 0x0213, GPU_RBBM_PERFCTR_CP_0 = 0x0400, GPU_RBBM_PERFCTR_CNTL = 0x0500, GPU_RBBM_PERFCTR_GPU_BUSY_MASKED = 0x050b,
   GPU_CP_RB_BASE = 0x0800, GPU_CP_RB_CNTL = 0x0802, GPU_CP_RB_RPTR_ADDR = 0x0804, GPU_CP_RB_RPTR = 0x0806, GPU_CP_RB_WPTR = 0x0807,
-  GPU_CP_SQE_CNTL = 0x0808, GPU_CP_HW_FAULT = 0x0821, GPU_CP_INTERRUPT_STATUS = 0x0823, GPU_CP_PROTECT_STATUS = 0x0824,
+  GPU_CP_SQE_CNTL = 0x0808, GPU_CP_HW_FAULT = 0x0821, GPU_CP_INTERRUPT_STATUS = 0x0823, GPU_CP_PROTECT_STATUS = 0x0824, GPU_CP_PROTECT_CNTL = 0x084f, GPU_CP_PROTECT_0 = 0x0850,
   GPU_CP_STATUS_1 = 0x0825, GPU_CP_SQE_INSTR_BASE = 0x0830, GPU_CP_ADDR_MODE_CNTL = 0x0842, GPU_CP_APRIV_CNTL = 0x0844,
   GPU_CP_ROQ_THRESHOLDS_1 = 0x08c1, GPU_CP_ROQ_THRESHOLDS_2 = 0x08c2, GPU_CP_MEM_POOL_SIZE = 0x08c3, GPU_CP_PERFCTR_CP_SEL_0 = 0x08d0,
   GPU_CP_SQE_STAT_ADDR = 0x0908, GPU_CP_SQE_STAT_DATA = 0x0909, GPU_CP_IB1_BASE = 0x0928, GPU_CP_IB1_REM_SIZE = 0x092a,
@@ -46,6 +46,10 @@ struct gpu_io {
 
 /* 图形核心刚通电、命令处理器还没有启动时的设置。时钟门控、寄存器保护和中断在这一步都关着 */
 void gpu_core_setup(const struct gpu_io *io);
+/* 不让命令访问管理用的寄存器（微码地址、中断、总线、安全设置等）。违反时命令处理器停下并报错 */
+void gpu_core_protect(const struct gpu_io *io);
+/* 让空闲的单元自动停掉时钟，减少发热。调用者要先停下着色器的时钟（GMU 的 GX_SPTPRAC_CLOCK_CONTROL） */
+void gpu_core_gate_clocks(const struct gpu_io *io);
 
 /* 环形缓冲区。size 是 2 的幂，以字节计；words 是 CPU 看到的地址，iova 是 GPU 看到的地址 */
 struct gpu_ring {

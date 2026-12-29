@@ -118,13 +118,40 @@ bool initializeProcessor() {
   return gpu_ring_me_init(&commands, 0) && run("CP start", commands);
 }
 
+// 设置寄存器、写保护和时钟门控。每次复位之后都要重做
+void setUpCore() {
+  gpu_core_setup(&coreIo);
+  gpu_core_protect(&coreIo);
+  unsigned gate = 1;
+  PE_parse_boot_argn("gts7l-gpu-gate", &gate, sizeof(gate));
+  if (!gate) return;
+  constexpr unsigned shaderClock = 4 * 0x80;   // GX_SPTPRAC_CLOCK_CONTROL，从 GMU 寄存器区的开头算起
+  at.gmu->write(shaderClock, at.gmu->read(shaderClock) & ~1u);
+  gpu_core_gate_clocks(&coreIo);
+  at.gmu->write(shaderClock, at.gmu->read(shaderClock) | 1u);
+}
+
+// 用一条命令改写受保护的寄存器，应当没有效果。只用于测试；这之后命令处理器可能已经停下，要复位
+bool protectionWorks(uint32_t *number) {
+  const uint32_t reg = GPU_RBBM_PERFCTR_GPU_BUSY_MASKED, before = readRegister(reg);
+  auto odd = [](uint32_t value) { return static_cast<uint32_t>(~__builtin_popcount(value) & 1); };
+  const uint32_t commands[2] = {4u << 28 | odd(reg) << 27 | reg << 8 | odd(1) << 7 | 1, before ^ 0xff};
+  uint32_t seen = 0;
+  if (ring.submit(commands, 2, number)) return false;
+  NativeAdrenoRingFence result = ring.wait(*number, &ringClock, 5000, &seen);
+  uint32_t after = readRegister(reg);
+  LOG("protection test: %s, %08x -> %08x, wait %d, violation %08x, interrupts %08x", after == before ? "passed" : "FAILED", before, after, result,
+      readRegister(GPU_CP_PROTECT_STATUS), readRegister(GPU_RBBM_INT_0_STATUS));
+  return after == before;
+}
+
 volatile bool interruptsOn;
 // GPU 停住时由公共组件调用：复位图形核心，从编号 completed 之后继续。安全固件已经在运行，不用再加载
 IOReturn restart(void *, NativeAdrenoRing *target, uint32_t completed) {
   uint64_t begin = microseconds(nullptr);
   gpu_service_log("before the restart");
   unsigned silent = gpu_core_reset(&coreIo, delay);
-  gpu_core_setup(&coreIo);
+  setUpCore();
   IOReturn status = target->restart(completed);
   if (status) { LOG("restart: ring error %x", status); return status; }
   gpu_ring hardware = {words(Ring), GpuRingIova, GpuRingBytes, 0, 0, GpuMemptrsIova};
@@ -220,8 +247,9 @@ bool gpu_service_prepare(const GpuServiceWindows &windows, unsigned firmwareSlot
 
 bool gpu_service_start_core() {
   if (!prepared) return false;
-  gpu_core_setup(&coreIo);
-  LOG("core set up, status %08x, modes %08x %08x", readRegister(GPU_RBBM_STATUS), readRegister(GPU_CP_ADDR_MODE_CNTL), readRegister(GPU_RB_NC_MODE_CNTL));
+  setUpCore();
+  LOG("core set up, status %08x, modes %08x %08x, clock gating %08x, protection %x", readRegister(GPU_RBBM_STATUS), readRegister(GPU_CP_ADDR_MODE_CNTL),
+      readRegister(GPU_RB_NC_MODE_CNTL), readRegister(GPU_RBBM_CLOCK_CNTL), readRegister(GPU_CP_PROTECT_CNTL));
   IOReturn status = ring.attach(&ringIo, &ringCache, const_cast<uint32_t *>(words(Ring)), GpuRingBytes, GpuRingIova, const_cast<uint32_t *>(words(Shared)),
                                 GpuPageBytes, GpuMemptrsIova);
   if (status) { LOG("ring: error %x", status); return false; }
@@ -260,6 +288,8 @@ bool gpu_service_test_restart() {
   NativeAdrenoRingFence stuck = ring.wait(hung, &ringClock, 20000, &seen);
   if (stuck != NativeAdrenoRingFenceTimeout) { LOG("hang test: the GPU did not stop (%d)", stuck); return false; }
   if (restart(nullptr, &ring, hung)) return false;
+  uint32_t refused = 0;
+  if (!protectionWorks(&refused) || restart(nullptr, &ring, refused)) return false;
   commands.next = 0;
   IOReturn status = gpu_ring_packet(&commands, 0, GPU_OP_NOP, &nothing, 1) ? ring.submit(space, commands.next, &next) : kIOReturnError;
   NativeAdrenoRingFence result = status ? NativeAdrenoRingFenceArgument : ring.wait(next, &ringClock, 100000, &seen);
