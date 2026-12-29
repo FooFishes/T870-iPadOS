@@ -83,12 +83,15 @@
 | sda23 | recovery | 122131 | 21213 | 82 MiB |
 | sda28 | super | 159744 | 2483200 | 9.5 GiB |
 | sda31 | cache | 2983424 | 153600 | 600 MiB |
-| sda35 | userdata | 3166720 | 59292155 | 226 GiB |
+| sda35 | userdata | 3166720 | 30768640 | 117 GiB |
+| sda36 | ipados-os | 33935360 | 1483776 | 5.7 GiB |
+| sda37 | ipados-systemos | 35419136 | 806400 | 3.1 GiB |
+| sda38 | ipados-hashes | 36225536 | 18432 | 72 MiB |
+| sda39 | ipados-data | 36243968 | 26214400 | 100 GiB |
 
 - 没有 A/B 槽位。
-- `userdata` 是最后一个分区，已占满磁盘，没有空闲空间。
-- `userdata` 为 F2FS，启用文件级加密，已用 43 GiB，剩余约 184 GiB。
-- 要放 iPadOS，必须缩小或重建 `userdata`。参考移植的 `sda36` 至 `sda38` 在本机不存在。
+- `sda36` 至 `sda39` 是 2026-12-30 为 iPadOS 新增的，空间来自缩小 `userdata`（原来 226 GiB，占满磁盘）。
+- `userdata` 为 F2FS，启用文件级加密，缩小前已用 43 GiB。
 
 ## 固件与参考移植的比较
 
