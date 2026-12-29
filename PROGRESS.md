@@ -16,7 +16,7 @@
 - [x] 只读探查并记录 GPT、内存布局、屏幕与触摸型号、固件版本（见 [t870/hardware.md](t870/hardware.md)）
 - [x] 保存主 GPT 到本机
 - [x] 从镜像识别 Recovery：TWRP
-- [ ] 进入 TWRP，确认 root adb 可用
+- [x] 进入 TWRP，确认 root adb 可用
 - [x] 备份两份 GPT、boot、recovery、EFS、persist 及 bootloader 所在 LUN，并与平板比对 SHA‑256
 - [x] 把上述备份复制到 D 盘并校验
 - [x] 备份 super、prism，并复制到 D 盘
@@ -70,3 +70,5 @@
 - **2026-12-29**：确认 `userdata` 可以清空；自己平板的资料移到 `t870/`，与参考资料分开；备份关键分区并提取固件。仍没有写入平板。
 - **2026-12-29**：关键分区备份已在 D 盘另存一份；新增项目总览页面。
 - **2026-12-29**：`super`、`prism` 备份完成，与平板一致，并已复制到 D 盘校验。除 `userdata`、`cache` 外的分区都有备份。
+- **2026-12-29**：TWRP 3.7.1 可正常进入，adb 直接是 root；有 `sgdisk`、`make_f2fs`、`mke2fs`、`simg2img`，没有 `parted`、`screencap`；GPT 校验无问题；重启后能读到上次的 ramoops 日志。在 TWRP 里执行 `adb reboot` 后又回到了 TWRP（原因未查明），改用 `twrp reboot system` 后离开。
+- **2026-12-29**：新增本机实时日志页，平板相关命令和输出留存在 `t870/logs/`。
