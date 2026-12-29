@@ -5,7 +5,10 @@
 
 原始的 OS 镜像自带一层 512 字节扇区的 GPT，里面的 APFS 没有按 4 KiB 对齐，不能直接放在 UFS 上。
 这里取出容器本身，每个容器占一个类型为 Apple_APFS 的分区，由系统自己的分区和 APFS 驱动识别。
+另外生成 ipados-hashes 分区，并打印要写进 board.toml 的 gts7l-root-policy，格式见 package/Gts7lUfs/RootPolicy.h。
+策略只取决于 Apple 的 IPSW，不含设备信息。
 """
+import hashlib
 import json
 import os
 import struct
@@ -15,6 +18,8 @@ import zlib
 
 BLOCK, ALIGN = 4096, 256
 APFS = uuid.UUID('7C3457EF-0000-11AA-AA11-00306543ECAC')
+HASHES = uuid.UUID('5B0F2D0A-6F0E-4C57-9E0B-6774376C6873')  # 本项目自己的类型
+VOLUMES = {'OS': '04769D26-2CA0-4825-B443-E2E5F88300F2', 'SystemOS': '8846FE78-2910-4297-AF97-D59BB6F8FC16'}
 
 
 def container(image, offset):
@@ -36,6 +41,20 @@ def container(image, offset):
     return offset, count * size
 
 
+def pages(data):
+    return data.ljust((len(data) + BLOCK - 1) // BLOCK * BLOCK, b'\0')
+
+
+def digests(data):
+    view = memoryview(data)
+    return b''.join(hashlib.sha256(view[i:i + BLOCK]).digest() for i in range(0, len(data), BLOCK))
+
+
+def entry(kind, name, first, blocks):
+    return (kind.bytes_le + uuid.uuid5(uuid.NAMESPACE_DNS, name).bytes_le + struct.pack('<QQQ', first, first + blocks - 1, 0)
+            + name.encode('utf-16-le').ljust(72, b'\0'))
+
+
 def header(this, other, table, crc, blocks):
     body = struct.pack('<8sIIIIQQQQ16sQIII', b'EFI PART', 0x10000, 92, 0, 0, this, other, 6, blocks - 7,
                        uuid.UUID(int=870).bytes_le, table, 128, 128, crc)
@@ -46,14 +65,14 @@ def main():
     source, report, output = sys.argv[1:]
     windows = json.load(open(report, encoding='utf-8'))['windows']
     with open(source, 'rb') as image, open(output, 'wb') as disk:
-        entries, at = b'', ALIGN
-        for index, window in enumerate(windows):
+        entries, at, tables, policy = b'', ALIGN, b'', b''
+        for window in windows:
             offset, size = container(image, window['offset'])
             if offset + size > window['offset'] + window['size']:
                 sys.exit(f'{window["name"]} 的容器超出镜像')
             blocks, name = size // BLOCK, 'ipados-' + window['name'].lower()
-            entries += (APFS.bytes_le + uuid.uuid5(uuid.NAMESPACE_DNS, name).bytes_le
-                        + struct.pack('<QQQ', at, at + blocks - 1, 0) + name.encode('utf-16-le').ljust(72, b'\0'))
+            entries += entry(APFS, name, at, blocks)
+            hashes = []
             image.seek(offset)
             disk.seek(at * BLOCK)
             while size:
@@ -61,10 +80,21 @@ def main():
                 if not data:
                     sys.exit('镜像不完整')
                 disk.write(data)
+                hashes.append(digests(data))
                 size -= len(data)
+            leaves = pages(b''.join(hashes))
+            directory = pages(digests(leaves))
+            tables += directory + leaves
+            policy += (name.encode().ljust(24, b'\0') + uuid.UUID(VOLUMES[window['name']]).bytes + struct.pack('<Q', blocks)
+                       + hashlib.sha256(directory).digest())
             print(f'{name}: 第 {at} 块起，{blocks} 块')
             at = (at + blocks + ALIGN - 1) // ALIGN * ALIGN
-        total = at + ALIGN
+        blocks = len(tables) // BLOCK
+        entries += entry(HASHES, 'ipados-hashes', at, blocks)
+        disk.seek(at * BLOCK)
+        disk.write(tables)
+        print(f'ipados-hashes: 第 {at} 块起，{blocks} 块')
+        total = (at + blocks + ALIGN - 1) // ALIGN * ALIGN + ALIGN
         entries = entries.ljust(128 * 128, b'\0')
         crc = zlib.crc32(entries)
         mbr = bytearray(BLOCK)
@@ -75,6 +105,7 @@ def main():
         disk.seek((total - 5) * BLOCK)
         disk.write(entries + header(total - 1, 1, total - 5, crc, total))
     print(f'{output}：{os.path.getsize(output)} 字节')
+    print(f'gts7l-root-policy = "{policy.hex()}"')
 
 
 main()

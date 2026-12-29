@@ -9,15 +9,22 @@
 //   0 或没有   不接触硬件
 //   1          检查状态、识别逻辑单元、读取 GPT，写入日志，不向系统提供磁盘
 //   2          同上，并把 gts7l-ufs-lun（默认 0）发布为只读磁盘
+//
+// 设备树的 /chosen 里有 gts7l-root-policy 时（见 RootPolicy.h），iPadOS 系统分区的每一块在交给系统之前都要通过校验，
+// 其他分区一律不可读。内核通过文件末尾的 native_verified_block_* 函数确认根卷来自这样的分区。
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
+#include <IOKit/IOBSD.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <libkern/OSKextLib.h>
+#include <libkern/crypto/sha2.h>
 #include <pexpert/pexpert.h>
+#include "RootPolicy.h"
 #include "UfsCore.h"
 
 #define LOG(format, ...) IOLog("Gts7lUfs: " format "\n", ##__VA_ARGS__)
@@ -54,6 +61,13 @@ IOMemoryMap *mapPhysical(uint64_t address, uint64_t size, IOOptionBits options =
   return map;
 }
 
+void sha256(const void *bytes, size_t length, uint8_t digest[ROOT_DIGEST]) {
+  SHA256_CTX context;
+  SHA256_Init(&context);
+  SHA256_Update(&context, bytes, length);
+  SHA256_Final(digest, &context);
+}
+
 bool isCompatible(IOService *provider, const char *wanted) {
   OSData *data = OSDynamicCast(OSData, provider->getProperty("compatible"));
   if (!data) return false;
@@ -76,6 +90,22 @@ class Gts7lUfsController : public IOService {
   IOLock *gate = nullptr;
   bool online = false;
 
+  // 系统分区的校验。lba 是逻辑单元里的块号
+  struct Verified {
+    struct root_volume volume;
+    uint64_t lba;                 // 分区开头
+    uint64_t hashes;              // 摘要分区开头
+    uint32_t partition;           // GPT 里的序号，从 1 开始
+    IOBufferMemoryDescriptor *directory;
+  } verified[ROOT_VOLUMES_MAX] = {};
+  unsigned verifiedCount = 0;
+  bool restricted = false;        // 只允许读分区表和受校验的分区
+  uint8_t verifiedLun = 0;
+  uint64_t tableEnd = 0;          // 开头的分区表之后的第一块
+  static constexpr unsigned leafSlots = 512, leafBatch = 8;
+  IOBufferMemoryDescriptor *snapshot = nullptr, *leaves = nullptr;
+  uint32_t leafTags[leafSlots] = {}; // 卷号和页号加一，0 表示空
+
   bool adoptFirmwareState(bool sm8250);
   bool openStreams();
   IOBufferMemoryDescriptor *allocate(unsigned size, uint64_t *physical);
@@ -84,7 +114,11 @@ class Gts7lUfsController : public IOService {
   enum ufs_status ring(struct ufs_result *result);
   enum ufs_status run(const struct ufs_command *c, uint8_t lun, struct ufs_result *result);
   void failed(const char *what, enum ufs_status status, const struct ufs_result &r);
-  void logPartitions(uint8_t lun, const struct ufs_capacity &capacity);
+  void readPartitions(uint8_t lun, const struct ufs_capacity &capacity);
+  bool preparePolicy(uint8_t lun, const struct ufs_capacity &capacity, const struct ufs_gpt &gpt, const uint8_t *table);
+  IOReturn readRaw(uint8_t lun, const struct ufs_capacity &capacity, uint64_t lba, uint32_t blocks);
+  const uint8_t *leafPage(unsigned index, uint32_t page, const struct ufs_capacity &capacity);
+  bool verifyRange(const struct ufs_capacity &capacity, uint64_t lba, uint32_t blocks);
   bool identify(uint8_t lun, struct ufs_capacity *capacity, struct ufs_identity *identity);
   bool publish(uint8_t lun, const struct ufs_capacity &capacity, const struct ufs_identity &identity);
 
@@ -95,6 +129,11 @@ public:
   IOReturn readBlocks(uint8_t lun, const struct ufs_capacity &capacity, uint64_t lba, uint32_t blocks,
                       IOMemoryDescriptor *buffer, uint64_t offset);
   bool isOnline() const { return online; }
+  // 第 partition 个分区受校验时返回对应的记录
+  const struct root_volume *verifiedVolume(uint32_t partition) const {
+    for (unsigned i = 0; i < verifiedCount; i++) if (verified[i].partition == partition) return &verified[i].volume;
+    return nullptr;
+  }
 };
 OSDefineMetaClassAndStructors(Gts7lUfsController, IOService)
 
@@ -112,6 +151,7 @@ public:
     controller = owner; lun = unit; capacity = c; identity = id;
     return true;
   }
+  const struct root_volume *verifiedVolume(uint32_t partition) const { return controller->verifiedVolume(partition); }
   IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
   IOReturn doFormatMedia(UInt64) override { return kIOReturnNotWritable; }
   UInt32 doGetFormatCapacities(UInt64 *, UInt32) const override { return 0; }
@@ -331,19 +371,76 @@ void Gts7lUfsController::failed(const char *what, enum ufs_status status, const 
       r.scsi_status, r.sense_key, r.asc, r.ascq);
 }
 
-IOReturn Gts7lUfsController::readBlocks(uint8_t lun, const struct ufs_capacity &capacity, uint64_t lba, uint32_t blocks,
-                                        IOMemoryDescriptor *buffer, uint64_t offset) {
+// 读到 data 里。调用者持有 gate
+IOReturn Gts7lUfsController::readRaw(uint8_t lun, const struct ufs_capacity &capacity, uint64_t lba, uint32_t blocks) {
   struct ufs_command c;
   struct ufs_result r = {};
   if (!ufs_cmd_read(&c, lba, blocks, capacity.block_size, capacity.blocks)) return kIOReturnBadArgument;
-  IOReturn result = kIOReturnSuccess;
-  IOLockLock(gate);
   enum ufs_status status = online ? run(&c, lun, &r) : UFS_HOST_ERROR;
-  if (status != UFS_OK) {
-    if (online) failed("read", status, r);
-    result = kIOReturnIOError;
-  } else if (buffer && buffer->writeBytes(offset, data->getBytesNoCopy(), c.length) != c.length) {
-    result = kIOReturnVMError;
+  if (status == UFS_OK) return kIOReturnSuccess;
+  if (online) failed("read", status, r);
+  return kIOReturnIOError;
+}
+
+// 返回通过校验的叶页。会覆盖 data
+const uint8_t *Gts7lUfsController::leafPage(unsigned index, uint32_t page, const struct ufs_capacity &capacity) {
+  const Verified &v = verified[index];
+  auto *cache = static_cast<uint8_t *>(leaves->getBytesNoCopy());
+  auto *directory = static_cast<const uint8_t *>(v.directory->getBytesNoCopy());
+  auto tag = [&](uint32_t p) { return (index << 24 | p) + 1; };
+  auto slot = [&](uint32_t p) { return (p + index * leafSlots / 2) % leafSlots; };
+  if (leafTags[slot(page)] != tag(page)) {
+    uint32_t count = v.volume.leaf_pages - page < leafBatch ? v.volume.leaf_pages - page : leafBatch;
+    if (readRaw(verifiedLun, capacity, v.hashes + v.volume.leaves + page, count) != kIOReturnSuccess) return nullptr;
+    for (uint32_t i = 0; i < count; i++) {
+      // 先复制再校验，之后只用这份副本
+      uint32_t at = slot(page + i);
+      leafTags[at] = 0;
+      memcpy(cache + at * ROOT_BLOCK, static_cast<uint8_t *>(data->getBytesNoCopy()) + i * ROOT_BLOCK, ROOT_BLOCK);
+      if (root_leaf_valid(&v.volume, directory, page + i, cache + at * ROOT_BLOCK, sha256)) leafTags[at] = tag(page + i);
+    }
+    if (leafTags[slot(page)] != tag(page)) {
+      LOG("%s: hash page %u does not match", v.volume.partition, page);
+      return nullptr;
+    }
+  }
+  return cache + slot(page) * ROOT_BLOCK;
+}
+
+// 校验 snapshot 里从 lba 起的块。范围必须整个落在一个受校验的分区或开头的分区表里
+bool Gts7lUfsController::verifyRange(const struct ufs_capacity &capacity, uint64_t lba, uint32_t blocks) {
+  if (lba + blocks <= tableEnd) return true;
+  for (unsigned index = 0; index < verifiedCount; index++) {
+    const Verified &v = verified[index];
+    if (lba < v.lba || lba + blocks > v.lba + v.volume.blocks) continue;
+    for (uint32_t i = 0; i < blocks; i++) {
+      uint64_t block = lba - v.lba + i;
+      const uint8_t *leaf = leafPage(index, static_cast<uint32_t>(block / ROOT_FANOUT), capacity);
+      if (!leaf) return false;
+      if (!root_block_valid(&v.volume, leaf, block, static_cast<uint8_t *>(snapshot->getBytesNoCopy()) + i * ROOT_BLOCK, sha256)) {
+        LOG("%s: block %llu does not match its hash", v.volume.partition, block);
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+IOReturn Gts7lUfsController::readBlocks(uint8_t lun, const struct ufs_capacity &capacity, uint64_t lba, uint32_t blocks,
+                                        IOMemoryDescriptor *buffer, uint64_t offset) {
+  IOByteCount length = static_cast<IOByteCount>(blocks) * capacity.block_size;
+  IOLockLock(gate);
+  IOReturn result = readRaw(lun, capacity, lba, blocks);
+  if (result == kIOReturnSuccess) {
+    const void *bytes = data->getBytesNoCopy();
+    if (restricted) {
+      // data 是设备可写的非缓存内存：先复制出来，校验和交付都用副本
+      memcpy(snapshot->getBytesNoCopy(), bytes, length);
+      bytes = snapshot->getBytesNoCopy();
+      if (lun != verifiedLun || !verifyRange(capacity, lba, blocks)) result = kIOReturnNotPermitted;
+    }
+    if (result == kIOReturnSuccess && buffer->writeBytes(offset, bytes, length) != length) result = kIOReturnVMError;
   }
   IOLockUnlock(gate);
   return result;
@@ -394,16 +491,15 @@ bool Gts7lUfsController::identify(uint8_t lun, struct ufs_capacity *capacity, st
   return true;
 }
 
-void Gts7lUfsController::logPartitions(uint8_t lun, const struct ufs_capacity &capacity) {
+// 以下三个函数在磁盘发布之前运行，还没有其他使用者
+void Gts7lUfsController::readPartitions(uint8_t lun, const struct ufs_capacity &capacity) {
   struct ufs_gpt gpt;
   auto *bytes = static_cast<const uint8_t *>(data->getBytesNoCopy());
-  if (readBlocks(lun, capacity, 1, 1, nullptr, 0) != kIOReturnSuccess) return;
+  if (readRaw(lun, capacity, 1, 1) != kIOReturnSuccess) return;
   if (!ufs_gpt_header(bytes, capacity.block_size, capacity.blocks, &gpt)) { LOG("lun %u: no valid GPT header", lun); return; }
-  if (readBlocks(lun, capacity, gpt.table_lba, gpt.table_blocks, nullptr, 0) != kIOReturnSuccess) return;
-  if (!ufs_gpt_table_valid(&gpt, bytes, static_cast<size_t>(gpt.table_blocks) * capacity.block_size)) {
-    LOG("lun %u: GPT entry checksum mismatch", lun);
-    return;
-  }
+  if (readRaw(lun, capacity, gpt.table_lba, gpt.table_blocks) != kIOReturnSuccess) return;
+  size_t length = static_cast<size_t>(gpt.table_blocks) * capacity.block_size;
+  if (!ufs_gpt_table_valid(&gpt, bytes, length)) { LOG("lun %u: GPT entry checksum mismatch", lun); return; }
   unsigned valid = 0, invalid = 0;
   for (uint32_t i = 0; i < gpt.entry_count; i++) {
     struct ufs_partition p;
@@ -412,6 +508,61 @@ void Gts7lUfsController::logPartitions(uint8_t lun, const struct ufs_capacity &c
     if (kind < 0) invalid++;
   }
   LOG("lun %u: GPT valid, %u partitions, %u out of range", lun, valid, invalid);
+  // 后面还会用 data 读别的内容，所以分区表要另存一份
+  auto *table = IOBufferMemoryDescriptor::withCapacity(length, kIODirectionInOut);
+  if (!table) return;
+  memcpy(table->getBytesNoCopy(), bytes, length);
+  if (!preparePolicy(lun, capacity, gpt, static_cast<uint8_t *>(table->getBytesNoCopy()))) {
+    verifiedCount = 0;
+    LOG("no verified system volumes");
+  }
+  table->release();
+}
+
+bool Gts7lUfsController::preparePolicy(uint8_t lun, const struct ufs_capacity &capacity, const struct ufs_gpt &gpt, const uint8_t *table) {
+  IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+  OSObject *property = chosen ? chosen->copyProperty("gts7l-root-policy") : nullptr;
+  OSSafeReleaseNULL(chosen);
+  auto *policy = OSDynamicCast(OSData, property);
+  struct root_volume volumes[ROOT_VOLUMES_MAX];
+  uint64_t needed = 0, hashes = 0;
+  unsigned count = policy ? root_policy_parse(static_cast<const uint8_t *>(policy->getBytesNoCopy()), policy->getLength(), volumes, &needed) : 0;
+  OSSafeReleaseNULL(property);
+  if (!count || capacity.block_size != ROOT_BLOCK) return false;
+  for (uint32_t i = 0; i < gpt.entry_count; i++) {
+    struct ufs_partition p;
+    if (ufs_gpt_partition(&gpt, table, i, &p) <= 0) continue;
+    uint64_t size = p.last - p.first + 1;
+    if (!strcmp(p.name, "ipados-hashes") && size >= needed) hashes = p.first;
+    for (unsigned n = 0; n < count; n++)
+      if (!strcmp(p.name, volumes[n].partition) && size >= volumes[n].blocks) { verified[n].lba = p.first; verified[n].partition = i + 1; }
+  }
+  if (!hashes) { LOG("no ipados-hashes partition"); return false; }
+  snapshot = IOBufferMemoryDescriptor::withCapacity(transferSize, kIODirectionInOut);
+  leaves = IOBufferMemoryDescriptor::withCapacity(leafSlots * ROOT_BLOCK, kIODirectionInOut);
+  if (!snapshot || !leaves) return false;
+  for (unsigned n = 0; n < count; n++) {
+    Verified &v = verified[n];
+    v.volume = volumes[n];
+    v.hashes = hashes;
+    if (!v.partition) { LOG("no %s partition", v.volume.partition); return false; }
+    v.directory = IOBufferMemoryDescriptor::withCapacity(v.volume.directory_blocks * ROOT_BLOCK, kIODirectionInOut);
+    if (!v.directory) return false;
+    auto *directory = static_cast<uint8_t *>(v.directory->getBytesNoCopy());
+    for (uint32_t done = 0; done < v.volume.directory_blocks;) {
+      uint32_t blocks = v.volume.directory_blocks - done, step = transferSize / ROOT_BLOCK;
+      if (blocks > step) blocks = step;
+      if (readRaw(lun, capacity, hashes + v.volume.directory + done, blocks) != kIOReturnSuccess) return false;
+      memcpy(directory + done * ROOT_BLOCK, data->getBytesNoCopy(), blocks * ROOT_BLOCK);
+      done += blocks;
+    }
+    if (!root_directory_valid(&v.volume, directory, sha256)) { LOG("%s: hash directory does not match", v.volume.partition); return false; }
+    LOG("%s: partition %u, %llu blocks will be verified", v.volume.partition, v.partition, v.volume.blocks);
+  }
+  verifiedLun = lun;
+  verifiedCount = count;
+  tableEnd = gpt.table_lba + gpt.table_blocks;
+  return true;
 }
 
 bool Gts7lUfsController::publish(uint8_t lun, const struct ufs_capacity &capacity, const struct ufs_identity &identity) {
@@ -473,7 +624,10 @@ bool Gts7lUfsController::start(IOService *provider) {
     struct ufs_identity identity;
     if (!(present >> lun & 1) || !identify(lun, &capacity, &identity)) continue;
     if (lun != wanted) continue;
-    logPartitions(lun, capacity);
+    readPartitions(lun, capacity);
+    // 真机上只发布受校验的系统分区；Android 的分区不交给系统
+    restricted = verifiedCount || sm8250;
+    if (restricted && !verifiedCount) continue;
     if (mode >= 2 && online) published = publish(lun, capacity, identity);
   }
   LOG("done, %s", published ? "disk available" : online ? "no disk published" : "controller stopped");
@@ -488,6 +642,9 @@ void Gts7lUfsController::free() {
   }
   OSSafeReleaseNULL(command);
   OSSafeReleaseNULL(data);
+  OSSafeReleaseNULL(snapshot);
+  OSSafeReleaseNULL(leaves);
+  for (auto &v : verified) OSSafeReleaseNULL(v.directory);
   host.release();
   smmu.release();
   if (gate) { IOLockFree(gate); gate = nullptr; }
@@ -508,4 +665,94 @@ extern "C" void gts7l_ufs_start(void) {
   }
   OSSafeReleaseNULL(controller);
   provider->release();
+}
+
+// ---- 根卷确认 ----
+// 内核补丁 offline-owner-* 约定的接口：某个 BSD 设备是不是来自受校验分区的指定 APFS 卷
+
+namespace {
+// 沿着 provider 向上走到我们的磁盘。途中最后一个带分区序号的对象，就是 GPT 里的那个分区
+const struct root_volume *volumeOfMedia(IOService *media) {
+  auto *uuid = OSDynamicCast(OSString, media->getProperty("UUID"));
+  uint32_t partition = 0;
+  for (IOService *p = media; uuid && p; p = p->getProvider()) {
+    if (auto *disk = OSDynamicCast(Gts7lUfsDisk, p)) {
+      const struct root_volume *v = disk->verifiedVolume(partition);
+      char text[37];
+      if (!v) return nullptr;
+      root_uuid_text(v->uuid, text);
+      return uuid->isEqualTo(text) ? v : nullptr;
+    }
+    if (auto *number = OSDynamicCast(OSNumber, p->getProperty("Partition ID"))) partition = number->unsigned32BitValue();
+  }
+  return nullptr;
+}
+
+bool deviceOfMedia(IOService *media, dev_t *device) {
+  auto *major_ = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMajorKey));
+  auto *minor_ = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMinorKey));
+  if (!major_ || !minor_) return false;
+  *device = makedev(major_->unsigned32BitValue(), minor_->unsigned32BitValue());
+  return true;
+}
+
+// 找出满足 wanted 的唯一一个 IOMedia，返回时已 retain
+template <typename Test> IOService *onlyMedia(Test wanted) {
+  OSDictionary *matching = IOService::serviceMatching("IOMedia");
+  OSIterator *all = matching ? IOService::getMatchingServices(matching) : nullptr;
+  OSSafeReleaseNULL(matching);
+  IOService *found = nullptr;
+  bool unique = true;
+  while (OSObject *object = all ? all->getNextObject() : nullptr) {
+    auto *media = OSDynamicCast(IOService, object);
+    if (!media || !wanted(media)) continue;
+    if (found) unique = false;
+    else { found = media; found->retain(); }
+  }
+  OSSafeReleaseNULL(all);
+  if (!unique) OSSafeReleaseNULL(found);
+  return found;
+}
+}
+
+extern "C" {
+int native_verified_block_manifest_sha384(dev_t, const char *, uint8_t[48]);
+int native_verified_block_root_authorized(dev_t);
+int native_verified_block_volume_device(const char *, dev_t *, char *, size_t);
+}
+
+extern "C" int native_verified_block_manifest_sha384(dev_t device, const char *uuid, uint8_t digest[48]) {
+  IOService *media = onlyMedia([&](IOService *m) { dev_t d; return deviceOfMedia(m, &d) && d == device; });
+  const struct root_volume *v = media ? volumeOfMedia(media) : nullptr;
+  OSSafeReleaseNULL(media);
+  char text[37];
+  if (!v) return 0;
+  root_uuid_text(v->uuid, text);
+  if (uuid && strcmp(uuid, text)) return 0;
+  if (digest) {
+    SHA384_CTX context;
+    SHA384_Init(&context);
+    SHA384_Update(&context, v->uuid, sizeof(v->uuid));
+    SHA384_Update(&context, &v->blocks, sizeof(v->blocks));
+    SHA384_Update(&context, v->root, sizeof(v->root));
+    SHA384_Final(digest, &context);
+  }
+  return 1;
+}
+
+extern "C" int native_verified_block_root_authorized(dev_t device) {
+  return native_verified_block_manifest_sha384(device, nullptr, nullptr);
+}
+
+extern "C" int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size) {
+  if (!uuid || !device || !path) return 0;
+  IOService *media = onlyMedia([&](IOService *m) {
+    auto *own = OSDynamicCast(OSString, m->getProperty("UUID"));
+    return own && own->isEqualTo(uuid);
+  });
+  auto *name = media ? OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey)) : nullptr;
+  bool usable = name && volumeOfMedia(media) && deviceOfMedia(media, device) &&
+                static_cast<size_t>(snprintf(path, size, "/dev/%s", name->getCStringNoCopy())) < size;
+  OSSafeReleaseNULL(media);
+  return usable;
 }

@@ -51,6 +51,10 @@ root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
 # 跑通后再扩大到连续的 7 GiB，并在 UEFI 内存表里排除 0x100000000 起的 sec_debug 转储区
 owned_memory_size = "0x38000000"
 
+[adt.chosen.bytes]
+# iPadOS 两个系统分区的校验记录，由 src/system/make-disk.py 从 Apple 的 IPSW 算出。格式见 package/Gts7lUfs/RootPolicy.h
+gts7l-root-policy = "697061646f732d6f7300000000000000000000000000000004769d262ca04825b443e2e5f88300f200a4160000000000ecca72c2cbb8eaccd757a4558ab4ffa9f575ce4bfcb8fd994d3f0cbea0b931a5697061646f732d73797374656d6f730000000000000000008846fe7829104297af97d59bb6f8fc16004e0c0000000000b28124eebc5278e5771114c522942661e20f4539c2b2aaa16cd23f37e7e7853e"
+
 [firmware]
 config = "gts7lwifi"
 dsc = "Platforms/Samsung/gts7lwifiPkg/gts7lwifi.dsc"

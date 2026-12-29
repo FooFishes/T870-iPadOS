@@ -1,0 +1,25 @@
+diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
+index e183de2e..2f408423 100755
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -317,7 +317,9 @@ if [ "$OWNER_ROOT_AUDIT" != 0 ] && [ "$OWNER_ROOT_AUDIT" != 1 ]; then
+   exit 1
+ fi
+ # Source storage verifies its root windows with the source corecrypto adapter instead of the probe.
+-if [ "$OWNER_ROOT_AUDIT" = 1 ] && [ "$OWNER_ROOT_PROBE" != 1 ] && [ "${XNU_SOURCE_STORAGE:-0}" != 1 ]; then
++# XNU_BOARD_VERIFIED_STORAGE: the board's own storage driver authenticates every block and provides native_verified_block_*.
++if [ "$OWNER_ROOT_AUDIT" = 1 ] && [ "$OWNER_ROOT_PROBE" != 1 ] && [ "${XNU_SOURCE_STORAGE:-0}" != 1 ] && \
++   [ "${XNU_BOARD_VERIFIED_STORAGE:-0}" != 1 ]; then
+   echo 'The root-binding audit requires real owner-verified block crypto' >&2
+   exit 1
+ fi
+@@ -327,7 +329,8 @@ if [ "$OWNER_ROOT_TRUST" != 0 ] && [ "$OWNER_ROOT_TRUST" != 1 ]; then
+   exit 1
+ fi
+ if [ "$OWNER_ROOT_TRUST" = 1 ] && { [ "$OWNER_ROOT_AUDIT" != 1 ] || \
+-   { [ "${XNU_NATIVE_VIRTIO_BLOCK:-0}" != 1 ] && [ "${XNU_SOURCE_STORAGE:-0}" != 1 ]; }; }; then
++   { [ "${XNU_NATIVE_VIRTIO_BLOCK:-0}" != 1 ] && [ "${XNU_SOURCE_STORAGE:-0}" != 1 ] && \
++     [ "${XNU_BOARD_VERIFIED_STORAGE:-0}" != 1 ]; }; }; then
+   echo 'Owner root acceptance requires actual mounted-media binding and verified block storage' >&2
+   exit 1
+ fi

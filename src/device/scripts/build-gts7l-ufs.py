@@ -44,10 +44,10 @@ def compile_object(recipe, source, target, *extra):
     check_object(target.read_bytes(), target.name)
 
 
-def compile_core(target):
+def compile_core(source, target):
     subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-std=c11', '-Os', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
                     '-mgeneral-regs-only', '-mkernel', '-Wall', '-Wextra', '-Werror', '-Wno-incompatible-sysroot',
-                    '-c', SOURCE / 'UfsCore.c', '-o', target], check=True)
+                    '-c', source, '-o', target], check=True)
     check_object(target.read_bytes(), target.name)
 
 
@@ -220,8 +220,10 @@ def kernelcache_and_slide():
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     recipe = platform_recipe()
-    driver, core, reference = OUT / 'Gts7lUfs.o', OUT / 'UfsCore.o', OUT / 'IOBlockStorageDevice-reference.o'
-    compile_core(core)
+    driver, reference = OUT / 'Gts7lUfs.o', OUT / 'IOBlockStorageDevice-reference.o'
+    core = [OUT / f'{name}.o' for name in ('UfsCore', 'RootPolicy')]
+    for target in core:
+        compile_core(SOURCE / f'{target.stem}.c', target)
     compile_object(recipe, SOURCE / 'Gts7lUfs.cpp', driver, '-I', str(SOURCE))
     compile_object(recipe, ROOT / 'refer/IOStorageFamily/IOBlockStorageDevice.cpp', reference, '-Wno-deprecated-declarations', '-Wno-error')
     methods = vtable_names(reference.read_bytes(), f'__ZTV{CLASS}')
@@ -245,7 +247,7 @@ def main():
     subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-Wno-incompatible-sysroot', '-c', bindings, '-o', OUT / 'bindings.o'], check=True)
     archive = OUT / 'libGts7lUfs.a'
     archive.unlink(missing_ok=True)
-    subprocess.run(['xcrun', 'ar', 'rcs', archive, driver, core, OUT / 'bindings.o'], check=True)
+    subprocess.run(['xcrun', 'ar', 'rcs', archive, driver, *core, OUT / 'bindings.o'], check=True)
     (OUT / 'bindings.json').write_text(json.dumps({name: hex(found[name] + slide) for name in needed}, indent=2) + '\n')
     print(f'{archive}：虚函数表 {len(own)} 格，绑定 {len(needed)} 个 IOStorageFamily 符号')
 

@@ -34,6 +34,10 @@ T
 
 build() {
   cd "$CORE"
+  # 对 UniXNU 编译脚本的修改，已经打过的跳过
+  for p in "$IPADOS"/src/kernel/patches/*.patch; do
+    git apply --reverse --check "$p" 2>/dev/null || git apply "$p"
+  done
   ./unixnu defconfig gts7lwifi_defconfig
   # UniXNU 用未登录的 GitHub API 取这几个列表，容易超出次数限制；事先用 gh 取好
   mkdir -p "$OUT/tree/.cache/sources"
