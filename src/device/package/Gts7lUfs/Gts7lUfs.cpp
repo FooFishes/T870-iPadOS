@@ -2,6 +2,7 @@
 //
 // 沿用引导程序留下的链路：不碰 PHY、时钟和复位，只记录它们的状态，状态不对就放弃。
 // 会写的控制器寄存器只有中断使能（清零）、请求队列的地址和开关、门铃，以及读取链路参数用的 UIC 寄存器。
+// 另外会关闭 UFS 自己的两个 SMMU 上下文的地址转换（如果开着）。
 // 所有请求都经过 UfsCore.c 的 ufs_guard()，它只放行不改变介质的命令。
 //
 // 启动参数 gts7l-ufs：
@@ -23,7 +24,7 @@
 
 namespace {
 // SM8250 的 GCC 和 apps SMMU，偏移来自 Linux 的 gcc-sm8250.c 和 sm8250.dtsi
-constexpr uint64_t gccPage = 0x177000, smmuGlobal0 = 0x15000000;
+constexpr uint64_t gccPage = 0x177000, smmuGlobal0 = 0x15000000, smmuSize = 0x100000;
 constexpr unsigned gdscUfs = 0x04, axiClock = 0x10, ahbClock = 0x18, uniproClock = 0x5c, aggreClock = 0xcc;
 // UFS 控制器和它的内联加密引擎各用一个 stream
 constexpr uint16_t streams[] = {0x0e0, 0x4e0};
@@ -45,10 +46,10 @@ struct Registers {
   void release() { OSSafeReleaseNULL(map); base = nullptr; }
 };
 
-IOMemoryMap *mapPhysical(uint64_t address, uint64_t size) {
+IOMemoryMap *mapPhysical(uint64_t address, uint64_t size, IOOptionBits options = kIOMapReadOnly) {
   IODeviceMemory *memory = IODeviceMemory::withRange(address, size);
   if (!memory) return nullptr;
-  IOMemoryMap *map = memory->map(kIOMapInhibitCache | kIOMapReadOnly);
+  IOMemoryMap *map = memory->map(kIOMapInhibitCache | options);
   memory->release();
   return map;
 }
@@ -68,14 +69,15 @@ bool isCompatible(IOService *provider, const char *wanted) {
 
 class Gts7lUfsController : public IOService {
   OSDeclareDefaultStructors(Gts7lUfsController)
-  Registers host;
+  Registers host, smmu;
+  uint32_t smmuBanks[2] = {}; // 两个 stream 的上下文，0 表示没有
   IOBufferMemoryDescriptor *command = nullptr, *data = nullptr;
   uint64_t commandPhysical = 0, dataPhysical = 0;
   IOLock *gate = nullptr;
   bool online = false;
 
   bool adoptFirmwareState(bool sm8250);
-  bool checkStreams();
+  bool openStreams();
   IOBufferMemoryDescriptor *allocate(unsigned size, uint64_t *physical);
   bool startQueue();
   void logLink();
@@ -190,24 +192,37 @@ bool Gts7lUfsController::adoptFirmwareState(bool sm8250) {
   return true;
 }
 
-// DMA 使用物理地址，只有 SMMU 对这两个 stream 直通时才能继续
-bool Gts7lUfsController::checkStreams() {
-  Registers smmu;
-  if (!smmu.adopt(mapPhysical(smmuGlobal0, 0x1000))) { LOG("cannot map SMMU"); return false; }
-  uint32_t scr0 = smmu.read(0), count = smmu.read(0x20) & 0xff, smr[128], s2cr[128];
+// DMA 使用物理地址，所以两个 stream 都要不经转换地通过 SMMU。
+// 引导程序为它们各登记了一个上下文，三星内核和我们的固件都原样保留。
+bool Gts7lUfsController::openStreams() {
+  if (!smmu.adopt(mapPhysical(smmuGlobal0, smmuSize, 0))) { LOG("cannot map SMMU"); return false; }
+  uint32_t scr0 = smmu.read(0), id1 = smmu.read(0x24), count = smmu.read(0x20) & 0xff, smr[128], s2cr[128];
   if (count > 128) count = 128;
   for (uint32_t i = 0; i < count; i++) { smr[i] = smmu.read(0x800 + 4 * i); s2cr[i] = smmu.read(0xc00 + 4 * i); }
-  smmu.release();
-  bool usable = true;
-  for (uint16_t sid : streams) {
+  for (unsigned i = 0; i < 2; i++) {
     int matched;
-    enum ufs_stream stream = ufs_smmu_stream(scr0, smr, s2cr, count, sid, &matched);
-    LOG("SMMU scr0 %08x stream %03x entry %d (%08x %08x): %s", scr0, sid, matched, matched < 0 ? 0 : smr[matched],
-        matched < 0 ? 0 : s2cr[matched], ufs_stream_name(stream));
-    usable &= stream == UFS_STREAM_BYPASS;
+    enum ufs_stream stream = ufs_smmu_stream(scr0, smr, s2cr, count, streams[i], &matched);
+    LOG("SMMU scr0 %08x stream %03x entry %d: %s", scr0, streams[i], matched, ufs_stream_name(stream));
+    if (stream == UFS_STREAM_BYPASS) continue;
+    if (stream == UFS_STREAM_FAULT) return false;
+    unsigned index = s2cr[matched] & 0xff;
+    uint32_t bank = ufs_smmu_bank_offset(id1, index), type = smmu.read((id1 >> 31 ? 0x10000 : 0x1000) + 4 * index);
+    if (index >= (id1 & 0xff) || bank + 0x1000 > smmuSize) return false;
+    uint32_t control = smmu.read(bank);
+    LOG("SMMU bank %u: cbar %08x sctlr %08x tcr %08x ttbr %08x%08x fsr %08x", index, type, control, smmu.read(bank + 0x30),
+        smmu.read(bank + 0x24), smmu.read(bank + 0x20), smmu.read(bank + 0x58));
+    if ((type >> 16 & 3) != 1) { LOG("not adopted: stage 2 is in use"); return false; }
+    if (control & 1) {
+      // 引导程序的页表只为它自己的缓冲区准备，所在内存也会被 XNU 覆盖。这个上下文只有 UFS 使用时才关闭转换
+      if (!ufs_smmu_bank_exclusive(smr, s2cr, count, index)) { LOG("not adopted: bank is shared"); return false; }
+      smmu.write(bank, control & ~1u);
+      control = smmu.read(bank);
+      LOG("SMMU bank %u: sctlr now %08x", index, control);
+      if (control & 1) return false;
+    }
+    smmuBanks[i] = bank;
   }
-  if (!usable) LOG("not adopted: DMA is not identity mapped");
-  return usable;
+  return true;
 }
 
 IOBufferMemoryDescriptor *Gts7lUfsController::allocate(unsigned size, uint64_t *physical) {
@@ -289,6 +304,9 @@ enum ufs_status Gts7lUfsController::ring(struct ufs_result *result) {
     LOG("controller stopped: doorbell %08x is %08x hcs %08x errors %08x %08x %08x %08x %08x", host.read(UFS_REG_UTRLDBR),
         interrupts, host.read(UFS_REG_HCS), host.read(UFS_REG_UECPA), host.read(UFS_REG_UECDL), host.read(UFS_REG_UECN),
         host.read(UFS_REG_UECT), host.read(UFS_REG_UECDME));
+    if (smmu.base) LOG("SMMU global fault %08x %08x %08x", smmu.read(0x48), smmu.read(0x50), smmu.read(0x54));
+    for (uint32_t bank : smmuBanks)
+      if (bank) LOG("SMMU bank fault %08x at %08x%08x", smmu.read(bank + 0x58), smmu.read(bank + 0x64), smmu.read(bank + 0x60));
     host.write(UFS_REG_UTRLRSR, 0);
     ufs_decode(page, result);
     return UFS_PENDING;
@@ -431,7 +449,7 @@ bool Gts7lUfsController::start(IOService *provider) {
     return false;
   }
   LOG("mode %u, controller at %llx", mode, static_cast<uint64_t>(host.map->getPhysicalAddress()));
-  if (!adoptFirmwareState(sm8250) || (sm8250 && !checkStreams()) || !startQueue()) return false;
+  if (!adoptFirmwareState(sm8250) || (sm8250 && !openStreams()) || !startQueue()) return false;
   logLink();
 
   struct ufs_result r = {};
@@ -471,6 +489,7 @@ void Gts7lUfsController::free() {
   OSSafeReleaseNULL(command);
   OSSafeReleaseNULL(data);
   host.release();
+  smmu.release();
   if (gate) { IOLockFree(gate); gate = nullptr; }
   IOService::free();
 }

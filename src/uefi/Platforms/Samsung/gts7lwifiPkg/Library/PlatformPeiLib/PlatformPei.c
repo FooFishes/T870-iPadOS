@@ -7,6 +7,7 @@
 **/
 #include <PiPei.h>
 #include <BootInputs.h>
+#include <BootStreams.h>
 #include <ResetMark.h>
 #include <Library/DebugLib.h>
 #include <Library/HobLib.h>
@@ -30,6 +31,17 @@ PlatformPeim (
     gResetMark.PonSubtype, gResetMark.SpareBefore, gResetMark.SpareWritten ? "-> 2" : "not written",
     gResetMark.PsHoldBefore, gResetMark.HardReset ? "-> 7" : "not written"
     ));
+
+  DEBUG ((DEBUG_ERROR, "T870: smmu scr0 %x, %u streams from the bootloader\n", gBootStreams.Global, gBootStreams.Count));
+  for (UINT32 Index = 0; Index < MIN (gBootStreams.Count, BOOT_STREAMS_MAX); Index++) {
+    DEBUG ((
+      DEBUG_ERROR,
+      "T870: smmu %u: %08x %08x\n",
+      gBootStreams.Entry[Index].Group,
+      gBootStreams.Entry[Index].Match,
+      gBootStreams.Entry[Index].Action
+      ));
+  }
 
   BuildFvHob (PcdGet64 (PcdFvBaseAddress), PcdGet32 (PcdFvSize));
 

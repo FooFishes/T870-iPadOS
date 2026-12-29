@@ -56,6 +56,11 @@ enum ufs_stream ufs_smmu_stream(uint32_t scr0, const uint32_t *smr, const uint32
                                 uint16_t sid, int *matched);
 const char *ufs_stream_name(enum ufs_stream s);
 
+// 上下文 bank 的寄存器页在 SMMU 中的偏移
+uint32_t ufs_smmu_bank_offset(uint32_t id1, unsigned bank);
+// 只有一条有效的条目使用这个上下文
+bool ufs_smmu_bank_exclusive(const uint32_t *smr, const uint32_t *s2cr, unsigned count, unsigned bank);
+
 // ---- 请求 ----
 // 命令页（4 KiB，物理连续，非缓存）的布局，只用 0 号槽
 enum {

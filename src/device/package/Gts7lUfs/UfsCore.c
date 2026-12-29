@@ -67,6 +67,16 @@ enum ufs_stream ufs_smmu_stream(uint32_t scr0, const uint32_t *smr, const uint32
   return scr0 & (1u << 10) ? UFS_STREAM_FAULT : UFS_STREAM_BYPASS; // USFCFG：没有匹配项时
 }
 
+uint32_t ufs_smmu_bank_offset(uint32_t id1, unsigned bank) {
+  return ((1u << ((id1 >> 28 & 7) + 1)) + bank) << (id1 >> 31 ? 16 : 12);
+}
+
+bool ufs_smmu_bank_exclusive(const uint32_t *smr, const uint32_t *s2cr, unsigned count, unsigned bank) {
+  unsigned users = 0;
+  for (unsigned i = 0; i < count; i++) users += smr[i] >> 31 && !(s2cr[i] >> 16 & 3) && (s2cr[i] & 0xff) == bank;
+  return users == 1;
+}
+
 const char *ufs_stream_name(enum ufs_stream s) {
   return s == UFS_STREAM_BYPASS ? "bypass" : s == UFS_STREAM_TRANSLATED ? "translated" : "fault";
 }

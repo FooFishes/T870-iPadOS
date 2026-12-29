@@ -153,6 +153,16 @@ static void test_adoption(void) {
   CHECK(ufs_smmu_stream(0, smr, s2cr, 3, 0xe0, &m) == UFS_STREAM_BYPASS && m == -1);
   CHECK(ufs_smmu_stream(1u << 10, smr, s2cr, 3, 0xe0, &m) == UFS_STREAM_FAULT);
   smr[1] = 0x840000e0; s2cr[1] = 1u << 16; CHECK(ufs_smmu_stream(1u << 10, smr, s2cr, 3, 0x4e0, &m) == UFS_STREAM_BYPASS && m == 1); // 掩码
+  {
+    // 真机上引导程序留下的条目：UFS 是第 2、3 组，各用一个上下文
+    uint32_t g[5] = {0, 0x800000c0, 0x800004e0, 0x800000e0, 0x84020820}, c[5] = {0, 1, 2, 3, 4};
+    CHECK(ufs_smmu_stream(0x2c0406, g, c, 5, 0xe0, &m) == UFS_STREAM_TRANSLATED && m == 3);
+    CHECK(ufs_smmu_stream(0x2c0406, g, c, 5, 0x4e0, &m) == UFS_STREAM_TRANSLATED && m == 2);
+    CHECK(ufs_smmu_bank_offset(0x6000004a, 3) == 0x83000 && ufs_smmu_bank_offset(0x86000000, 0) == 0x20000);
+    CHECK(ufs_smmu_bank_exclusive(g, c, 5, 3) && !ufs_smmu_bank_exclusive(g, c, 5, 0)); // 第 0 组无效
+    c[1] = 3; CHECK(!ufs_smmu_bank_exclusive(g, c, 5, 3));
+    c[1] = 0x10003; CHECK(ufs_smmu_bank_exclusive(g, c, 5, 3));                          // BYPASS 不使用上下文
+  }
 }
 
 static void test_parsers(void) {
