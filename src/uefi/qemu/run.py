@@ -93,8 +93,14 @@ def kernel_log(monitor, out):
             continue
         _, size, write, _, text = struct.unpack_from("<iiiiQ", memory, m.start())
         if 0x1000 <= size <= 0x1000000 and 0 <= write < size and text >> 39 == 0x1FFFFFF:
-            monitor.call("memsave", val=text, size=size, filename=str(out / "kernel.raw"))
+            # 正在重启的核心已经关闭地址转换，换一个核心读
+            for cpu in range(8):
+                (out / "kernel.raw").unlink(missing_ok=True)
+                if "return" in monitor.call("memsave", val=text, size=size, filename=str(out / "kernel.raw"), **{"cpu-index": cpu}):
+                    break
             raw = (out / "kernel.raw").read_bytes()
+            if not raw:
+                continue
             log = (raw[write:] + raw[:write]).replace(b"\0", b"")
             (out / "kernel.log").write_bytes(log)
             print(f"内核日志 {len(log)} 字节 -> {out / 'kernel.log'}")

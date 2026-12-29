@@ -19,6 +19,9 @@
 #define SMMU_SMR(n)   (SMMU_BASE + 0x800 + 4 * (n))
 #define SMMU_S2CR(n)  (SMMU_BASE + 0xC00 + 4 * (n))
 
+// PS_HOLD，写 0 即重启
+#define PS_HOLD  0x0C264000
+
 BOOT_STREAMS  gBootStreams;
 
 STATIC
@@ -64,5 +67,14 @@ PlatformInitialize (
   // QEMU 没有这些寄存器
  #ifndef QEMU_TEST
   MarkResetToRecovery ();
+ #endif
+
+  // 内核使用 16 KiB 页。启动核心不支持时，内核会在能写日志之前停住，所以直接回 recovery
+  __asm__ volatile ("mrs %0, id_aa64mmfr0_el1" : "=r" (gResetMark.MemoryFeatures));
+ #ifndef QEMU_TEST
+  if ((((gResetMark.MemoryFeatures >> 20) & 0xF) == 0) && gResetMark.SpareWritten && gResetMark.HardReset) {
+    MmioWrite32 (PS_HOLD, 0);
+  }
+
  #endif
 }

@@ -1,0 +1,12 @@
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -18,5 +18,8 @@
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
++/* 16 KiB pages with a 39-bit address space, the layout XNU uses on the A10X of iPad7,1.
++ * CONFIG_XNU_ARM64_16K_PAGES must be set as well, for the prelinked kernel and the signature checks. */
++#define __ARM_16K_PG__            1
+ 
+ /* Explicit native ARMv8.1+ bring-up; the original A53 target has no PAN. */

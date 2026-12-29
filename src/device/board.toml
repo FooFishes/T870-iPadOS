@@ -40,7 +40,8 @@ include_dirs = ["soc:dts"]
 # ramoops 是 patches/xnu/ramoops-console.patch 加的控制台，地址与 UEFI 的日志区相同
 # debug 里的 0x100000 使 panic 后直接重启；ps-hold、autoreset、gts7l-pmgr 见 package/Gts7lPlatform
 # gts7l-ufs：1 只检查闪存并记录，2 同时提供只读磁盘，见 package/Gts7lUfs
-kernel_args = ["-v", "serial=3", "debug=0x10014e", "ramoops=0x9fa40000", "ps-hold=0xc264000", "autoreset=60", "gts7l-pmgr=1", "gts7l-ufs=1"]
+# armcpu-spi-ipi=0：核心之间用 GIC 的 SGI 发信号。上游默认的 SPI 1004 起是 SM8550 的做法，这里的核心收不到
+kernel_args = ["-v", "serial=3", "debug=0x10014e", "ramoops=0x9fa40000", "armcpu-spi-ipi=0", "ps-hold=0xc264000", "autoreset=60", "gts7l-pmgr=1", "gts7l-ufs=1"]
 
 [payload.adt]
 chip_id = "8011" # iPad7,1 的 A10X，与系统镜像一致

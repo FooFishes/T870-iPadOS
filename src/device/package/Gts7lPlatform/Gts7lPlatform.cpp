@@ -15,6 +15,7 @@
 extern "C" {
 #include <kern/clock.h>
 #include <kern/thread_call.h>
+#include <kern/thread.h>
 // osfmk/arm64/machine_routines.h 只对 Mach 内部公开这个函数
 vm_offset_t ml_io_map (vm_offset_t physical, vm_size_t size);
 }
@@ -83,6 +84,32 @@ static bool publishPowerManagerNub ()
   return true;
 }
 
+extern "C" unsigned int cpu_broadcast_xcall_simple (boolean_t self, void (*function)(void *), void *argument);
+extern "C" int cpu_number (void);
+
+// 每个核心的型号和内存特性。TGran16（MMFR0 的 [23:20]）非 0 表示支持 16 KiB 页
+struct CoreRegisters { uint64_t Midr, Mmfr0; };
+static CoreRegisters  mCores[8];
+
+static void ReadCore (void *)
+{
+  int cpu = cpu_number ();
+  if ((cpu >= 0) && (cpu < 8)) {
+    mCores[cpu] = { __builtin_arm_rsr64 ("MIDR_EL1"), __builtin_arm_rsr64 ("ID_AA64MMFR0_EL1") };
+  }
+}
+
+// 在单独的线程里等其他核心都启动之后再读，不影响自动重启
+static void LogCores (void *, wait_result_t)
+{
+  IOSleep (10000);
+  cpu_broadcast_xcall_simple (TRUE, ReadCore, nullptr);
+  for (int i = 0; i < 8; i++) {
+    IOLog ("Gts7lPlatform: cpu %d midr 0x%llx mmfr0 0x%llx, 16K pages %s\n", i, mCores[i].Midr, mCores[i].Mmfr0,
+           mCores[i].Midr == 0 ? "unknown (core not running)" : ((mCores[i].Mmfr0 >> 20) & 15) != 0 ? "yes" : "no");
+  }
+}
+
 extern "C" void gts7l_trace_start (void);  // SyscallTrace.cpp
 extern "C" void gts7l_ufs_start (void);  // package/Gts7lUfs
 
@@ -108,5 +135,11 @@ extern "C" void gts7l_platform_start (void)
   }
 
   gts7l_trace_start ();
+
+  thread_t  thread;
+  if (kernel_thread_start (LogCores, nullptr, &thread) == KERN_SUCCESS) {
+    thread_deallocate (thread);
+  }
+
   gts7l_ufs_start ();
 }

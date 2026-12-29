@@ -17,6 +17,7 @@ typedef struct {
   UINT8      SpareBefore;
   BOOLEAN    SpareWritten;
   BOOLEAN    HardReset;
+  UINT64     MemoryFeatures; // 启动核心的 ID_AA64MMFR0_EL1
 } RESET_MARK;
 
 extern RESET_MARK  gResetMark;

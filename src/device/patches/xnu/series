@@ -2,3 +2,4 @@
 ramoops-console.patch
 platform-start.patch
 syscall-trace.patch
+pages-16k.patch

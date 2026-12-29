@@ -32,6 +32,7 @@ PlatformPeim (
     gResetMark.PsHoldBefore, gResetMark.HardReset ? "-> 7" : "not written"
     ));
 
+  DEBUG ((DEBUG_ERROR, "T870: boot core mmfr0 %lx\n", gResetMark.MemoryFeatures));
   DEBUG ((DEBUG_ERROR, "T870: smmu scr0 %x, %u streams from the bootloader\n", gBootStreams.Global, gBootStreams.Count));
   for (UINT32 Index = 0; Index < MIN (gBootStreams.Count, BOOT_STREAMS_MAX); Index++) {
     DEBUG ((
