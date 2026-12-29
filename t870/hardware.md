@@ -11,7 +11,7 @@
 | GPU | Adreno 650v3 |
 | 内存 | 8 GB |
 | 存储 | 三星 `KLUEG8UHDB-C2D1`，256 GB UFS，逻辑扇区 4096 字节 |
-| 屏幕 | `ss_dsi_panel_NT36523_PPA957DB1_WQXGA`，lcd_id `07F241`，1600×2560，命令模式，48/60/96/120 Hz |
+| 屏幕 | `ss_dsi_panel_NT36523_PPA957DB1_WQXGA`，lcd_id `07F241`，1600×2560，视频模式（引导程序以 120 Hz 点亮），48/60/96/120 Hz |
 | CPU 特性 | 无 PAC（`Features` 中没有 `paca`/`pacg`），因此使用 arm64 的 iPadOS 17 |
 
 ## 软件状态
