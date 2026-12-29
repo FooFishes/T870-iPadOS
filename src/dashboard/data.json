@@ -92,8 +92,16 @@
      "text": "构建 UEFI（Mu‑Silicium，gts7lwifi）"
     },
     {
+     "done": true,
+     "text": "编译 iPadOS 17.7.11 内核（只验证了编译，见 src/kernel）"
+    },
+    {
      "done": false,
-     "text": "构建 iPadOS 17.7.11 内核与 payload"
+     "text": "按本机的内存布局和分区调整内核配置"
+    },
+    {
+     "done": false,
+     "text": "制作系统镜像、根分区签名策略和 payload"
     },
     {
      "done": false,
@@ -187,7 +195,8 @@
   "2026-12-29：TWRP 3.7.1 可正常进入，adb 直接是 root；有 sgdisk、make_f2fs、mke2fs、simg2img，没有 parted、screencap；GPT 校验无问题；重启后能读到上次的 ramoops 日志。在 TWRP 里执行 adb reboot 后又回到了 TWRP（原因未查明），改用 twrp reboot system 后离开。",
   "2026-12-29：新增本机实时日志页，平板相关命令和输出留存在 t870/logs/。",
   "2026-12-29：iPadOS 17.7.11 IPSW 已下载并校验；UniXNU 工具链已装到 WSL 的 /opt/unixnu-linux，带 XNU 补丁的 Clang、ld64、mig、iig 验证可用。源码在 WSL 的 ~/unixnu/UniXNU。",
-  "2026-12-29：港版原厂固件 T870XXS8DXH1 已下载并校验；Odin 3.14.4 已比对四个来源，代码一致但都没有签名。开始首次构建内核：参考移植 d7859eb，UniXNU 4144043a（参考作者的三个主机补丁只能套用在这一版附近，当前主线不行），配置 gts7lwifi_bootstrap_defconfig。"
+  "2026-12-29：港版原厂固件 T870XXS8DXH1 已下载并校验；Odin 3.14.4 已比对四个来源，代码一致但都没有签名。开始首次构建内核：参考移植 d7859eb，UniXNU 4144043a（参考作者的三个主机补丁只能套用在这一版附近，当前主线不行），配置 gts7lwifi_bootstrap_defconfig。",
+  "2026-12-29：完整内核编译成功（Darwin 23.6.0，54 MB），含屏幕、触摸、A650、USB、SD 卡、Wi‑Fi、UFS 驱动，不含蓝牙。src/kernel/build.sh 已在全新目录从零跑通，用时约 5 分钟，两次内核的符号名一致。根分区签名策略为占位，内存布局和分区仍是参考移植的值，不能用于启动。"
  ],
  "specs": [
   [
@@ -505,7 +514,7 @@
    "id": "progress",
    "path": "PROGRESS.md",
    "title": "计划与完成情况",
-   "md": "# 开发计划与完成情况\n\n更新日期：2026-12-29\n\n状态：`[x]` 完成，`[ ]` 未完成。只有在本项目中实际做过并看到结果的才算完成；其他作者的结果不算。\n\n## 0. 准备\n\n- [x] 调研 UniXNU 及 SM8250 相关移植\n- [x] 确定首个目标为 iPadOS 17.7.11（21H461）\n- [x] 建立仓库结构和第三方文件清单\n- [x] 确认设备：SM‑T870，8 GB / 256 GB，已解锁，已 root\n\n## 1. 设备体检与备份\n\n- [x] 只读探查并记录 GPT、内存布局、屏幕与触摸型号、固件版本（见 [t870/hardware.md](t870/hardware.md)）\n- [x] 保存主 GPT 到本机\n- [x] 从镜像识别 Recovery：TWRP\n- [x] 进入 TWRP，确认 root adb 可用\n- [x] 备份两份 GPT、boot、recovery、EFS、persist 及 bootloader 所在 LUN，并与平板比对 SHA‑256\n- [x] 把上述备份复制到 D 盘并校验\n- [x] 备份 super、prism，并复制到 D 盘\n- [x] 准备对应版本的原厂固件\n- [ ] 演练一次恢复\n\n## 2. 构建环境与输入\n\n- [x] 在 WSL2 中安装 UniXNU 的 Linux 工具链\n- [x] 下载 IPSW 并校验 SHA‑256\n- [x] 从本机平板提取 GPU、Wi‑Fi、蓝牙、ADSP、SLPI 固件并比对\n- [x] 导出本机平板运行中的设备树\n\n## 3. 复现已有 T870 构建\n\n- [ ] 构建 UEFI（Mu‑Silicium，`gts7lwifi`）\n- [ ] 构建 iPadOS 17.7.11 内核与 payload\n- [ ] 按本机 GPT 规划分区\n- [ ] 真机：UEFI 菜单\n- [ ] 真机：DarwinBoot 交接到内核\n- [ ] 真机：launchd\n\n## 4. 进入桌面\n\n- [ ] 解决守护进程循环崩溃（参考移植记录的问题在 `containermanagerd`、`mobileactivationd`）\n- [ ] 显示首帧\n- [ ] 主屏幕\n\n## 5. 外设\n\n- [ ] 触摸（Novatek）\n- [ ] 背光（NT36523 LCD）\n- [ ] GPU 加速（Adreno 650）\n- [ ] Wi‑Fi / 蓝牙（QCA6390）\n- [ ] 声音、电池、USB、S Pen\n\n## 待解决问题\n\n| 问题 | 影响 |\n|---|---|\n| 没找到 S7 系列用 `fastboot boot` 免写盘启动的成功记录 | 每次测试可能都要写分区，必须先有可靠的恢复手段 |\n| 参考移植的作者于 2026-12-18 恢复了原 boot 镜像 | 剩余的启动问题没有现成答案 |\n| boot 分区只有 68 MiB，放不下完整镜像 | 需要单独的 ESP 分区存放内核和 payload |\n| 本机 DRAM 顶端为 `0x280000000`，参考 T870 移植为 `0x200000000` | 内存配置要按本机修改，并对照 S7+ 移植 |\n| `userdata` 占满剩余空间 | 数据可以清空（2026-12-29 确认），计划重建 `userdata`；动手前先完成备份和恢复演练 |\n\n## 记录\n\n- **2026-12-29**：完成调研，确定目标，建立仓库。\n- **2026-12-29**：连接平板，完成只读探查；没有写入平板。\n- **2026-12-29**：确认 `userdata` 可以清空；自己平板的资料移到 `t870/`，与参考资料分开；备份关键分区并提取固件。仍没有写入平板。\n- **2026-12-29**：关键分区备份已在 D 盘另存一份；新增项目总览页面。\n- **2026-12-29**：`super`、`prism` 备份完成，与平板一致，并已复制到 D 盘校验。除 `userdata`、`cache` 外的分区都有备份。\n- **2026-12-29**：TWRP 3.7.1 可正常进入，adb 直接是 root；有 `sgdisk`、`make_f2fs`、`mke2fs`、`simg2img`，没有 `parted`、`screencap`；GPT 校验无问题；重启后能读到上次的 ramoops 日志。在 TWRP 里执行 `adb reboot` 后又回到了 TWRP（原因未查明），改用 `twrp reboot system` 后离开。\n- **2026-12-29**：新增本机实时日志页，平板相关命令和输出留存在 `t870/logs/`。\n- **2026-12-29**：iPadOS 17.7.11 IPSW 已下载并校验；UniXNU 工具链已装到 WSL 的 `/opt/unixnu-linux`，带 XNU 补丁的 Clang、ld64、mig、iig 验证可用。源码在 WSL 的 `~/unixnu/UniXNU`。\n- **2026-12-29**：港版原厂固件 `T870XXS8DXH1` 已下载并校验；Odin 3.14.4 已比对四个来源，代码一致但都没有签名。开始首次构建内核：参考移植 `d7859eb`，UniXNU `4144043a`（参考作者的三个主机补丁只能套用在这一版附近，当前主线不行），配置 `gts7lwifi_bootstrap_defconfig`。\n"
+   "md": "# 开发计划与完成情况\n\n更新日期：2026-12-29\n\n状态：`[x]` 完成，`[ ]` 未完成。只有在本项目中实际做过并看到结果的才算完成；其他作者的结果不算。\n\n## 0. 准备\n\n- [x] 调研 UniXNU 及 SM8250 相关移植\n- [x] 确定首个目标为 iPadOS 17.7.11（21H461）\n- [x] 建立仓库结构和第三方文件清单\n- [x] 确认设备：SM‑T870，8 GB / 256 GB，已解锁，已 root\n\n## 1. 设备体检与备份\n\n- [x] 只读探查并记录 GPT、内存布局、屏幕与触摸型号、固件版本（见 [t870/hardware.md](t870/hardware.md)）\n- [x] 保存主 GPT 到本机\n- [x] 从镜像识别 Recovery：TWRP\n- [x] 进入 TWRP，确认 root adb 可用\n- [x] 备份两份 GPT、boot、recovery、EFS、persist 及 bootloader 所在 LUN，并与平板比对 SHA‑256\n- [x] 把上述备份复制到 D 盘并校验\n- [x] 备份 super、prism，并复制到 D 盘\n- [x] 准备对应版本的原厂固件\n- [ ] 演练一次恢复\n\n## 2. 构建环境与输入\n\n- [x] 在 WSL2 中安装 UniXNU 的 Linux 工具链\n- [x] 下载 IPSW 并校验 SHA‑256\n- [x] 从本机平板提取 GPU、Wi‑Fi、蓝牙、ADSP、SLPI 固件并比对\n- [x] 导出本机平板运行中的设备树\n\n## 3. 复现已有 T870 构建\n\n- [ ] 构建 UEFI（Mu‑Silicium，`gts7lwifi`）\n- [x] 编译 iPadOS 17.7.11 内核（只验证了编译，见 [src/kernel](src/kernel/README.md)）\n- [ ] 按本机的内存布局和分区调整内核配置\n- [ ] 制作系统镜像、根分区签名策略和 payload\n- [ ] 按本机 GPT 规划分区\n- [ ] 真机：UEFI 菜单\n- [ ] 真机：DarwinBoot 交接到内核\n- [ ] 真机：launchd\n\n## 4. 进入桌面\n\n- [ ] 解决守护进程循环崩溃（参考移植记录的问题在 `containermanagerd`、`mobileactivationd`）\n- [ ] 显示首帧\n- [ ] 主屏幕\n\n## 5. 外设\n\n- [ ] 触摸（Novatek）\n- [ ] 背光（NT36523 LCD）\n- [ ] GPU 加速（Adreno 650）\n- [ ] Wi‑Fi / 蓝牙（QCA6390）\n- [ ] 声音、电池、USB、S Pen\n\n## 待解决问题\n\n| 问题 | 影响 |\n|---|---|\n| 没找到 S7 系列用 `fastboot boot` 免写盘启动的成功记录 | 每次测试可能都要写分区，必须先有可靠的恢复手段 |\n| 参考移植的作者于 2026-12-18 恢复了原 boot 镜像 | 剩余的启动问题没有现成答案 |\n| boot 分区只有 68 MiB，放不下完整镜像 | 需要单独的 ESP 分区存放内核和 payload |\n| 本机 DRAM 顶端为 `0x280000000`，参考 T870 移植为 `0x200000000` | 内存配置要按本机修改，并对照 S7+ 移植 |\n| `userdata` 占满剩余空间 | 数据可以清空（2026-12-29 确认），计划重建 `userdata`；动手前先完成备份和恢复演练 |\n\n## 记录\n\n- **2026-12-29**：完成调研，确定目标，建立仓库。\n- **2026-12-29**：连接平板，完成只读探查；没有写入平板。\n- **2026-12-29**：确认 `userdata` 可以清空；自己平板的资料移到 `t870/`，与参考资料分开；备份关键分区并提取固件。仍没有写入平板。\n- **2026-12-29**：关键分区备份已在 D 盘另存一份；新增项目总览页面。\n- **2026-12-29**：`super`、`prism` 备份完成，与平板一致，并已复制到 D 盘校验。除 `userdata`、`cache` 外的分区都有备份。\n- **2026-12-29**：TWRP 3.7.1 可正常进入，adb 直接是 root；有 `sgdisk`、`make_f2fs`、`mke2fs`、`simg2img`，没有 `parted`、`screencap`；GPT 校验无问题；重启后能读到上次的 ramoops 日志。在 TWRP 里执行 `adb reboot` 后又回到了 TWRP（原因未查明），改用 `twrp reboot system` 后离开。\n- **2026-12-29**：新增本机实时日志页，平板相关命令和输出留存在 `t870/logs/`。\n- **2026-12-29**：iPadOS 17.7.11 IPSW 已下载并校验；UniXNU 工具链已装到 WSL 的 `/opt/unixnu-linux`，带 XNU 补丁的 Clang、ld64、mig、iig 验证可用。源码在 WSL 的 `~/unixnu/UniXNU`。\n- **2026-12-29**：港版原厂固件 `T870XXS8DXH1` 已下载并校验；Odin 3.14.4 已比对四个来源，代码一致但都没有签名。开始首次构建内核：参考移植 `d7859eb`，UniXNU `4144043a`（参考作者的三个主机补丁只能套用在这一版附近，当前主线不行），配置 `gts7lwifi_bootstrap_defconfig`。\n- **2026-12-29**：完整内核编译成功（Darwin 23.6.0，54 MB），含屏幕、触摸、A650、USB、SD 卡、Wi‑Fi、UFS 驱动，不含蓝牙。`src/kernel/build.sh` 已在全新目录从零跑通，用时约 5 分钟，两次内核的符号名一致。根分区签名策略为占位，内存布局和分区仍是参考移植的值，不能用于启动。\n"
   },
   {
    "id": "hardware",
@@ -541,7 +550,13 @@
    "id": "src",
    "path": "src/README.md",
    "title": "代码目录说明",
-   "md": "# src\n\n开发过程中的代码。\n\n| 目录 | 内容 |\n|---|---|\n| [`dashboard/`](dashboard/) | 项目总览页面。更新文档后运行 `python src/dashboard/build.py` 重新生成 `data.json`，再更新 [Artifact](https://claude.ai/artifact/LxiAaY5RDEdSB3KYXPS2K1) |\n| [`devlog/`](devlog/) | 执行命令并留存日志。`python src/devlog/devlog.py serve` 启动实时页面 http://127.0.0.1:8870 ，`run \"标题\"` 执行 stdin 里的脚本 |\n\n- 上游 UniXNU 及其子模块不复制到这里，版本固定在 [`ref/README.md`](../ref/README.md)。\n- 从其他仓库改编的文件，保留原许可证和版权声明，并注明来源提交。\n"
+   "md": "# src\n\n开发过程中的代码。\n\n| 目录 | 内容 |\n|---|---|\n| [`dashboard/`](dashboard/) | 项目总览页面。更新文档后运行 `python src/dashboard/build.py` 重新生成 `data.json`，再更新 [Artifact](https://claude.ai/artifact/LxiAaY5RDEdSB3KYXPS2K1) |\n| [`kernel/`](kernel/) | 在 WSL 里从零编译 iPadOS 内核的脚本和说明 |\n| [`devlog/`](devlog/) | 执行命令并留存日志。`python src/devlog/devlog.py serve` 启动实时页面 http://127.0.0.1:8870 ，`run \"标题\"` 执行 stdin 里的脚本 |\n\n- 上游 UniXNU 及其子模块不复制到这里，版本固定在 [`ref/README.md`](../ref/README.md)。\n- 从其他仓库改编的文件，保留原许可证和版权声明，并注明来源提交。\n"
+  },
+  {
+   "id": "kernel",
+   "path": "src/kernel/README.md",
+   "title": "内核构建说明",
+   "md": "# 内核构建\n\n在 WSL 里从零编译 iPadOS 17.7.11（21H461）内核。只做编译，不接触平板。\n\n```sh\nbash src/kernel/build.sh setup   # 取源码、套补丁、放好输入\nbash src/kernel/build.sh first   # 第一份内核，供第二步作参考\nbash src/kernel/build.sh full    # 完整内核\n```\n\n默认目录 `~/unixnu`，产物在 `UniXNU-base/out/gts7lwifi/ipados-17.7.11-21H461/gts7lwifi/kernel/kernel.macho`。可用 `WORK`、`JOBS` 改目录和并行数。\n\n## 固定的版本\n\n| 源码 | 版本 | 说明 |\n|---|---|---|\n| `randwardatake/unixnu-gts7lwifi` | `d7859eb` | 参考移植的设备仓库 |\n| `UniXNU/UniXNU` | `4144043a` | 参考作者的三个主机补丁都能套用；当前主线不行。作者记录的 `62be7bc` 不在公开历史里 |\n| `UniXNU/Ath12kWifi` | `28de7b9` | Wi‑Fi 模块，依赖由它自己的脚本锁定并校验 |\n| `Project-Silicium/Mu-Silicium` | `e97f9b0` | 目前只用到其中的 `Font.h` |\n\n## 需要先准备\n\n- WSL 中的 UniXNU 工具链（`/opt/unixnu-linux`）。\n- `third-party/ipsw/` 里的 IPSW、`t870/firmware/` 里的本机固件。\n- `third-party/xnu-listings/` 里的三个目录列表。UniXNU 用未登录的 GitHub API 取它们，容易超出次数限制，所以用 `gh` 先取好：\n\n```sh\nR=repos/apple-oss-distributions/xnu/contents; D=third-party/xnu-listings\ngh api \"$R/iokit/DriverKit?ref=xnu-10063.121.3\" > $D/xnu-driverkit-10063.121.3.json\ngh api \"$R/iokit/DriverKit/crypto?ref=xnu-10063.121.3\" > $D/xnu-driverkit-crypto-10063.121.3.json\ngh api \"$R/EXTERNAL_HEADERS/TrustCache?ref=xnu-8796.101.5\" > $D/xnu-trustcache-8796.101.5.json\n```\n\n## 为什么分两步\n\n触摸和屏幕的库在编译时要读一份已有的内核作参考。`first` 先编出不含屏幕、显卡、USB、Wi‑Fi 的内核，`full` 再用它编完整版。`first` 的过程中会有一次预期的失败（`No reference candidate available`），脚本会自动继续。\n\n## 对参考移植的改动\n\n只在 WSL 的本地副本里提交，不发布：\n\n- `build-t970-wifi.py`：原来用 Homebrew 找 LLVM，改用系统的 LLVM。\n- `build-sheng-sd.py`：源码没进构建树时会生成空库并返回成功，改为从设备仓库取源码；`build.sh` 另外检查是否有空库。\n\n## 目前不能用于启动\n\n- **根分区签名策略是占位的**，由 64 KiB 空镜像生成。正式的要等系统镜像做好后用自己的密钥生成。\n- **内存布局和分区还是参考移植的值**，与本机不同，见 [`t870/hardware.md`](../../t870/hardware.md)。\n- 蓝牙没有编入，缺少 `QcaBluetooth` 模块。\n"
   }
  ]
 }

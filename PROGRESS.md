@@ -33,7 +33,9 @@
 ## 3. 复现已有 T870 构建
 
 - [ ] 构建 UEFI（Mu‑Silicium，`gts7lwifi`）
-- [ ] 构建 iPadOS 17.7.11 内核与 payload
+- [x] 编译 iPadOS 17.7.11 内核（只验证了编译，见 [src/kernel](src/kernel/README.md)）
+- [ ] 按本机的内存布局和分区调整内核配置
+- [ ] 制作系统镜像、根分区签名策略和 payload
 - [ ] 按本机 GPT 规划分区
 - [ ] 真机：UEFI 菜单
 - [ ] 真机：DarwinBoot 交接到内核
@@ -74,3 +76,4 @@
 - **2026-12-29**：新增本机实时日志页，平板相关命令和输出留存在 `t870/logs/`。
 - **2026-12-29**：iPadOS 17.7.11 IPSW 已下载并校验；UniXNU 工具链已装到 WSL 的 `/opt/unixnu-linux`，带 XNU 补丁的 Clang、ld64、mig、iig 验证可用。源码在 WSL 的 `~/unixnu/UniXNU`。
 - **2026-12-29**：港版原厂固件 `T870XXS8DXH1` 已下载并校验；Odin 3.14.4 已比对四个来源，代码一致但都没有签名。开始首次构建内核：参考移植 `d7859eb`，UniXNU `4144043a`（参考作者的三个主机补丁只能套用在这一版附近，当前主线不行），配置 `gts7lwifi_bootstrap_defconfig`。
+- **2026-12-29**：完整内核编译成功（Darwin 23.6.0，54 MB），含屏幕、触摸、A650、USB、SD 卡、Wi‑Fi、UFS 驱动，不含蓝牙。`src/kernel/build.sh` 已在全新目录从零跑通，用时约 5 分钟，两次内核的符号名一致。根分区签名策略为占位，内存布局和分区仍是参考移植的值，不能用于启动。
