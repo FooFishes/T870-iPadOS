@@ -55,7 +55,11 @@ pack() {
   [ -s "$DTB" ] || { echo "先运行 src/uefi/select-dtb.py 生成 $DTB"; exit 1; }
   # 系统需要一个设备唯一编号；用随机数，不用真实的芯片编号
   [ -s "$SEED" ] || head -c 4 /dev/urandom | od -An -tx1 | tr -d ' ' > "$SEED"
-  ./unixnu build payload --unique-chip-id "$(cat "$SEED")" --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" > "$OUT_DIR/payload.txt" 2>&1
+  # Apple 固件自带的信任列表，内核据此认可系统程序。payload 步骤会核对它的 SHA-256
+  local trust="$OUT_DIR/trustcache.bundle" ipsw=$CORE/out/ipsw/21H461
+  [ -f "$ipsw/044-76034-038.dmg.trustcache" ] || ./unixnu ipsw fetch > "$OUT_DIR/ipsw.txt" 2>&1
+  python3 scripts/bundle-ipsw-trust.py "$trust" "$ipsw/044-76040-038.dmg.trustcache" "$ipsw/044-76034-038.dmg.trustcache" > /dev/null
+  ./unixnu build payload --trust-cache "$trust" --unique-chip-id "$(cat "$SEED")" --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" > "$OUT_DIR/payload.txt" 2>&1
   ./unixnu bootimg --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" --dtb "$DTB" 2>&1 | tail -1
   cp "$BUILD/boot/boot.img" "$OUT_DIR/$1"
   sha256sum "$OUT_DIR/$1"
