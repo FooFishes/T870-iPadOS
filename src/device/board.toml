@@ -45,6 +45,8 @@ kernel_args = ["-v", "serial=3", "debug=0x10014e", "ramoops=0x9fa40000", "ps-hol
 [payload.adt]
 chip_id = "8011" # iPad7,1 的 A10X，与系统镜像一致
 unique_chip_id = "required"
+# OS 镜像里系统卷的 UUID，取自 Apple 的 IPSW。内核按它选择根文件系统
+root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
 # 0xc0000000 起的 1 GiB 里没有任何保留区。内核用低端的 896 MiB，UEFI 用顶部的 128 MiB。
 # 跑通后再扩大到连续的 7 GiB，并在 UEFI 内存表里排除 0x100000000 起的 sec_debug 转储区
 owned_memory_size = "0x38000000"
