@@ -50,7 +50,7 @@
      "text": "把上述备份复制到 D 盘并校验"
     },
     {
-     "done": false,
+     "done": true,
      "text": "备份 super、prism，并复制到 D 盘"
     },
     {
@@ -182,7 +182,8 @@
   "2026-12-29：完成调研，确定目标，建立仓库。",
   "2026-12-29：连接平板，完成只读探查；没有写入平板。",
   "2026-12-29：确认 userdata 可以清空；自己平板的资料移到 t870/，与参考资料分开；备份关键分区并提取固件。仍没有写入平板。",
-  "2026-12-29：关键分区备份已在 D 盘另存一份；新增项目总览页面。"
+  "2026-12-29：关键分区备份已在 D 盘另存一份；新增项目总览页面。",
+  "2026-12-29：super、prism 备份完成，与平板一致，并已复制到 D 盘校验。除 userdata、cache 外的分区都有备份。"
  ],
  "specs": [
   [
@@ -325,20 +326,20 @@
    "path": "backup/partitions/",
    "status": "verified",
    "size": null,
-   "note": "31 个 sda 分区和 sdb、sdc、sdd 整盘，校验值在本机 backup/SHA256SUMS；不含 userdata、cache"
+   "note": "31 个 sda 分区和 sdb、sdc、sdd 整盘，校验值在本机 backup/SHA256SUMS；不含 userdata、cache，super 和 prism 另列"
   },
   {
    "dir": "t870",
    "path": "backup/partitions/super.img",
-   "status": "missing",
-   "size": null,
+   "status": "verified",
+   "size": 10171187200,
    "note": "Android 系统分区"
   },
   {
    "dir": "t870",
    "path": "backup/partitions/prism.img",
-   "status": "missing",
-   "size": null,
+   "status": "verified",
+   "size": 1363148800,
    "note": "三星 prism 分区"
   },
   {
@@ -493,7 +494,7 @@
    "id": "progress",
    "path": "PROGRESS.md",
    "title": "计划与完成情况",
-   "md": "# 开发计划与完成情况\n\n更新日期：2026-12-29\n\n状态：`[x]` 完成，`[ ]` 未完成。只有在本项目中实际做过并看到结果的才算完成；其他作者的结果不算。\n\n## 0. 准备\n\n- [x] 调研 UniXNU 及 SM8250 相关移植\n- [x] 确定首个目标为 iPadOS 17.7.11（21H461）\n- [x] 建立仓库结构和第三方文件清单\n- [x] 确认设备：SM‑T870，8 GB / 256 GB，已解锁，已 root\n\n## 1. 设备体检与备份\n\n- [x] 只读探查并记录 GPT、内存布局、屏幕与触摸型号、固件版本（见 [t870/hardware.md](t870/hardware.md)）\n- [x] 保存主 GPT 到本机\n- [x] 从镜像识别 Recovery：TWRP\n- [ ] 进入 TWRP，确认 root adb 可用\n- [x] 备份两份 GPT、boot、recovery、EFS、persist 及 bootloader 所在 LUN，并与平板比对 SHA‑256\n- [x] 把上述备份复制到 D 盘并校验\n- [ ] 备份 super、prism，并复制到 D 盘\n- [ ] 准备对应版本的原厂固件\n- [ ] 演练一次恢复\n\n## 2. 构建环境与输入\n\n- [ ] 在 WSL2 中安装 UniXNU 的 Linux 工具链\n- [ ] 下载 IPSW 并校验 SHA‑256\n- [x] 从本机平板提取 GPU、Wi‑Fi、蓝牙、ADSP、SLPI 固件并比对\n- [x] 导出本机平板运行中的设备树\n\n## 3. 复现已有 T870 构建\n\n- [ ] 构建 UEFI（Mu‑Silicium，`gts7lwifi`）\n- [ ] 构建 iPadOS 17.7.11 内核与 payload\n- [ ] 按本机 GPT 规划分区\n- [ ] 真机：UEFI 菜单\n- [ ] 真机：DarwinBoot 交接到内核\n- [ ] 真机：launchd\n\n## 4. 进入桌面\n\n- [ ] 解决守护进程循环崩溃（参考移植记录的问题在 `containermanagerd`、`mobileactivationd`）\n- [ ] 显示首帧\n- [ ] 主屏幕\n\n## 5. 外设\n\n- [ ] 触摸（Novatek）\n- [ ] 背光（NT36523 LCD）\n- [ ] GPU 加速（Adreno 650）\n- [ ] Wi‑Fi / 蓝牙（QCA6390）\n- [ ] 声音、电池、USB、S Pen\n\n## 待解决问题\n\n| 问题 | 影响 |\n|---|---|\n| 没找到 S7 系列用 `fastboot boot` 免写盘启动的成功记录 | 每次测试可能都要写分区，必须先有可靠的恢复手段 |\n| 参考移植的作者于 2026-12-18 恢复了原 boot 镜像 | 剩余的启动问题没有现成答案 |\n| boot 分区只有 68 MiB，放不下完整镜像 | 需要单独的 ESP 分区存放内核和 payload |\n| 本机 DRAM 顶端为 `0x280000000`，参考 T870 移植为 `0x200000000` | 内存配置要按本机修改，并对照 S7+ 移植 |\n| `userdata` 占满剩余空间 | 数据可以清空（2026-12-29 确认），计划重建 `userdata`；动手前先完成备份和恢复演练 |\n\n## 记录\n\n- **2026-12-29**：完成调研，确定目标，建立仓库。\n- **2026-12-29**：连接平板，完成只读探查；没有写入平板。\n- **2026-12-29**：确认 `userdata` 可以清空；自己平板的资料移到 `t870/`，与参考资料分开；备份关键分区并提取固件。仍没有写入平板。\n- **2026-12-29**：关键分区备份已在 D 盘另存一份；新增项目总览页面。\n"
+   "md": "# 开发计划与完成情况\n\n更新日期：2026-12-29\n\n状态：`[x]` 完成，`[ ]` 未完成。只有在本项目中实际做过并看到结果的才算完成；其他作者的结果不算。\n\n## 0. 准备\n\n- [x] 调研 UniXNU 及 SM8250 相关移植\n- [x] 确定首个目标为 iPadOS 17.7.11（21H461）\n- [x] 建立仓库结构和第三方文件清单\n- [x] 确认设备：SM‑T870，8 GB / 256 GB，已解锁，已 root\n\n## 1. 设备体检与备份\n\n- [x] 只读探查并记录 GPT、内存布局、屏幕与触摸型号、固件版本（见 [t870/hardware.md](t870/hardware.md)）\n- [x] 保存主 GPT 到本机\n- [x] 从镜像识别 Recovery：TWRP\n- [ ] 进入 TWRP，确认 root adb 可用\n- [x] 备份两份 GPT、boot、recovery、EFS、persist 及 bootloader 所在 LUN，并与平板比对 SHA‑256\n- [x] 把上述备份复制到 D 盘并校验\n- [x] 备份 super、prism，并复制到 D 盘\n- [ ] 准备对应版本的原厂固件\n- [ ] 演练一次恢复\n\n## 2. 构建环境与输入\n\n- [ ] 在 WSL2 中安装 UniXNU 的 Linux 工具链\n- [ ] 下载 IPSW 并校验 SHA‑256\n- [x] 从本机平板提取 GPU、Wi‑Fi、蓝牙、ADSP、SLPI 固件并比对\n- [x] 导出本机平板运行中的设备树\n\n## 3. 复现已有 T870 构建\n\n- [ ] 构建 UEFI（Mu‑Silicium，`gts7lwifi`）\n- [ ] 构建 iPadOS 17.7.11 内核与 payload\n- [ ] 按本机 GPT 规划分区\n- [ ] 真机：UEFI 菜单\n- [ ] 真机：DarwinBoot 交接到内核\n- [ ] 真机：launchd\n\n## 4. 进入桌面\n\n- [ ] 解决守护进程循环崩溃（参考移植记录的问题在 `containermanagerd`、`mobileactivationd`）\n- [ ] 显示首帧\n- [ ] 主屏幕\n\n## 5. 外设\n\n- [ ] 触摸（Novatek）\n- [ ] 背光（NT36523 LCD）\n- [ ] GPU 加速（Adreno 650）\n- [ ] Wi‑Fi / 蓝牙（QCA6390）\n- [ ] 声音、电池、USB、S Pen\n\n## 待解决问题\n\n| 问题 | 影响 |\n|---|---|\n| 没找到 S7 系列用 `fastboot boot` 免写盘启动的成功记录 | 每次测试可能都要写分区，必须先有可靠的恢复手段 |\n| 参考移植的作者于 2026-12-18 恢复了原 boot 镜像 | 剩余的启动问题没有现成答案 |\n| boot 分区只有 68 MiB，放不下完整镜像 | 需要单独的 ESP 分区存放内核和 payload |\n| 本机 DRAM 顶端为 `0x280000000`，参考 T870 移植为 `0x200000000` | 内存配置要按本机修改，并对照 S7+ 移植 |\n| `userdata` 占满剩余空间 | 数据可以清空（2026-12-29 确认），计划重建 `userdata`；动手前先完成备份和恢复演练 |\n\n## 记录\n\n- **2026-12-29**：完成调研，确定目标，建立仓库。\n- **2026-12-29**：连接平板，完成只读探查；没有写入平板。\n- **2026-12-29**：确认 `userdata` 可以清空；自己平板的资料移到 `t870/`，与参考资料分开；备份关键分区并提取固件。仍没有写入平板。\n- **2026-12-29**：关键分区备份已在 D 盘另存一份；新增项目总览页面。\n- **2026-12-29**：`super`、`prism` 备份完成，与平板一致，并已复制到 D 盘校验。除 `userdata`、`cache` 外的分区都有备份。\n"
   },
   {
    "id": "hardware",

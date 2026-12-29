@@ -33,18 +33,22 @@ status = "verified"
 
 [[file]]
 path = "backup/partitions/"
-description = "31 个 sda 分区和 sdb、sdc、sdd 整盘，校验值在本机 backup/SHA256SUMS；不含 userdata、cache"
+description = "31 个 sda 分区和 sdb、sdc、sdd 整盘，校验值在本机 backup/SHA256SUMS；不含 userdata、cache，super 和 prism 另列"
 status = "verified"
 
 [[file]]
 path = "backup/partitions/super.img"
 description = "Android 系统分区"
-status = "missing"
+size = 10171187200
+sha256 = "58e84be044f348ed2b05b989c1785e49220dc37f7c9ef4f7f4cbb24c29006836"
+status = "verified"
 
 [[file]]
 path = "backup/partitions/prism.img"
 description = "三星 prism 分区"
-status = "missing"
+size = 1363148800
+sha256 = "fcc4cc013aa46eedc3489e35195a00da7f1f2b17c04268feb65a9fd4358d646c"
+status = "verified"
 
 [[file]]
 path = "firmware/gpu/a650_gmu.bin"
