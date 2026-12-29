@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# 在平板上测试一个 boot 镜像。只写 boot 分区，测试后恢复成备份，平板停在 TWRP。
+#   test-boot.sh run <镜像> <日志目录>   写入、重启、等平板自己回到 TWRP，再执行 collect
+#   test-boot.sh collect <日志目录>      取回日志并恢复 boot；平板没有自己回来时，用按键进 TWRP 后执行
+# 环境变量：PAD_SSH 见 pad.sh，WAIT 为等待平板回来的秒数
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+export MSYS_NO_PATHCONV=1
+
+BACKUP=t870/backup/partitions/boot.img
+BACKUP_SHA=567452725cd9514e610dfab85d64bd7a7f1a2d965a6f0c8dab24102975faeab4
+pad() { bash src/remote/pad.sh "$@" < /dev/null; }
+state() { pad where 2>/dev/null | sed 's/.*：//' || true; }
+push() { pad push "$(cygpath -m "$1")" "$2" | tail -1; }
+
+wait_recovery() {
+  local end=$((SECONDS + $1))
+  while [ $SECONDS -lt $end ]; do
+    if [ "$(state)" = recovery ]; then return 0; fi
+    sleep 3
+  done
+  return 1
+}
+
+# 在平板上执行：$1 镜像 $2 字节数 $3 镜像的 SHA-256。by-name 是符号链接，确认它指向的分区再写
+write_boot() {
+  local out
+  out=$(bash src/remote/pad.sh shell <<W
+P=/dev/block/sda22
+h() { sha256sum | cut -d' ' -f1; }
+[ "\$(readlink -f /dev/block/by-name/boot)" = \$P ] && [ "\$(h < $1)" = $3 ] || { echo "检查不通过，没有写入"; exit 1; }
+dd if=$1 of=\$P bs=1048576 conv=fsync 2>/dev/null
+sync; echo 3 > /proc/sys/vm/drop_caches
+[ "\$(head -c $2 \$P | h)" = $3 ] && echo "写入并读回校验一致" || echo "读回不一致"
+W
+  ) || true
+  echo "$out"
+  [[ $out = *校验一致 ]]
+}
+
+# TWRP 刚启动时 adb 会断开一次，所以失败后重试
+restore() {
+  local try
+  for try in 1 2 3; do
+    push $BACKUP /tmp/boot-backup.img || true
+    if write_boot /tmp/boot-backup.img "$(stat -c %s $BACKUP)" $BACKUP_SHA; then
+      echo "boot 已恢复成备份"
+      return 0
+    fi
+    sleep 5
+    wait_recovery 30 || true
+  done
+  echo "boot 没有恢复"
+  return 1
+}
+
+collect() {
+  mkdir -p "$1"
+  pad pull /sys/fs/pstore/console-ramoops-0 "$(cygpath -m "$1/console-ramoops-0")" | tail -1 || echo "没有取到日志"
+  restore
+}
+
+run() {
+  local size sha
+  size=$(stat -c %s "$1") sha=$(sha256sum "$1" | cut -d' ' -f1)
+  [ "$(sha256sum $BACKUP | cut -d' ' -f1)" = $BACKUP_SHA ] || { echo "本机的 boot 备份不对"; exit 1; }
+  if [ "$(state)" != recovery ]; then
+    pad reboot recovery
+    sleep 15
+    wait_recovery 90 || { echo "没有进入 TWRP"; exit 1; }
+  fi
+  # 备份先放进平板内存，写入出错可以立刻写回
+  push $BACKUP /tmp/boot-backup.img
+  push "$1" /tmp/boot-test.img
+  if ! write_boot /tmp/boot-test.img "$size" "$sha"; then
+    restore
+    exit 1
+  fi
+  pad shell 'twrp reboot system' || true
+  echo "$(date +%T) 已重启，等平板自己回到 TWRP"
+  sleep 20
+  local start=$SECONDS
+  wait_recovery "${WAIT:-240}" || { echo "$((SECONDS - start + 20)) 秒内没有回到 TWRP，请用按键进入后执行 collect"; exit 2; }
+  echo "$(date +%T) 已回到 TWRP，共 $((SECONDS - start + 20)) 秒"
+  collect "$2"
+}
+
+case ${1:-} in
+  run) [ $# = 3 ] && run "$2" "$3" ;;
+  collect) [ $# = 2 ] && collect "$2" ;;
+  *) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

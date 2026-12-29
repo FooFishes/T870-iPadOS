@@ -2,18 +2,22 @@
   固件一启动就把下次重启的目标写成 recovery。此后无论怎样重启都会进入 TWRP，不用按键。
   Bootloader 读过之后会清除它，因此不影响 TWRP 里选择的正常重启。
 
-  两处都写，与高通内核 msm-poweroff.c 对 "reboot recovery" 的处理相同：
-    IMEM 的 restart_reason（设备树 qcom,msm-imem@146bf000/restart_reason@65c）
-    PM8150 的 PON SOFT_RB_SPARE（设备树 qcom,power-on@800），经 SPMI 仲裁器 v5 访问
+  与三星内核对 "reboot recovery" 的处理相同（msm-poweroff.c、sec_debug.c、qpnp-power-on.c）：
+    PM8150 的 PON SOFT_RB_SPARE（设备树 qcom,power-on@800）写 recovery。Bootloader 由它决定启动目标
+    PS_HOLD 的复位类型设为冷重启。ABL 留下的是热重启，实测那时 Bootloader 会清除标记但不进 recovery
+    IMEM 的 restart_reason（设备树 qcom,msm-imem@146bf000/restart_reason@65c）写普通重启
+
+  PON 外设经 SPMI 仲裁器 v5 访问。SOFT_RB_SPARE 的其他取值里有擦除 NV 等操作，只能写这里的值。
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 #include <PiPei.h>
 #include <ResetMark.h>
 #include <Library/IoLib.h>
+#include <Library/TimerLib.h>
 
 #define IMEM_RESTART_REASON      0x146BF65C
-#define RESTART_REASON_RECOVERY  0x77665502
+#define RESTART_REASON_REBOOT    0x77665501
 
 // 设备树 qcom,spmi@c440000 的 core、chnls、obsrvr、cnfg。EE 为 0
 #define ARB_VERSION          0x0C440000
@@ -38,6 +42,9 @@
 #define PON_SUBTYPE          0x05
 #define PON_SUBTYPE_GEN2     0x04
 #define PON_PS_HOLD_CONTROL  0x5A
+#define PON_PS_HOLD_ENABLE   0x5B
+#define PON_RESET_ENABLE     BIT7
+#define PON_HARD_RESET       0x07
 #define PON_SOFT_RB_SPARE    0x8F
 #define PON_REASON_RECOVERY  0x01
 
@@ -83,6 +90,22 @@ ReadPon (
   return TRUE;
 }
 
+// 写入后读回比较
+STATIC
+BOOLEAN
+WritePon (
+  IN UINTN  Apid,
+  IN UINT8  Register,
+  IN UINT8  Value
+  )
+{
+  UINT8  Current;
+
+  MmioWrite32 (ARB_WRITE (Apid) + CH_CONFIG, 0);
+  MmioWrite32 (ARB_WRITE (Apid) + CH_WRITE_DATA, Value);
+  return Transfer (ARB_WRITE (Apid), COMMAND_WRITE (Register)) && ReadPon (Apid, Register, &Current) && (Current == Value);
+}
+
 VOID
 MarkResetToRecovery (
   VOID
@@ -90,9 +113,10 @@ MarkResetToRecovery (
 {
   UINTN  Apid;
   UINT8  Value;
+  UINT8  Enable;
 
   gResetMark.ImemBefore = MmioRead32 (IMEM_RESTART_REASON);
-  MmioWrite32 (IMEM_RESTART_REASON, RESTART_REASON_RECOVERY);
+  MmioWrite32 (IMEM_RESTART_REASON, RESTART_REASON_REBOOT);
   gResetMark.ImemAfter = MmioRead32 (IMEM_RESTART_REASON);
 
   gResetMark.ArbiterVersion = MmioRead32 (ARB_VERSION);
@@ -109,7 +133,8 @@ MarkResetToRecovery (
 
   gResetMark.Apid = (UINT32)Apid;
   if ((Apid == ARB_CHANNELS) || !ReadPon (Apid, PON_SUBTYPE, &gResetMark.PonSubtype) ||
-      !ReadPon (Apid, PON_PS_HOLD_CONTROL, &gResetMark.PsHoldControl) || !ReadPon (Apid, PON_SOFT_RB_SPARE, &gResetMark.SpareBefore))
+      !ReadPon (Apid, PON_PS_HOLD_CONTROL, &gResetMark.PsHoldBefore) ||
+      !ReadPon (Apid, PON_PS_HOLD_ENABLE, &Enable) || !ReadPon (Apid, PON_SOFT_RB_SPARE, &gResetMark.SpareBefore))
   {
     return;
   }
@@ -120,8 +145,14 @@ MarkResetToRecovery (
   }
 
   Value = (gResetMark.SpareBefore & BIT0) | (PON_REASON_RECOVERY << 1);
-  MmioWrite32 (ARB_WRITE (Apid) + CH_CONFIG, 0);
-  MmioWrite32 (ARB_WRITE (Apid) + CH_WRITE_DATA, Value);
-  gResetMark.PmicWritten = Transfer (ARB_WRITE (Apid), COMMAND_WRITE (PON_SOFT_RB_SPARE)) &&
-                           ReadPon (Apid, PON_SOFT_RB_SPARE, &gResetMark.SpareAfter) && (gResetMark.SpareAfter == Value);
+  gResetMark.SpareWritten = WritePon (Apid, PON_SOFT_RB_SPARE, Value);
+
+  // 改类型之前要先关闭，并等待 10 个以上的睡眠时钟周期
+  Value = (gResetMark.PsHoldBefore & 0xF0) | PON_HARD_RESET;
+  if (WritePon (Apid, PON_PS_HOLD_ENABLE, Enable & (UINT8) ~PON_RESET_ENABLE)) {
+    MicroSecondDelay (500);
+    gResetMark.HardReset = WritePon (Apid, PON_PS_HOLD_CONTROL, Value);
+    // 无论类型是否写成，都要重新打开，否则 PS_HOLD 不再起作用
+    gResetMark.HardReset = WritePon (Apid, PON_PS_HOLD_ENABLE, Enable | PON_RESET_ENABLE) && gResetMark.HardReset;
+  }
 }

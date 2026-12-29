@@ -25,10 +25,10 @@ PlatformPeim (
 {
   DEBUG ((
     DEBUG_ERROR,
-    "T870: reset to recovery: imem %x -> %x, spmi %x apid %u status %x, pon %x ps-hold %x spare %x -> %x %a\n",
+    "T870: reset to recovery: imem %x -> %x, spmi %x apid %u status %x, pon %x, spare %x %a, ps-hold type %x %a\n",
     gResetMark.ImemBefore, gResetMark.ImemAfter, gResetMark.ArbiterVersion, gResetMark.Apid, gResetMark.SpmiStatus,
-    gResetMark.PonSubtype, gResetMark.PsHoldControl, gResetMark.SpareBefore, gResetMark.SpareAfter,
-    gResetMark.PmicWritten ? "ok" : "not written"
+    gResetMark.PonSubtype, gResetMark.SpareBefore, gResetMark.SpareWritten ? "-> 2" : "not written",
+    gResetMark.PsHoldBefore, gResetMark.HardReset ? "-> 7" : "not written"
     ));
 
   BuildFvHob (PcdGet64 (PcdFvBaseAddress), PcdGet32 (PcdFvSize));

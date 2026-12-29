@@ -3,10 +3,10 @@
 #   pad.sh where            平板在哪里、处于什么状态
 #   pad.sh <adb 参数…>      例如 pad.sh shell id
 # 接在远程电脑上时，用一条临时 SSH 隧道连接它的 adb；端口只监听两边的 127.0.0.1，命令结束即关闭。
-# 环境变量：PAD=local|remote 指定位置，PAD_SSH 为 SSH 主机名（默认 t870-win，也可以是 t870-mac）
+# 环境变量：PAD=local|remote 指定位置，PAD_SSH 为 SSH 主机名（默认 t870-mac，也可以是 t870-win）
 set -euo pipefail
 
-PAD_SSH=${PAD_SSH:-t870-win}
+PAD_SSH=${PAD_SSH:-t870-mac}
 PAD=${PAD:-auto}
 # 远程命令：启动 adb，报告就绪，然后等到管道关闭
 if [ "$PAD_SSH" = t870-win ]; then

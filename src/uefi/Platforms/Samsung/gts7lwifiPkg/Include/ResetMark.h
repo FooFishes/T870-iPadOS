@@ -13,10 +13,10 @@ typedef struct {
   UINT32     Apid;
   UINT32     SpmiStatus;
   UINT8      PonSubtype;
-  UINT8      PsHoldControl;
+  UINT8      PsHoldBefore;
   UINT8      SpareBefore;
-  UINT8      SpareAfter;
-  BOOLEAN    PmicWritten;
+  BOOLEAN    SpareWritten;
+  BOOLEAN    HardReset;
 } RESET_MARK;
 
 extern RESET_MARK  gResetMark;
