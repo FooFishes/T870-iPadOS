@@ -74,6 +74,9 @@ restore() {
 collect() {
   mkdir -p "$1"
   pad pull /sys/fs/pstore/console-ramoops-0 "$(cygpath -m "$1/console-ramoops-0")" | tail -1 || echo "没有取到日志"
+  # 三星引导程序对上一次异常复位的摘要。RWC 是它的计数，没有增加说明内容是以前的
+  pad shell cat /proc/auto_comment 2>/dev/null | tr -d '\r' > "$1/reset-summary.txt" || true
+  echo "异常复位计数 $(grep -o 'RWC=[0-9]*' "$1/reset-summary.txt" | head -1)，原因 $(grep -o 'Upload Cause.*' "$1/reset-summary.txt" | head -1)"
   restore
 }
 
