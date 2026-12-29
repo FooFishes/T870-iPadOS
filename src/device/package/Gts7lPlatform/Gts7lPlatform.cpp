@@ -83,6 +83,7 @@ static bool publishPowerManagerNub ()
   return true;
 }
 
+extern "C" void gts7l_trace_start (void);  // SyscallTrace.cpp
 extern "C" void gts7l_ufs_start (void);  // package/Gts7lUfs
 
 extern "C" void gts7l_platform_start (void)
@@ -106,5 +107,6 @@ extern "C" void gts7l_platform_start (void)
     IOLog ("Gts7lPlatform: ApplePMGRNub %s\n", publishPowerManagerNub () ? "published" : "FAILED");
   }
 
+  gts7l_trace_start ();
   gts7l_ufs_start ();
 }

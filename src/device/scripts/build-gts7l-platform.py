@@ -38,14 +38,17 @@ def compile_command(source, target):
 def main():
     out = ROOT / 'build/gts7l-platform'
     out.mkdir(parents=True, exist_ok=True)
-    target = out / 'Gts7lPlatform.o'
-    # 设备层的 package/ 在构建目录里是 kits/<kit>
-    command, directory = compile_command(ROOT / 'kits/gts7lwifi/Gts7lPlatform/Gts7lPlatform.cpp', target)
-    subprocess.run(command, cwd=directory, check=True)
-    check_object(target.read_bytes(), target.name)
+    objects = []
+    for name in ('Gts7lPlatform', 'SyscallTrace'):
+        target = out / f'{name}.o'
+        # 设备层的 package/ 在构建目录里是 kits/<kit>
+        command, directory = compile_command(ROOT / f'kits/gts7lwifi/Gts7lPlatform/{name}.cpp', target)
+        subprocess.run(command, cwd=directory, check=True)
+        check_object(target.read_bytes(), target.name)
+        objects.append(target)
     archive = out / 'libGts7lPlatform.a'
     archive.unlink(missing_ok=True)
-    subprocess.run(['xcrun', 'ar', 'rcs', archive, target], check=True)
+    subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects], check=True)
     print(archive)
 
 

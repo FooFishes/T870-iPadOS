@@ -1,0 +1,13 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -177,5 +177,9 @@
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
++	/* package/Gts7lPlatform/SyscallTrace.cpp，由启动参数 gts7l-trace 打开 */
++	extern void gts7l_trace_syscall(int, int, const void *, long long);
++	gts7l_trace_syscall(0, code, &uthread->uu_arg[0], 0);
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
++	gts7l_trace_syscall(1, code, &uthread->uu_arg[0], error ? -(long long)error : *(long long *)&uthread->uu_rval[0]);
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+ 
+ #if CONFIG_MACF

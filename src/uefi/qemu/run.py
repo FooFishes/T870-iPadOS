@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """在 QEMU 里启动 boot 镜像，上机之前检查固件到内核交接的流程。
 
-用法：run.py <boot.img> <输出目录> [--seconds 40] [--kernel kernel.macho]
+用法：run.py <boot.img> <输出目录> [--seconds 40] [--kernel kernel.macho] [--profile]
 
 内存地址与 SM-T870 相同，设备树和 ramdisk 放在 ABL 实际使用的位置。
 结束时保存屏幕画面（screen.png）、ramoops 日志（console.log）和内核窗口的内存（xnu.raw）。
@@ -11,6 +11,7 @@ boot 镜像里的固件要用 QEMU_TEST=1 编译。
 """
 import argparse
 import bisect
+import collections
 import json
 import re
 import socket
@@ -70,11 +71,11 @@ class Monitor:
                 return r
 
 
-def backtrace(monitor, frame):
+def backtrace(monitor, frame, cpu=0):
     """沿帧指针向上走，返回各层的返回地址。"""
     result = []
     while frame and len(result) < 32:
-        text = monitor.call("human-monitor-command", **{"command-line": f"x /2gx {frame:#x}"})["return"]
+        text = monitor.call("human-monitor-command", **{"command-line": f"x /2gx {frame:#x}", "cpu-index": cpu})["return"]
         values = re.findall(r"0x([0-9a-f]{16})", text)
         if len(values) < 2:
             break
@@ -106,8 +107,25 @@ def kernel_symbols(kernel):
     return [(int(f[0], 16), f[2]) for f in map(str.split, names.splitlines()) if len(f) == 3 and f[0].startswith("ffff")]
 
 
-def read_registers(monitor):
-    return monitor.call("human-monitor-command", **{"command-line": "info registers"})["return"]
+def read_registers(monitor, cpu=0):
+    return monitor.call("human-monitor-command", **{"command-line": "info registers", "cpu-index": cpu})["return"]
+
+
+def sample_stacks(monitor, symbols, stacks):
+    """暂停一下，记录每个忙碌 CPU 的内核调用栈（函数名，由内到外）。"""
+    starts = [a for a, _ in symbols]
+    monitor.call("stop")
+    for cpu in range(8):
+        registers = read_registers(monitor, cpu)
+        pc, x30, x29 = (int(m[1], 16) if (m := re.search(name + "=([0-9a-f]+)", registers)) else 0 for name in ("PC", "X30", "X29"))
+        if pc >> 39 != 0x1FFFFFF:
+            continue
+        # Apple 的预链接扩展没有符号，地址在内核自己的代码之前，写成十六进制
+        names = [symbols[i][1] if (i := bisect.bisect_right(starts, x) - 1) >= 0 and x - starts[i] < 0x20000 else hex(x)
+                 for x in [pc, x30 | 0xFFFFFF8000000000, *backtrace(monitor, x29, cpu)]]
+        if not {"_idle_thread", "_machine_idle", "_processor_idle"} & set(names):
+            stacks[tuple(names)] += 1
+    monitor.call("cont")
 
 
 def explain_kernel(symbols, out, registers, frames):
@@ -146,6 +164,7 @@ def main():
     p.add_argument("--seconds", type=int, default=40)
     p.add_argument("--kernel", type=Path)
     p.add_argument("--ufs", type=Path, action="append", default=[], help="作为 UFS 逻辑单元接入的磁盘镜像，可多次给出")
+    p.add_argument("--profile", action="store_true", help="每半秒记录一次各 CPU 的调用栈，写到 stacks.txt；需要 --kernel")
     a = p.parse_args()
     symbols = kernel_symbols(a.kernel) if a.kernel else []
     trap = next(((v, symbols[i + 1][0]) for i, (v, n) in enumerate(symbols) if n == "_handle_debugger_trap"), (0, 0))
@@ -181,6 +200,7 @@ def main():
     try:
         monitor = Monitor(sock)
         stopped = 0
+        stacks = collections.Counter()
         for _ in range(a.seconds * 2):
             if qemu.poll() is not None:
                 raise SystemExit("QEMU 提前退出")
@@ -194,6 +214,8 @@ def main():
             stopped = stopped + 1 if trap[0] <= pc < trap[1] else 0
             if stopped == 2:
                 break
+            if a.profile and pc >> 39 == 0x1FFFFFF:
+                sample_stacks(monitor, symbols, stacks)
         monitor.call("stop")
         registers = read_registers(monitor)
         frames = backtrace(monitor, int(re.search(r"X29=([0-9a-f]+)", registers)[1], 16))
@@ -204,6 +226,8 @@ def main():
         qemu.kill()
         qemu.wait()
 
+    if a.profile:
+        (out / "stacks.txt").write_text("".join(f"{n}\t{' < '.join(k)}\n" for k, n in stacks.most_common()))
     write_png(out / "screen.png", (out / "screen.raw").read_bytes())
     raw = (out / "console.raw").read_bytes()
     signature, start, size = struct.unpack_from("<III", raw)
