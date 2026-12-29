@@ -30,8 +30,8 @@ def tables(text):
 prog, hw = read("PROGRESS.md"), read("t870/hardware.md")
 phases = []
 for title, body in re.findall(r"^## \d+\. ([^\n]+)\n(.*?)(?=^## |\Z)", prog, re.S | re.M):
-    phases.append({"title": title, "tasks": [{"done": d == "x", "text": plain(t)}
-                                             for d, t in re.findall(r"^- \[([ x])\] (.+)$", body, re.M)]})
+    phases.append({"title": title, "tasks": [{"done": d == "x", "skip": d == "-", "text": plain(t)}
+                                             for d, t in re.findall(r"^- \[([ x-])\] (.+)$", body, re.M)]})
 mem = tables(section(hw, "内存"))
 files = []
 for d in ("t870", "third-party"):
@@ -51,5 +51,5 @@ data = {
 }
 out = Path(__file__).with_name("data.json")
 out.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8", newline="\n")
-n = sum(len(p["tasks"]) for p in phases)
+n = sum(not t["skip"] for p in phases for t in p["tasks"])
 print(f"{sum(t['done'] for p in phases for t in p['tasks'])}/{n} 项完成，{len(files)} 个文件条目，{len(DOCS)} 篇文档 -> {out}")

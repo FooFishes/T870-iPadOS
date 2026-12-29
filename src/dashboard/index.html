@@ -90,22 +90,22 @@ const svg=p=>`<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${p}</svg>`,
 const NAV=[['home','总览','<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M8 15.5h8"/>'],['tasks','任务','<path d="m4 7 1.8 1.8L9 5.5M4 16l1.8 1.8L9 14.5M13 7.5h7M13 16.5h7"/>'],['issues','问题','<path d="M12 4 2.8 19.5h18.4zM12 10v4.5M12 17v.1"/>'],['device','设备','<rect x="7" y="7" width="10" height="10" rx="2"/><path d="M10 3.5V7m4-3.5V7m-4 10v3.5m4-3.5v3.5M3.5 10H7m-3.5 4H7m10-4h3.5M17 14h3.5"/>'],['files','文件','<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'],['docs','文档','<path d="M6 3.5h8l4 4v13H6zM14 3.5v4h4M9 12h6m-6 4h6"/>']];
 put('nav',NAV,([i,t,p])=>`<a href="#${i}" data-v="${i}">${svg(p)}<span>${t}</span><em id="c-${i}"></em></a>`);
 const ring=(k,n)=>`<svg class="ring" viewBox="0 0 40 40" aria-hidden="true"><circle class="t" cx="20" cy="20" r="17"/>${k?`<circle class="f" cx="20" cy="20" r="17" pathLength="100" stroke-dasharray="${100*k/n} 100"/>`:''}</svg>`;
-const dot=d=>`<i class="dot ${d?'d':''}">${d?tick:''}</i>`,press=(box,b)=>box.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b)),nd=p=>p.tasks.filter(t=>t.done).length;
+const dot=d=>`<i class="dot ${d?'d':''}">${d?tick:''}</i>`,press=(box,b)=>box.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b)),nd=p=>p.tasks.filter(t=>t.done).length,nt=p=>p.tasks.filter(t=>!t.skip).length;
 const REPO='https://github.com/FooFishes/T870-iPadOS/blob/main/';
 function start(d){
- const all=d.phases.flatMap(p=>p.tasks),done=all.filter(t=>t.done).length,ci=Math.max(0,d.phases.findIndex(p=>nd(p)<p.tasks.length)),todo=d.phases.flatMap((p,i)=>p.tasks.filter(t=>!t.done).map(t=>({...t,p:p.title})));
+ const all=d.phases.flatMap(p=>p.tasks).filter(t=>!t.skip),done=all.filter(t=>t.done).length,ci=Math.max(0,d.phases.findIndex(p=>nd(p)<nt(p))),todo=d.phases.flatMap((p,i)=>p.tasks.filter(t=>!t.done&&!t.skip).map(t=>({...t,p:p.title})));
  const ok=d.files.filter(f=>f.status==='verified').length;
  $('upd').textContent='更新于 '+d.updated;$('c-tasks').textContent=todo.length||'';$('c-issues').textContent=d.issues.length||'';
  $('h').textContent=todo.length?`正在进行：${d.phases[ci].title}`:'全部任务已完成';$('hs').textContent=`在 Galaxy Tab S7 上移植 iPadOS 17.7.11，已完成 ${done} 项，还剩 ${todo.length} 项。`;
  const[,mo,da]=d.updated.split('-');$('day').textContent=`${+mo}月${+da}日`;$('pc').innerHTML=`${Math.round(100*done/all.length)}<span>%</span>`;
- put('wid',d.phases,(p,i)=>`<a href="#tasks-${i}" aria-label="${e(p.title)}，${nd(p)}/${p.tasks.length}"><u>${ring(nd(p),p.tasks.length)}<b>${nd(p)}/${p.tasks.length}</b></u><span>${e(p.title)}</span></a>`);
+ put('wid',d.phases,(p,i)=>`<a href="#tasks-${i}" aria-label="${e(p.title)}，${nd(p)}/${nt(p)}"><u>${ring(nd(p),nt(p))}<b>${nd(p)}/${nt(p)}</b></u><span>${e(p.title)}</span></a>`);
  $('now').textContent=todo[0]?.text??'没有未完成的任务';put('then',todo.slice(1,5),t=>`<li>${dot(0)}<span>${e(t.text)}</span></li>`);
  put('log',[...d.log].reverse(),l=>{const m=l.match(/^(\S+?)：(.*)$/)||[,'',l];return`<li><small class="soft">${e(m[1])}</small><br>${e(m[2])}</li>`});
  $('stats').innerHTML=`<h2>当前状况</h2><a class="st" href="#issues"><b>${d.issues.length}</b><span>个问题待解决</span></a><a class="st" href="#files"><b>${ok}/${d.files.length}</b><span>项文件已备齐并校验</span></a><a class="st" href="#docs"><b>${d.docs.length}</b><span>篇文档</span></a>`;
  // 任务
  let ph=ci,only=false;$('ts').textContent=`共 ${all.length} 项，分 ${d.phases.length} 个阶段。`;
- const tasks=()=>{put('ph',d.phases,(p,i)=>`<button data-i="${i}" aria-pressed="${i===ph}">${ring(nd(p),p.tasks.length)}<span>${e(p.title)}<small>${nd(p)} / ${p.tasks.length} 完成</small></span></button>`);
-  const p=d.phases[ph],l=p.tasks.filter(t=>!only||!t.done);$('tl').innerHTML=`<h2>${e(p.title)}</h2><p class="soft">已完成 ${nd(p)} 项，共 ${p.tasks.length} 项</p>`+(l.length?`<ul class="tk">${l.map(t=>`<li>${dot(t.done)}<span>${e(t.text)}</span></li>`).join('')}</ul>`:'<p class="nil">这个阶段已全部完成。</p>')};
+ const tasks=()=>{put('ph',d.phases,(p,i)=>`<button data-i="${i}" aria-pressed="${i===ph}">${ring(nd(p),nt(p))}<span>${e(p.title)}<small>${nd(p)} / ${nt(p)} 完成</small></span></button>`);
+  const p=d.phases[ph],l=p.tasks.filter(t=>!only||!t.done&&!t.skip);$('tl').innerHTML=`<h2>${e(p.title)}</h2><p class="soft">已完成 ${nd(p)} 项，共 ${nt(p)} 项</p>`+(l.length?`<ul class="tk">${l.map(t=>`<li${t.skip?' class="soft"':''}>${dot(t.done)}<span>${t.skip?`<s>${e(t.text)}</s>（已跳过）`:e(t.text)}</span></li>`).join('')}</ul>`:'<p class="nil">这个阶段已全部完成。</p>')};
  $('ph').onclick=v=>{const b=v.target.closest('button');if(b)location.hash='tasks-'+b.dataset.i};$('tf').onclick=v=>{const b=v.target.closest('button');if(!b)return;only=b.textContent==='未完成';press($('tf'),b);tasks()};
  put('is',d.issues,([a,b])=>`<li><p>${e(a)}</p><p class="soft">${e(b)}</p></li>`);
  // 设备
