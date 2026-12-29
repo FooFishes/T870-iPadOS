@@ -1,0 +1,25 @@
+# third-party/ 默认全部忽略，只提交说明与清单
+/third-party/*
+!/third-party/README.md
+!/third-party/MANIFEST.toml
+
+# 任何位置都不提交的系统镜像、固件和设备备份
+*.ipsw
+*.dmg
+*.im4p
+*.trustcache
+*.macho
+*.img
+*.mbn
+*.elf
+*.dbr
+*.tar.md5
+
+# 本机配置与构建输出
+/out/
+/build/
+.cache/
+local.toml
+unixnu.local.toml
+__pycache__/
+*.log
