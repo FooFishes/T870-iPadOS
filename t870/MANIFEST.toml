@@ -1,0 +1,163 @@
+# 本机设备文件清单。文件本身不提交，路径相对于本文件所在目录。
+#
+# status:
+#   missing  本机还没有
+#   present  已有，但未校验
+#   verified 已有，且 SHA-256 与 sha256 一致
+#
+# sha256      自己平板上的实测值
+# ref_sha256  参考移植作者设备上的值，仅供比较
+
+schema_version = 1
+
+[[file]]
+path = "device-tree/live.dtb"
+description = "运行中的设备树（/sys/firmware/fdt），已由 bootloader 修改，可能含设备标识，不要公开"
+size = 760564
+sha256 = "9429e7b9b79830646a83a2b95aeedea3b41fbd925f29b064393a5b3ca7f740d9"
+status = "verified"
+
+[[file]]
+path = "backup/gpt-primary-sda.bin"
+description = "sda 主 GPT（前 24 KiB）"
+size = 24576
+sha256 = "7e486fb0ed852daa20b6c0f82afe8d264bfa26fbee361f58c623efacb3aa1ff5"
+status = "verified"
+
+[[file]]
+path = "backup/gpt-backup-sda.bin"
+description = "sda 备份 GPT（最后 20 KiB）"
+size = 20480
+sha256 = "7b22b9cc8f5794f144e831dde9081a204c7e5f8eb0dc18a2be52593b017f11f9"
+status = "verified"
+
+[[file]]
+path = "backup/partitions/"
+description = "31 个 sda 分区和 sdb、sdc、sdd 整盘，校验值在本机 backup/SHA256SUMS；不含 userdata、cache"
+status = "verified"
+
+[[file]]
+path = "backup/partitions/super.img"
+description = "Android 系统分区"
+status = "missing"
+
+[[file]]
+path = "backup/partitions/prism.img"
+description = "三星 prism 分区"
+status = "missing"
+
+[[file]]
+path = "firmware/gpu/a650_gmu.bin"
+source = "/vendor/firmware/a650_gmu.bin"
+sha256 = "df79fa8482fcc7587bb239b9c9e2b24bce4729893b990fe3f82b30da8175b01c"
+ref_sha256 = "df79fa8482fcc7587bb239b9c9e2b24bce4729893b990fe3f82b30da8175b01c"
+status = "verified"
+
+[[file]]
+path = "firmware/gpu/a650_sqe.fw"
+source = "/vendor/firmware/a650_sqe.fw"
+sha256 = "b4c27420fd6a5c6b511b254cc0fad8cdd40eea38ceb3418f895a1084f4460487"
+ref_sha256 = "b4c27420fd6a5c6b511b254cc0fad8cdd40eea38ceb3418f895a1084f4460487"
+status = "verified"
+
+[[file]]
+path = "firmware/gpu/a650_zap.mdt"
+source = "/vendor/firmware_mnt/image/a650_zap.mdt"
+sha256 = "6bece449eea59018f172e37181ce30c18235c1f14b34846e2f1d15caa91596b2"
+ref_sha256 = "6bece449eea59018f172e37181ce30c18235c1f14b34846e2f1d15caa91596b2"
+status = "verified"
+
+[[file]]
+path = "firmware/gpu/a650_zap.b00"
+source = "/vendor/firmware_mnt/image/a650_zap.b00"
+sha256 = "ec9b9d5a67456384809624b14a00d15d36297e5f2e75728504cd872bc95e0947"
+ref_sha256 = "ec9b9d5a67456384809624b14a00d15d36297e5f2e75728504cd872bc95e0947"
+status = "verified"
+
+[[file]]
+path = "firmware/gpu/a650_zap.b01"
+source = "/vendor/firmware_mnt/image/a650_zap.b01"
+sha256 = "c6afa6a883a35dada1c1900a847e4e1a66e7f6cda8a7928159aa947374289fba"
+ref_sha256 = "c6afa6a883a35dada1c1900a847e4e1a66e7f6cda8a7928159aa947374289fba"
+status = "verified"
+
+[[file]]
+path = "firmware/gpu/a650_zap.b02"
+source = "/vendor/firmware_mnt/image/a650_zap.b02"
+sha256 = "a415e5452fa8f597670a6e51010e97bfabca7d20fbce8044caed64d9d5873113"
+ref_sha256 = "a415e5452fa8f597670a6e51010e97bfabca7d20fbce8044caed64d9d5873113"
+status = "verified"
+
+[[file]]
+path = "firmware/wifi/qca6390/amss20.bin"
+source = "/vendor/firmware/qca6390/amss20.bin"
+sha256 = "5dcbc6497bf271966bfaa8df7d5f57de374f833e9069475107e9bc644e8e3af2"
+ref_sha256 = "956d7a1c10befb07e1237128fdb3d4e3e331c248ae3151b20a620454a8544e1a"
+status = "verified"
+
+[[file]]
+path = "firmware/wifi/qca6390/m3.bin"
+source = "/vendor/firmware/qca6390/m3.bin"
+sha256 = "804777d787eb3089b437fdf186049ead0a0c27e3c46ef0df6ddb8a5c5280c13f"
+ref_sha256 = "804777d787eb3089b437fdf186049ead0a0c27e3c46ef0df6ddb8a5c5280c13f"
+status = "verified"
+
+[[file]]
+path = "firmware/wifi/qca6390/bdwlan.elf"
+source = "/vendor/firmware/qca6390/bdwlan.elf"
+sha256 = "05a0421c434b8881fc9830f21b8302b97e0430cb6da6e20864c1f5dde39ce160"
+ref_sha256 = "7d845964e44eacaf97ac7e14895174844f50726aed04234aefe82458f5c00dce"
+status = "verified"
+
+[[file]]
+path = "firmware/wifi/qca6390/bdwlan.elf1"
+source = "/vendor/firmware/qca6390/bdwlan.elf1"
+sha256 = "905e3dafe2122263eb898cfde6a6413244a13bb1079b8bb337190266aed2e850"
+ref_sha256 = "7d845964e44eacaf97ac7e14895174844f50726aed04234aefe82458f5c00dce"
+status = "verified"
+
+[[file]]
+path = "firmware/wifi/qca6390/bdwlan.elf2"
+source = "/vendor/firmware/qca6390/bdwlan.elf2"
+sha256 = "e51c6096474ed53211a54b1e9d8ac4e690414ed9715bc7ff00cb559779b5e896"
+ref_sha256 = "1de99f750f56ff4fb5f5b0b78daa007117322f8a21714c2a2792d8de1fa4402f"
+status = "verified"
+
+[[file]]
+path = "firmware/wifi/qca6390/regdb.bin"
+source = "/vendor/firmware/qca6390/regdb.bin"
+sha256 = "964c361efc96db7b251d3f6355f5a933d969e71dd7a7565a685fbbfdafb8f83f"
+ref_sha256 = "8749e6c5e98993419224eb7d8149c86b9f4dae949a8cbde7e84d2b3089812721"
+status = "verified"
+
+[[file]]
+path = "firmware/adsp/"
+description = "ADSP 固件分段（adsp.mdt 与 adsp.bNN），已与平板逐个比对"
+source = "/vendor/firmware_mnt/image/adsp.*"
+status = "verified"
+
+[[file]]
+path = "firmware/slpi/"
+description = "SLPI 固件分段（slpi.mdt 与 slpi.bNN），已与平板逐个比对"
+source = "/vendor/firmware_mnt/image/slpi.*"
+status = "verified"
+
+[[file]]
+path = "firmware/adsp/adsp.mbn"
+description = "由上述分段用参考移植的 scripts/squash-mdt.py 合成"
+ref_sha256 = "5c7c76a245b0e182825c7891f6b7ba625004b547705758c3329c6c7e12c9e83d"
+status = "missing"
+
+[[file]]
+path = "firmware/bt/htbtfw20.tlv"
+description = "QCA6390 蓝牙固件"
+source = "/vendor/firmware/htbtfw20.tlv"
+sha256 = "40f6f13b397999e6e43dfbe0ea6016b9d84eab6e5090345fb443248004a3c3dd"
+status = "verified"
+
+[[file]]
+path = "firmware/bt/htnv20.bin"
+description = "QCA6390 蓝牙固件"
+source = "/vendor/firmware/htnv20.bin"
+sha256 = "b3ee40fd0063061d872e8459c084c0343b8c1a42702dd7dfcfc2044dd73d6ee6"
+status = "verified"

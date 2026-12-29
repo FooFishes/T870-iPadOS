@@ -1,12 +1,9 @@
-# 第三方文件清单。文件本身不提交，路径相对于 third-party/。
+# 第三方文件清单。文件本身不提交，路径相对于本文件所在目录。
 #
 # status:
 #   missing  本机还没有
 #   present  已有，但未校验
 #   verified 已有，且 SHA-256 与 sha256 一致
-#
-# sha256      本项目认可的值
-# ref_sha256  其他移植作者设备上的值；固件版本不同时不一致属正常，只作参考
 
 schema_version = 1
 
@@ -25,104 +22,6 @@ sha256 = "f18b4df865405f2a287b84977d7aca745e056d656d9fc9df1662970ce2969de7" # �
 status = "missing"
 
 [[file]]
-path = "device-tree/stock.dtb"
-description = "原厂设备树，从自己的平板导出"
-status = "missing"
-
-[[file]]
 path = "stock/"
 description = "三星原厂固件包，版本待体检后确定"
-status = "missing"
-
-[[file]]
-path = "backup/"
-description = "平板 GPT 与分区备份"
-status = "missing"
-
-[[file]]
-path = "firmware/gpu/a650_gmu.bin"
-source = "/vendor/firmware/a650_gmu.bin"
-ref_sha256 = "df79fa8482fcc7587bb239b9c9e2b24bce4729893b990fe3f82b30da8175b01c"
-status = "missing"
-
-[[file]]
-path = "firmware/gpu/a650_sqe.fw"
-source = "/vendor/firmware/a650_sqe.fw"
-ref_sha256 = "b4c27420fd6a5c6b511b254cc0fad8cdd40eea38ceb3418f895a1084f4460487"
-status = "missing"
-
-[[file]]
-path = "firmware/gpu/a650_zap.mdt"
-source = "/vendor/firmware_mnt/image/a650_zap.mdt"
-ref_sha256 = "6bece449eea59018f172e37181ce30c18235c1f14b34846e2f1d15caa91596b2"
-status = "missing"
-
-[[file]]
-path = "firmware/gpu/a650_zap.b00"
-source = "/vendor/firmware_mnt/image/a650_zap.b00"
-ref_sha256 = "ec9b9d5a67456384809624b14a00d15d36297e5f2e75728504cd872bc95e0947"
-status = "missing"
-
-[[file]]
-path = "firmware/gpu/a650_zap.b01"
-source = "/vendor/firmware_mnt/image/a650_zap.b01"
-ref_sha256 = "c6afa6a883a35dada1c1900a847e4e1a66e7f6cda8a7928159aa947374289fba"
-status = "missing"
-
-[[file]]
-path = "firmware/gpu/a650_zap.b02"
-source = "/vendor/firmware_mnt/image/a650_zap.b02"
-ref_sha256 = "a415e5452fa8f597670a6e51010e97bfabca7d20fbce8044caed64d9d5873113"
-status = "missing"
-
-[[file]]
-path = "firmware/wifi/qca6390/amss20.bin"
-source = "/vendor/firmware/qca6390/amss20.bin"
-ref_sha256 = "956d7a1c10befb07e1237128fdb3d4e3e331c248ae3151b20a620454a8544e1a"
-status = "missing"
-
-[[file]]
-path = "firmware/wifi/qca6390/m3.bin"
-source = "/vendor/firmware/qca6390/m3.bin"
-ref_sha256 = "804777d787eb3089b437fdf186049ead0a0c27e3c46ef0df6ddb8a5c5280c13f"
-status = "missing"
-
-[[file]]
-path = "firmware/wifi/qca6390/bdwlan.elf"
-source = "/vendor/firmware/qca6390/bdwlan.elf"
-ref_sha256 = "7d845964e44eacaf97ac7e14895174844f50726aed04234aefe82458f5c00dce"
-status = "missing"
-
-[[file]]
-path = "firmware/wifi/qca6390/bdwlan.elf1"
-source = "/vendor/firmware/qca6390/bdwlan.elf1"
-ref_sha256 = "7d845964e44eacaf97ac7e14895174844f50726aed04234aefe82458f5c00dce"
-status = "missing"
-
-[[file]]
-path = "firmware/wifi/qca6390/bdwlan.elf2"
-source = "/vendor/firmware/qca6390/bdwlan.elf2"
-ref_sha256 = "1de99f750f56ff4fb5f5b0b78daa007117322f8a21714c2a2792d8de1fa4402f"
-status = "missing"
-
-[[file]]
-path = "firmware/wifi/qca6390/regdb.bin"
-source = "/vendor/firmware/qca6390/regdb.bin"
-ref_sha256 = "8749e6c5e98993419224eb7d8149c86b9f4dae949a8cbde7e84d2b3089812721"
-status = "missing"
-
-[[file]]
-path = "firmware/adsp/adsp.mbn"
-source = "/vendor/firmware_mnt/image/adsp.mdt + adsp.b00..b20 (scripts/squash-mdt.py)"
-ref_sha256 = "5c7c76a245b0e182825c7891f6b7ba625004b547705758c3329c6c7e12c9e83d"
-status = "missing"
-
-[[file]]
-path = "firmware/bt/htbtfw20.tlv"
-description = "QCA6390 蓝牙固件，平板上的位置待体检确认"
-status = "missing"
-
-[[file]]
-path = "firmware/bt/htnv20.bin"
-description = "QCA6390 蓝牙固件，平板上的位置待体检确认"
 status = "missing"

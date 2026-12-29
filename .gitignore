@@ -3,6 +3,12 @@
 !/third-party/README.md
 !/third-party/MANIFEST.toml
 
+# 本机设备文件：备份、固件、设备树、日志
+/t870/backup/
+/t870/firmware/
+/t870/device-tree/
+/t870/logs/
+
 # 任何位置都不提交的系统镜像、固件和设备备份
 *.ipsw
 *.dmg
