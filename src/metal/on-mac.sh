@@ -1,0 +1,76 @@
+#!/bin/bash
+# 在 MacBook 的临时目录里编译 Turnip 和 Metal 插件。由 build-plugin.sh 送过去并启动，不要单独运行：
+# 临时目录的建立和删除都由 build-plugin.sh 负责。WORK 是这个临时目录，本文件在 $WORK/tree。
+# 标准输出是结果（tar），其余信息写到标准错误。系统自带的 bash 是 3.2。
+set -euo pipefail
+[ -n "${WORK:-}" ] && [ "$PWD" = "$WORK/tree" ] || { echo "由 build-plugin.sh 启动"; exit 2; }
+exec 3>&1 1>&2
+threads=$(sysctl -n hw.ncpu)
+tools=$WORK/tools/bin venv=$PWD/.cache/mesa-venv
+mkdir -p "$tools" .cache/mesa-tools/bin "$WORK/glslang"
+step() { echo "[$(date +%H:%M:%S)] $*"; }
+wrapper() { cat > "$1"; chmod +x "$1"; }
+
+step "工具"
+# 系统的 bison 是 2.3，Mesa 要 3.7 以上
+(
+  tar -xJf dl/bison-3.8.2.tar.xz -C "$WORK"
+  cd "$WORK/bison-3.8.2"
+  { ./configure --prefix="$WORK/tools" --disable-nls --disable-dependency-tracking && make -j"$threads" MAKEINFO=true && make install MAKEINFO=true; } > "$WORK/bison.log" 2>&1
+) &
+bison=$!
+# 系统的 Python 是 3.9，Mesa 要 3.10 以上，上游脚本要 3.11 以上
+tar -xzf dl/cpython-*.tar.gz -C "$WORK"
+tar -xzf dl/glslang-*.tar.gz -C "$WORK/glslang"
+"$WORK/python/bin/python3.13" -m venv "$venv"
+"$venv/bin/python" -m pip install -q --no-index --no-cache-dir --no-compile --disable-pip-version-check --find-links dl \
+  -r scripts/requirements-adreno-compiler.txt ninja==1.13.2
+export PATH=$tools:$venv/bin:$PATH
+
+for found in "$WORK"/glslang/bin/glslang{Validator,} "$WORK"/glslang/*/bin/glslang{Validator,}; do [ ! -x "$found" ] || break; done
+[ -x "$found" ] || { echo "glslang 的包里没有找到程序"; exit 1; }
+wrapper "$tools/glslangValidator" <<W
+#!/bin/bash
+exec "$found" "\$@"
+W
+# 上游用 glslc 编译几个自检着色器再用 spirv-val 检查。glslang 两样都能做，不另外下载
+wrapper "$tools/glslc" <<W
+#!/bin/bash
+# glslc --target-env=vulkan1.1 -O 源文件 -o 输出
+[ \$# = 5 ] && [ "\$1" = --target-env=vulkan1.1 ] && [ "\$2 \$4" = "-O -o" ] || { echo "没有预料到的参数：\$*" >&2; exit 2; }
+exec "$found" -V --quiet --target-env vulkan1.1 --spirv-val -o "\$5" "\$3"
+W
+wrapper "$tools/spirv-val" <<W
+#!/bin/bash
+exit 0   # glslc 那一步已经带 --spirv-val
+W
+# llvm-as -o 输出 源文件：WSL 里已经汇编好，按名字取
+wrapper "$tools/llvm-as" <<W
+#!/bin/bash
+[ \$# = 3 ] && [ "\$1" = -o ] || { echo "没有预料到的参数：\$*" >&2; exit 2; }
+exec cp "$PWD/send/air/\$(basename "\$3" .ll).air" "\$2"
+W
+# 上游固定 -j6，换成本机的线程数。这个目录在上游脚本的 PATH 里排第一
+wrapper .cache/mesa-tools/bin/ninja <<W
+#!/bin/bash
+for word; do shift; [ "\$word" != -j6 ] || word=-j$threads; set -- "\$@" "\$word"; done
+exec "$venv/bin/ninja" "\$@"
+W
+
+step "源码"
+git -C .cache/gpu-reference/metal2vulkan reset -q --hard
+git -C .cache/mesa-work reset -q --hard
+python -c 'import json; print("\n".join(json.load(open("scripts/data/adreno-compiler-inputs.json"))["patches"]))' > "$WORK/patches"
+while read -r patch; do git -C .cache/mesa-work apply "$PWD/$patch" < /dev/null; done < "$WORK/patches"
+wait "$bison" || { tail -20 "$WORK/bison.log"; exit 1; }
+
+step "Turnip"
+python scripts/build-turnip-darwin.py --target ios || { tail -40 .cache/mesa-tu-ios-build.log; exit 1; }
+step "插件"
+# 桥接库由上游脚本核对来源和 SHA-256，一致才使用
+NMB_PREBUILT_BRIDGE=$PWD/send/libadreno_metal_bridge.a.json \
+  python scripts/build-adreno-metal-plugin.py --target ios --no-replay --reuse-bridge --pagesize 16384
+step "传回"
+extra=()
+[ -z "${SYMBOLS:-}" ] || [ ! -d build/adreno-metal-plugin/NativeAdrenoMetal.dSYM ] || extra=(NativeAdrenoMetal.dSYM)
+tar -cf - -C build/adreno-metal-plugin NativeAdrenoMetal.bundle trust.json ${extra[@]+"${extra[@]}"} >&3

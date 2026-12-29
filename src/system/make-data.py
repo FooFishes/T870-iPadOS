@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """生成 iPadOS 数据卷（/private/var）的内容，并在格式化之后补上所有者。由 make-data.sh 调用。
 
-  make-data.py pack 系统盘镜像 输出.tar       从系统卷取出 /private/var，加上首次启动需要的目录和设置
+  make-data.py pack 系统盘镜像 输出.tar [插件]  从系统卷取出 /private/var，加上首次启动需要的目录和设置；
+                                              给出的 Metal 插件（src/metal）存在时一起放入
   make-data.py finish 输出.tar 数据卷镜像     写入所有者、权限和固定的卷 UUID，再逐项核对内容
 
 macOS 上改所有者需要管理员密码，所以由这里直接修改镜像里的 inode。
@@ -60,7 +61,29 @@ OVERRIDES = {
 }
 
 
-def pack(image, output):
+# 内核把这个目录叠加到 /System/Library/Extensions，见 src/device/patches/xnu/data-volume.patch
+ADDONS = './ngpu/addons'
+PROGRAMS = ('NativeAdrenoMetal', 'libvulkan_freedreno.dylib')
+
+
+def plugin_items(bundle):
+    """Metal 插件和旁边的标记文件。有标记时插件才向系统提供 GPU，没有时它只做一次自检。"""
+    def entry(name, mode, data=None):
+        item = tarfile.TarInfo(name)
+        item.type, item.mode = (tarfile.DIRTYPE if data is None else tarfile.REGTYPE), mode
+        item.size = len(data or b'')
+        return name, (item, data or b'')
+    yield entry('./ngpu', 0o755)
+    yield entry(ADDONS, 0o755)
+    yield entry(f'{ADDONS}/NativeAdrenoMetal.publish', 0o644, b'1\n')
+    for path in [bundle, *sorted(bundle.rglob('*'))]:
+        name = f'{ADDONS}/{path.relative_to(bundle.parent).as_posix()}'
+        if path.is_symlink():
+            sys.exit(f'{path} 是符号链接')
+        yield entry(name, 0o755) if path.is_dir() else entry(name, 0o755 if path.name in PROGRAMS else 0o644, path.read_bytes())
+
+
+def pack(image, output, plugin=None):
     with tempfile.TemporaryDirectory() as work:
         source = Path(work) / 'var.tar'
         subprocess.run([sys.executable, HERE / 'apfs.py', '--at', str(SYSTEM_AT), image, '/private/var', source],
@@ -88,6 +111,9 @@ def pack(image, output):
         item = tarfile.TarInfo(f'./{path}')
         item.mode, item.size = 0o644, len(data)
         items[item.name] = (item, data)
+    if plugin and Path(plugin).is_dir():
+        items.update(plugin_items(Path(plugin)))
+        print('包含 Metal 插件')
     with tarfile.open(output, 'w', format=tarfile.PAX_FORMAT) as out:
         for name in sorted(items):
             if name != '.' and name.rsplit('/', 1)[0] not in items:
@@ -145,6 +171,6 @@ def finish(source, image):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 4 or sys.argv[1] not in ('pack', 'finish'):
+    if sys.argv[1:2] not in (['pack'], ['finish']) or not 4 <= len(sys.argv) <= (5 if sys.argv[1] == 'pack' else 4):
         sys.exit(__doc__)
     {'pack': pack, 'finish': finish}[sys.argv[1]](*sys.argv[2:])

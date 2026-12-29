@@ -5,7 +5,8 @@
 #   build.sh qemu [内核参数...]  编译 QEMU 测试版并运行，每个参数是一项测试；SECONDS_TO_RUN 为运行秒数
 #   build.sh root [内核参数]     编译 QEMU 测试版，从 SYSTEM_DISK（src/system/make-disk.py 的输出）启动
 # 环境变量：CORE 是 src/kernel/build.sh 编译好内核的 UniXNU 目录，UEFI 是 Mu-Silicium 目录，
-#           VENV 是装有 edk2-pytool 的 Python 环境，OUT_DIR 存放结果
+#           VENV 是装有 edk2-pytool 的 Python 环境，OUT_DIR 存放结果，
+#           PLUGIN 是 src/metal/build-plugin.sh 编译的 Metal 插件，没有时不影响打包
 # 系统软件包：nasm acpica-tools uuid-dev mtools device-tree-compiler clang lld llvm；QEMU 测试另需 qemu-system-arm
 set -euo pipefail
 
@@ -14,6 +15,7 @@ CORE=${CORE:-$HOME/unixnu-t870/UniXNU}
 UEFI=${UEFI:-$HOME/unixnu-t870/Mu-Silicium}
 VENV=${VENV:-$HOME/unixnu-t870/uefi-venv}
 OUT_DIR=${OUT_DIR:-$(dirname "$UEFI")/boot}
+PLUGIN=${PLUGIN:-$(dirname "$UEFI")/metal/out/NativeAdrenoMetal.bundle}
 JOBS=${JOBS:-24}
 UEFI_REV=e97f9b0
 DTB=$IPADOS/t870/firmware/boot/base.dtb
@@ -58,8 +60,14 @@ pack() {
   # Apple 固件自带的信任列表，内核据此认可系统程序。payload 步骤会核对它的 SHA-256
   local trust="$OUT_DIR/trustcache.bundle" ipsw=$CORE/out/ipsw/21H461
   [ -f "$ipsw/044-76034-038.dmg.trustcache" ] || ./unixnu ipsw fetch > "$OUT_DIR/ipsw.txt" 2>&1
-  python3 scripts/bundle-ipsw-trust.py "$trust" "$ipsw/044-76040-038.dmg.trustcache" "$ipsw/044-76034-038.dmg.trustcache" > /dev/null
-  ./unixnu build payload --trust-cache "$trust" --unique-chip-id "$(cat "$SEED")" --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" > "$OUT_DIR/payload.txt" 2>&1
+  # 自己编译的 Metal 插件另加一份列表，Apple 的两份不变。总表的 SHA-256 因此不再固定，要用 --owner-trust-cache 传入
+  local option=--trust-cache own=()
+  if [ -d "$PLUGIN" ]; then
+    option=--owner-trust-cache own=("$OUT_DIR/plugin.trustcache")
+    python3 -B "$IPADOS/src/metal/trust.py" "$PLUGIN" "${own[0]}"
+  fi
+  python3 scripts/bundle-ipsw-trust.py "$trust" "$ipsw/044-76040-038.dmg.trustcache" "$ipsw/044-76034-038.dmg.trustcache" "${own[@]}" > /dev/null
+  ./unixnu build payload "$option" "$trust" --unique-chip-id "$(cat "$SEED")" --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" > "$OUT_DIR/payload.txt" 2>&1
   ./unixnu bootimg --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" --dtb "$DTB" 2>&1 | tail -1
   cp "$BUILD/boot/boot.img" "$OUT_DIR/$1"
   sha256sum "$OUT_DIR/$1"
@@ -131,5 +139,5 @@ case ${1:-} in
       --kernel "$BUILD/kernel/kernel.macho" --ufs "$SYSTEM_DISK" --overlay
     [ "$before" = "$(stat -c '%Y %s' "$SYSTEM_DISK")" ] && echo "系统盘没有被改动"
     ;;
-  *) sed -n '2,9s/^# \{0,1\}//p' "$0"; exit 2 ;;
+  *) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac
