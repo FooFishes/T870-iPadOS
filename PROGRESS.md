@@ -20,7 +20,7 @@
 - [x] 备份两份 GPT、boot、recovery、EFS、persist 及 bootloader 所在 LUN，并与平板比对 SHA‑256
 - [x] 把上述备份复制到 D 盘并校验
 - [x] 备份 super、prism，并复制到 D 盘
-- [ ] 准备对应版本的原厂固件
+- [x] 准备对应版本的原厂固件
 - [ ] 演练一次恢复
 
 ## 2. 构建环境与输入
@@ -73,3 +73,4 @@
 - **2026-12-29**：TWRP 3.7.1 可正常进入，adb 直接是 root；有 `sgdisk`、`make_f2fs`、`mke2fs`、`simg2img`，没有 `parted`、`screencap`；GPT 校验无问题；重启后能读到上次的 ramoops 日志。在 TWRP 里执行 `adb reboot` 后又回到了 TWRP（原因未查明），改用 `twrp reboot system` 后离开。
 - **2026-12-29**：新增本机实时日志页，平板相关命令和输出留存在 `t870/logs/`。
 - **2026-12-29**：iPadOS 17.7.11 IPSW 已下载并校验；UniXNU 工具链已装到 WSL 的 `/opt/unixnu-linux`，带 XNU 补丁的 Clang、ld64、mig、iig 验证可用。源码在 WSL 的 `~/unixnu/UniXNU`。
+- **2026-12-29**：港版原厂固件 `T870XXS8DXH1` 已下载并校验；Odin 3.14.4 已比对四个来源，代码一致但都没有签名。开始首次构建内核：参考移植 `d7859eb`，UniXNU `4144043a`（参考作者的三个主机补丁只能套用在这一版附近，当前主线不行），配置 `gts7lwifi_bootstrap_defconfig`。

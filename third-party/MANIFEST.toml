@@ -22,6 +22,18 @@ sha256 = "f18b4df865405f2a287b84977d7aca745e056d656d9fc9df1662970ce2969de7" # �
 status = "missing"
 
 [[file]]
-path = "stock/"
-description = "三星原厂固件包，选用港版（TGY）T870XXS8DXH1，与本机 bootloader 一致"
-status = "missing"
+path = "stock/SAMFW.COM_SM-T870_TGY_T870XXS8DXH1_fac.zip"
+description = "三星原厂固件，港版（TGY），Android 13，bootloader 级别 8，与本机 bootloader 版本相同；包内 4 个 tar.md5 均已校验"
+source = "https://samfw.com/firmware/SM-T870/TGY/T870XXS8DXH1"
+size = 8067639100
+md5 = "400e5c5c8d892fe39e8678ee75f2834c" # 与下载页面一致
+sha256 = "9ebc51eac84fa391c932366dd09430b4dffcdc5c481dbfdc7d678d98c4ca06c9"
+status = "verified"
+
+[[file]]
+path = "tools/Odin3_v3.14.4.zip"
+description = "Odin 刷机工具。没有数字签名，无法证明来自三星；代码与另外三个来源相同"
+source = "https://sourceforge.net/projects/j4lte/files/Tools/Odin3_v3.14.4.zip"
+size = 4402136
+sha256 = "ea9030e36f44f69dbfbab3fc676aade56ef337eb77cd2454f509ecc5a2b25710"
+status = "present"
