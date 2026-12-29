@@ -1,0 +1,69 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8048,6 +8048,58 @@
+ }
+ #endif
+ 
++/* Mounts the APFS volume of the ipados-data partition on /private/var. The device comes from package/Gts7lUfs, which
++ * publishes that partition as its only writable disk. Without the partition, or when the mount fails, launchd still
++ * starts and /private/var stays the read-only directory of the system volume; the log says which. */
++static void
++gts7l_mount_data(proc_t p, user_addr_t scratch)
++{
++	extern int gts7l_data_device(dev_t *, char *, size_t);
++	char path[64] = "";
++	dev_t device = NODEV;
++	vnode_t root = NULLVP;
++	int32_t result = 0;
++	int error = gts7l_data_device(&device, path, sizeof(path));
++
++	if (error) {
++		printf("gts7l: no data volume (%d)\n", error);
++		return;
++	}
++	/* The argument block that mount_apfs passes: device path, mode 1 (mount this device), owner of unowned files. */
++	struct {
++		user64_addr_t device;
++		uint64_t flags;
++		uint16_t mode;
++		uint8_t reserved[0x144 - 0x12];
++		uint32_t uid, gid;
++		uint32_t end;
++	} payload = { .device = scratch + 0x80, .mode = 1, .uid = 99, .gid = 99 };
++	_Static_assert(sizeof(payload) == 0x150 && __builtin_offsetof(typeof(payload), uid) == 0x144, "mount_apfs arguments");
++	struct mount_args request = { .type = scratch, .path = scratch + 0x20, .flags = MNT_NOSUID | MNT_NODEV, .data = scratch + 0x100 };
++	if ((error = copyout("apfs", request.type, sizeof("apfs"))) == 0 &&
++	    (error = copyout("/private/var", request.path, sizeof("/private/var"))) == 0 &&
++	    (error = copyout(path, payload.device, strlen(path) + 1)) == 0 &&
++	    (error = copyout(&payload, request.data, sizeof(payload))) == 0) {
++		error = mount(p, &request, &result);
++	}
++	if (!error) {
++		error = vnode_lookup("/private/var", 0, &root, vfs_context_current());
++	}
++	if (!error) {
++		mount_t mounted = vnode_mount(root);
++		vnode_t node = vfs_devvp(mounted);
++		dev_t actual = node ? vnode_specrdev(node) : NODEV;
++		if (node) {
++			vnode_put(node);
++		}
++		if (actual != device || (vfs_flags(mounted) & MNT_RDONLY)) {
++			error = EROFS;
++		}
++		vnode_put(root);
++	}
++	printf("gts7l: %s on /private/var: %s (%d)\n", path, error ? "failed" : "mounted", error);
++}
++
+ static int
+ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
+ {
+@@ -8191,5 +8243,6 @@
+ 	boot_progress_stage("SystemOS mount returned");
+ 	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
+ #endif
++	gts7l_mount_data(p, (user_addr_t)scratch_addr);
+ #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
+ 	boot_progress_stage("Data mount enter");

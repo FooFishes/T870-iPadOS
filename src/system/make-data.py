@@ -45,6 +45,14 @@ SETTINGS = {
     **{f'{home}/Library/Preferences/{name}': DISPLAY for home in ('root', 'mobile') for name in ('backboardd', '.GlobalPreferences')},
 }
 
+# watchdogd 需要苹果的硬件看门狗（IOWatchdog），没有时会反复崩溃，launchd 随后让系统 panic。
+# 这是 launchd 自己的停用列表：系统服务和 mobile 用户的服务各一份；migrated 表示不再从旧格式导入
+OVERRIDES = {
+    'db/com.apple.xpc.launchd/disabled.plist': plistlib.dumps({'com.apple.watchdogd': True}),
+    'db/com.apple.xpc.launchd/disabled.501.plist': plistlib.dumps({'com.apple.watchdogd': True}),
+    'db/com.apple.xpc.launchd/disabled.migrated': b'',
+}
+
 
 def pack(image, output):
     with tempfile.TemporaryDirectory() as work:
@@ -70,6 +78,10 @@ def pack(image, output):
         item.uid, item.gid = MOBILE if path.startswith('mobile/') else ROOT
         item.mode, item.size = 0o644, len(data)
         items[name] = (item, data)
+    for path, data in OVERRIDES.items():
+        item = tarfile.TarInfo(f'./{path}')
+        item.mode, item.size = 0o644, len(data)
+        items[item.name] = (item, data)
     with tarfile.open(output, 'w', format=tarfile.PAX_FORMAT) as out:
         for name in sorted(items):
             if name != '.' and name.rsplit('/', 1)[0] not in items:

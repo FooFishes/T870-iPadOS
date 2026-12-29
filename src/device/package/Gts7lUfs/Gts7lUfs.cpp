@@ -1,9 +1,9 @@
-// SM-T870 的 UFS 只读存储驱动。
+// SM-T870 的 UFS 存储驱动。整个逻辑单元只读，唯一可写的是名为 ipados-data 的分区。
 //
 // 沿用引导程序留下的链路：不碰 PHY、时钟和复位，只记录它们的状态，状态不对就放弃。
 // 会写的控制器寄存器只有中断使能（清零）、请求队列的地址和开关、门铃，以及读取链路参数用的 UIC 寄存器。
 // 另外会关闭 UFS 自己的两个 SMMU 上下文的地址转换（如果开着）。
-// 所有请求都经过 UfsCore.c 的 ufs_guard()，它只放行不改变介质的命令。
+// 所有请求都经过 UfsCore.c 的 ufs_guard()，它只放行读取，以及整个落在数据分区里的写入。
 //
 // 启动参数 gts7l-ufs：
 //   0 或没有   不接触硬件
@@ -11,7 +11,8 @@
 //   2          同上，并把 gts7l-ufs-lun（默认 0）发布为只读磁盘
 //
 // 设备树的 /chosen 里有 gts7l-root-policy 时（见 RootPolicy.h），iPadOS 系统分区的每一块在交给系统之前都要通过校验，
-// 其他分区一律不可读。内核通过文件末尾的 native_verified_block_* 函数确认根卷来自这样的分区。
+// 其他分区一律不可读。这时如果还有 ipados-data 分区，它会作为另一块可写的磁盘发布，用作 /private/var
+// （挂载见补丁 data-volume.patch）。内核通过文件末尾的 native_verified_block_* 函数确认根卷来自这样的分区。
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -24,6 +25,7 @@
 #include <libkern/OSKextLib.h>
 #include <libkern/crypto/sha2.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
 #include "RootPolicy.h"
 #include "UfsCore.h"
 
@@ -101,6 +103,7 @@ class Gts7lUfsController : public IOService {
   unsigned verifiedCount = 0;
   bool restricted = false;        // 只允许读分区表和受校验的分区
   uint8_t verifiedLun = 0;
+  struct ufs_window dataWindow = {}; // ipados-data 分区，blocks 为 0 表示没有
   uint64_t tableEnd = 0;          // 开头的分区表之后的第一块
   static constexpr unsigned leafSlots = 512, leafBatch = 8;
   IOBufferMemoryDescriptor *snapshot = nullptr, *leaves = nullptr;
@@ -120,7 +123,7 @@ class Gts7lUfsController : public IOService {
   const uint8_t *leafPage(unsigned index, uint32_t page, const struct ufs_capacity &capacity);
   bool verifyRange(const struct ufs_capacity &capacity, uint64_t lba, uint32_t blocks);
   bool identify(uint8_t lun, struct ufs_capacity *capacity, struct ufs_identity *identity);
-  bool publish(uint8_t lun, const struct ufs_capacity &capacity, const struct ufs_identity &identity);
+  bool publish(uint8_t lun, const struct ufs_capacity &capacity, const struct ufs_identity &identity, bool dataDisk);
 
 public:
   bool start(IOService *provider) override;
@@ -128,6 +131,10 @@ public:
   // 读入 blocks 个块并复制到 buffer 的 offset 处
   IOReturn readBlocks(uint8_t lun, const struct ufs_capacity &capacity, uint64_t lba, uint32_t blocks,
                       IOMemoryDescriptor *buffer, uint64_t offset);
+  // 数据分区的读写，block 从分区开头算起
+  IOReturn transferData(const struct ufs_capacity &capacity, uint64_t block, uint32_t blocks,
+                        IOMemoryDescriptor *buffer, uint64_t offset, bool write);
+  IOReturn synchronizeData();
   bool isOnline() const { return online; }
   // 第 partition 个分区受校验时返回对应的记录
   const struct root_volume *verifiedVolume(uint32_t partition) const {
@@ -145,35 +152,40 @@ class Gts7lUfsDisk : public IOBlockStorageDevice {
   struct ufs_capacity capacity = {};
   struct ufs_identity identity = {};
   uint8_t lun = 0;
+  uint64_t blocks = 0;            // 磁盘的大小；数据盘只有分区那么大
+  bool dataDisk = false;
 public:
-  bool configure(Gts7lUfsController *owner, uint8_t unit, const struct ufs_capacity &c, const struct ufs_identity &id) {
+  bool configure(Gts7lUfsController *owner, uint8_t unit, const struct ufs_capacity &c, const struct ufs_identity &id, uint64_t dataBlocks) {
     if (!init(nullptr)) return false;
     controller = owner; lun = unit; capacity = c; identity = id;
+    dataDisk = dataBlocks != 0;
+    blocks = dataDisk ? dataBlocks : c.blocks;
     return true;
   }
-  const struct root_volume *verifiedVolume(uint32_t partition) const { return controller->verifiedVolume(partition); }
+  bool isDataDisk() const { return dataDisk; }
+  // 数据盘上的内容没有校验，绝不能当作系统卷
+  const struct root_volume *verifiedVolume(uint32_t partition) const { return dataDisk ? nullptr : controller->verifiedVolume(partition); }
   IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
   IOReturn doFormatMedia(UInt64) override { return kIOReturnNotWritable; }
   UInt32 doGetFormatCapacities(UInt64 *, UInt32) const override { return 0; }
   char *getVendorString() override { return identity.vendor; }
   char *getProductString() override { return identity.product; }
   char *getRevisionString() override { return identity.revision; }
-  char *getAdditionalDeviceInfoString() override { return const_cast<char *>("UFS, read-only"); }
+  char *getAdditionalDeviceInfoString() override { return const_cast<char *>(dataDisk ? "UFS, iPadOS data" : "UFS, read-only"); }
   IOReturn reportBlockSize(UInt64 *value) override { *value = capacity.block_size; return kIOReturnSuccess; }
   IOReturn reportEjectability(bool *value) override { *value = false; return kIOReturnSuccess; }
-  IOReturn reportMaxValidBlock(UInt64 *value) override { *value = capacity.blocks - 1; return kIOReturnSuccess; }
+  IOReturn reportMaxValidBlock(UInt64 *value) override { *value = blocks - 1; return kIOReturnSuccess; }
   IOReturn reportMediaState(bool *present, bool *changed) override {
     *present = controller->isOnline();
     if (changed) *changed = false;
     return kIOReturnSuccess;
   }
   IOReturn reportRemovability(bool *value) override { *value = false; return kIOReturnSuccess; }
-  IOReturn reportWriteProtection(bool *value) override { *value = true; return kIOReturnSuccess; }
-  IOReturn getWriteCacheState(bool *value) override { *value = false; return kIOReturnSuccess; }
+  IOReturn reportWriteProtection(bool *value) override { *value = !dataDisk; return kIOReturnSuccess; }
+  IOReturn getWriteCacheState(bool *value) override { *value = dataDisk; return kIOReturnSuccess; }
   IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
-  // 从不写入，没有需要落盘的数据
-  IOReturn doSynchronizeCache() override { return kIOReturnSuccess; }
-  IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override { return kIOReturnSuccess; }
+  IOReturn doSynchronizeCache() override { return dataDisk ? controller->synchronizeData() : kIOReturnSuccess; }
+  IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache(); }
   IOReturn doUnmap(IOBlockStorageDeviceExtent *, UInt32, IOOptionBits) override { return kIOReturnNotWritable; }
   IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
                             IOStorageAttributes *, IOStorageCompletion *completion) override;
@@ -183,16 +195,19 @@ OSDefineMetaClassAndStructors(Gts7lUfsDisk, IOBlockStorageDevice)
 IOReturn Gts7lUfsDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
                                         IOStorageAttributes *, IOStorageCompletion *completion) {
   if (!buffer) return kIOReturnBadArgument;
-  if (buffer->getDirection() != kIODirectionIn) return kIOReturnNotWritable;
-  if (!completion || !completion->action || !count || block >= capacity.blocks || count > capacity.blocks - block ||
+  bool write = buffer->getDirection() == kIODirectionOut;
+  if (!write && buffer->getDirection() != kIODirectionIn) return kIOReturnBadArgument;
+  if (write && !dataDisk) return kIOReturnNotWritable;
+  if (!completion || !completion->action || !count || block >= blocks || count > blocks - block ||
       buffer->getLength() < count * capacity.block_size) return kIOReturnBadArgument;
   const uint32_t step = transferSize / capacity.block_size;
   uint64_t done = 0;
   IOReturn status = kIOReturnSuccess;
   while (done < count && status == kIOReturnSuccess) {
-    uint32_t blocks = static_cast<uint32_t>(count - done < step ? count - done : step);
-    status = controller->readBlocks(lun, capacity, block + done, blocks, buffer, done * capacity.block_size);
-    if (status == kIOReturnSuccess) done += blocks;
+    uint32_t part = static_cast<uint32_t>(count - done < step ? count - done : step);
+    status = dataDisk ? controller->transferData(capacity, block + done, part, buffer, done * capacity.block_size, write)
+                      : controller->readBlocks(lun, capacity, block + done, part, buffer, done * capacity.block_size);
+    if (status == kIOReturnSuccess) done += part;
   }
   completion->action(completion->target, completion->parameter, status, done * capacity.block_size);
   return kIOReturnSuccess;
@@ -323,7 +338,7 @@ void Gts7lUfsController::logLink() {
 
 enum ufs_status Gts7lUfsController::ring(struct ufs_result *result) {
   auto *page = command->getBytesNoCopy();
-  if (!online || !ufs_guard(page, commandPhysical)) return UFS_HOST_ERROR;
+  if (!online || !ufs_guard(page, commandPhysical, &dataWindow)) return UFS_HOST_ERROR;
   host.write(UFS_REG_IS, host.read(UFS_REG_IS));
   barrier();
   host.write(UFS_REG_UTRLDBR, 1);
@@ -358,7 +373,7 @@ enum ufs_status Gts7lUfsController::ring(struct ufs_result *result) {
 enum ufs_status Gts7lUfsController::run(const struct ufs_command *c, uint8_t lun, struct ufs_result *result) {
   enum ufs_status status = UFS_HOST_ERROR;
   for (unsigned attempt = 0; attempt < 4; attempt++) {
-    if (!ufs_prepare(command->getBytesNoCopy(), commandPhysical, c, lun, dataPhysical)) return UFS_HOST_ERROR;
+    if (!ufs_prepare(command->getBytesNoCopy(), commandPhysical, c, lun, dataPhysical, &dataWindow)) return UFS_HOST_ERROR;
     status = ring(result);
     if (status == UFS_BUSY_RETRY) IOSleep(10);
     else if (status != UFS_UNIT_ATTENTION) break;
@@ -444,6 +459,45 @@ IOReturn Gts7lUfsController::readBlocks(uint8_t lun, const struct ufs_capacity &
   }
   IOLockUnlock(gate);
   return result;
+}
+
+IOReturn Gts7lUfsController::transferData(const struct ufs_capacity &capacity, uint64_t block, uint32_t blocks,
+                                          IOMemoryDescriptor *buffer, uint64_t offset, bool write) {
+  IOByteCount length = static_cast<IOByteCount>(blocks) * capacity.block_size;
+  if (!blocks || block >= dataWindow.blocks || blocks > dataWindow.blocks - block || length > transferSize) return kIOReturnBadArgument;
+  uint64_t lba = dataWindow.first + block;
+  IOReturn result;
+  IOLockLock(gate);
+  if (write) {
+    struct ufs_command c;
+    struct ufs_result r = {};
+    if (buffer->readBytes(offset, data->getBytesNoCopy(), length) != length) result = kIOReturnVMError;
+    else if (!ufs_cmd_write(&c, lba, blocks, capacity.block_size, capacity.blocks)) result = kIOReturnBadArgument;
+    else {
+      barrier();
+      enum ufs_status status = online ? run(&c, dataWindow.lun, &r) : UFS_HOST_ERROR;
+      result = status == UFS_OK ? kIOReturnSuccess : kIOReturnIOError;
+      if (status != UFS_OK) LOG("write of %u blocks at data block %llu failed", blocks, block);
+      if (status != UFS_OK && online) failed("write", status, r);
+    }
+  } else {
+    result = readRaw(dataWindow.lun, capacity, lba, blocks);
+    if (result == kIOReturnSuccess && buffer->writeBytes(offset, data->getBytesNoCopy(), length) != length) result = kIOReturnVMError;
+  }
+  IOLockUnlock(gate);
+  return result;
+}
+
+// 把设备自己的写缓存写入闪存。APFS 依靠它保证先后顺序，所以失败必须上报
+IOReturn Gts7lUfsController::synchronizeData() {
+  struct ufs_command c;
+  struct ufs_result r = {};
+  ufs_cmd_synchronize_cache(&c);
+  IOLockLock(gate);
+  enum ufs_status status = online ? run(&c, dataWindow.lun, &r) : UFS_HOST_ERROR;
+  if (status != UFS_OK && online) failed("synchronize cache", status, r);
+  IOLockUnlock(gate);
+  return status == UFS_OK ? kIOReturnSuccess : kIOReturnIOError;
 }
 
 // 系统在磁盘上面建立了哪些对象：驱动、整盘、分区表、分区
@@ -559,24 +613,43 @@ bool Gts7lUfsController::preparePolicy(uint8_t lun, const struct ufs_capacity &c
     if (!root_directory_valid(&v.volume, directory, sha256)) { LOG("%s: hash directory does not match", v.volume.partition); return false; }
     LOG("%s: partition %u, %llu blocks will be verified", v.volume.partition, v.partition, v.volume.blocks);
   }
+  // 名称和类型都要对上才当作数据分区。其他分区永远不可写
+  static const uint8_t apfs[16] = {0xef, 0x57, 0x34, 0x7c, 0, 0, 0xaa, 0x11, 0xaa, 0x11, 0, 0x30, 0x65, 0x43, 0xec, 0xac};
+  struct ufs_window found = {};
+  unsigned matches = 0;
+  for (uint32_t i = 0; i < gpt.entry_count; i++) {
+    struct ufs_partition p;
+    if (ufs_gpt_partition(&gpt, table, i, &p) <= 0 || strcmp(p.name, "ipados-data") || memcmp(p.type, apfs, 16)) continue;
+    matches++;
+    found = {p.first, p.last - p.first + 1, capacity.block_size, lun};
+  }
+  // 与其他任何分区重叠时不启用
+  for (uint32_t i = 0; matches == 1 && i < gpt.entry_count; i++) {
+    struct ufs_partition p;
+    if (ufs_gpt_partition(&gpt, table, i, &p) <= 0 || p.first == found.first) continue;
+    if (p.first < found.first + found.blocks && p.last >= found.first) { LOG("ipados-data overlaps partition %u", i + 1); matches = 0; }
+  }
+  if (matches == 1) { dataWindow = found; LOG("ipados-data: blocks %llu-%llu writable", found.first, found.first + found.blocks - 1); }
+  else LOG("no usable ipados-data partition");
   verifiedLun = lun;
   verifiedCount = count;
   tableEnd = gpt.table_lba + gpt.table_blocks;
   return true;
 }
 
-bool Gts7lUfsController::publish(uint8_t lun, const struct ufs_capacity &capacity, const struct ufs_identity &identity) {
+bool Gts7lUfsController::publish(uint8_t lun, const struct ufs_capacity &capacity, const struct ufs_identity &identity, bool dataDisk) {
   // 父类在预链接的 IOStorageFamily 里，必须先启动它
   OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.iokit.IOStorageFamily");
   if (loaded != kOSReturnSuccess) { LOG("IOStorageFamily unavailable (%x)", loaded); return false; }
   auto *disk = OSTypeAlloc(Gts7lUfsDisk);
-  if (!disk || !disk->configure(this, lun, capacity, identity) || !disk->attach(this)) {
+  if (!disk || !disk->configure(this, lun, capacity, identity, dataDisk ? dataWindow.blocks : 0) || !disk->attach(this)) {
     OSSafeReleaseNULL(disk);
     return false;
   }
   if (!disk->start(this)) { disk->detach(this); disk->release(); return false; }
   disk->registerService();
-  LOG("lun %u published read-only", lun);
+  if (dataDisk) LOG("ipados-data published as a writable disk");
+  else LOG("lun %u published read-only", lun);
   // 分区要等 bsd_init 继续之后才会出现，在这里等待只会拖慢启动，所以稍后再记录
   uint64_t deadline;
   clock_interval_to_deadline(10, kSecondScale, &deadline);
@@ -628,7 +701,8 @@ bool Gts7lUfsController::start(IOService *provider) {
     // 真机上只发布受校验的系统分区；Android 的分区不交给系统
     restricted = verifiedCount || sm8250;
     if (restricted && !verifiedCount) continue;
-    if (mode >= 2 && online) published = publish(lun, capacity, identity);
+    if (mode >= 2 && online) published = publish(lun, capacity, identity, false);
+    if (published && dataWindow.blocks) publish(lun, capacity, identity, true);
   }
   LOG("done, %s", published ? "disk available" : online ? "no disk published" : "controller stopped");
   return true;
@@ -755,4 +829,32 @@ extern "C" int native_verified_block_volume_device(const char *uuid, dev_t *devi
                 static_cast<size_t>(snprintf(path, size, "/dev/%s", name->getCStringNoCopy())) < size;
   OSSafeReleaseNULL(media);
   return usable;
+}
+
+// ---- 数据卷 ----
+// 供补丁 data-volume.patch 使用：找到数据盘上的 APFS 卷。返回 0 表示找到，ENODEV 表示没有数据盘，ENXIO 表示等不到卷
+
+extern "C" int gts7l_data_device(dev_t *device, char *path, size_t size) {
+  auto onDataDisk = [](IOService *media) {
+    for (IOService *p = media; p; p = p->getProvider())
+      if (auto *disk = OSDynamicCast(Gts7lUfsDisk, p)) return disk->isDataDisk();
+    return false;
+  };
+  IOService *whole = onlyMedia([&](IOService *m) { return onDataDisk(m) && OSDynamicCast(Gts7lUfsDisk, m->getProvider()->getProvider()); });
+  if (!whole) return ENODEV;
+  whole->release();
+  for (unsigned attempt = 0; attempt < 100; attempt++) {
+    // 卷的 UUID 由 src/system/make-data.py 固定
+    IOService *media = onlyMedia([&](IOService *m) {
+      auto *uuid = OSDynamicCast(OSString, m->getProperty("UUID"));
+      return uuid && uuid->isEqualTo("7E870DA7-A000-4B1D-9C35-54375769F150") && onDataDisk(m);
+    });
+    auto *name = media ? OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey)) : nullptr;
+    bool usable = name && deviceOfMedia(media, device) &&
+                  static_cast<size_t>(snprintf(path, size, "/dev/%s", name->getCStringNoCopy())) < size;
+    OSSafeReleaseNULL(media);
+    if (usable) return 0;
+    IOSleep(100);
+  }
+  return ENXIO;
 }

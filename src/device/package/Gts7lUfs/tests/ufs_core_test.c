@@ -19,7 +19,7 @@ static void w64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 static void test_wire_layout(void) {
   struct ufs_command c;
   CHECK(ufs_cmd_read(&c, 0x12345678, 64, 4096, 1ull << 33));
-  CHECK(ufs_prepare(page, PA, &c, 3, DATA));
+  CHECK(ufs_prepare(page, PA, &c, 3, DATA, 0));
   static const uint8_t utrd[32] = {
     0, 0, 0, 0x14, 0, 0, 0, 0, 0x0f, 0, 0, 0, 0, 0, 0, 0,     // 类型 1，设备到主机，无加密，OCS 无效
     0x00, 0x44, 0x23, 0xc1, 0, 0, 0, 0, 0x80, 0, 0x80, 0, 1, 0, 0, 1,
@@ -55,31 +55,32 @@ static void test_whitelist(void) {
   int passed = 0;
   for (int op = 0; op < 256; op++) for (int action = 0; action < 32; action++) for (int length = 0; length <= 4096; length += 4096) {
     struct ufs_command c = {.cdb = {(uint8_t)op, (uint8_t)action}, .length = (uint32_t)length};
-    bool expected = memchr(allowed, op, sizeof allowed) || (op == 0x9e && action == 0x10);
-    bool got = ufs_prepare(page, PA, &c, 0, DATA);
+    // 0x35 是把设备缓存写入闪存，不带数据，也不带任何选项
+    bool expected = memchr(allowed, op, sizeof allowed) || (op == 0x9e && action == 0x10) || (op == 0x35 && !action && !length);
+    bool got = ufs_prepare(page, PA, &c, 0, DATA, 0);
     CHECK(got == expected);
     passed += got;
     // 绕过 ufs_prepare、直接改写命令页，也会被最后一道检查拦下
     struct ufs_command ok;
     ufs_cmd_read(&ok, 0, 1, 4096, 100);
-    CHECK(ufs_prepare(page, PA, &ok, 0, DATA));
+    CHECK(ufs_prepare(page, PA, &ok, 0, DATA, 0));
     page[UFS_REQUEST_OFFSET + 16] = (uint8_t)op;
     page[UFS_REQUEST_OFFSET + 17] = (uint8_t)action;
-    CHECK(ufs_guard(page, PA) == expected);
+    CHECK(ufs_guard(page, PA, 0) == (expected && op != 0x35));   // 这里改写的是带数据的命令
   }
-  CHECK(passed == (5 * 32 + 1) * 2);
+  CHECK(passed == (5 * 32 + 1) * 2 + 1);
   // 会改变介质或设备状态的命令，逐个点名
-  static const uint8_t forbidden[] = {0x04, 0x0a, 0x15, 0x1b, 0x1d, 0x2a, 0x2e, 0x35, 0x3b, 0x41, 0x42, 0x48, 0x55, 0x5f, 0x89, 0x8a, 0x8e, 0x91, 0x93, 0xaa, 0xb5};
+  static const uint8_t forbidden[] = {0x04, 0x0a, 0x15, 0x1b, 0x1d, 0x2a, 0x2e, 0x3b, 0x41, 0x42, 0x48, 0x55, 0x5f, 0x89, 0x8a, 0x8e, 0x91, 0x93, 0xaa, 0xb5};
   for (size_t i = 0; i < sizeof forbidden; i++) {
     struct ufs_command c = {.cdb = {forbidden[i]}, .length = 4096};
-    CHECK(!ufs_prepare(page, PA, &c, 0, DATA));
+    CHECK(!ufs_prepare(page, PA, &c, 0, DATA, 0));
   }
 }
 
 static void test_guard_tampering(void) {
   struct ufs_command c;
   ufs_cmd_read(&c, 0, 1, 4096, 100);
-#define TAMPER(statement) do { CHECK(ufs_prepare(page, PA, &c, 0, DATA)); statement; CHECK(!ufs_guard(page, PA)); } while (0)
+#define TAMPER(statement) do { CHECK(ufs_prepare(page, PA, &c, 0, DATA, 0)); statement; CHECK(!ufs_guard(page, PA, 0)); } while (0)
   TAMPER(page[3] = 0x12);                          // 主机到设备
   TAMPER(page[3] = 0x16);                          // 方向为保留值
   TAMPER(page[2] |= 0x80);                         // 开启加密
@@ -92,10 +93,68 @@ static void test_guard_tampering(void) {
     if (type == 0x01) continue;
     TAMPER(page[UFS_REQUEST_OFFSET] = (uint8_t)type);
   }
-  CHECK(ufs_prepare_nop(page, PA) && ufs_guard(page, PA));
+  CHECK(ufs_prepare_nop(page, PA) && ufs_guard(page, PA, 0));
   page[UFS_REQUEST_OFFSET] = 0x16;
-  CHECK(!ufs_guard(page, PA));
-  CHECK(!ufs_prepare(page, PA + 64, &c, 0, DATA) && !ufs_prepare(page, PA, &c, 0, DATA + 2));
+  CHECK(!ufs_guard(page, PA, 0));
+  CHECK(!ufs_prepare(page, PA + 64, &c, 0, DATA, 0) && !ufs_prepare(page, PA, &c, 0, DATA + 2, 0));
+}
+
+// 用另一种方法算出的结果作对照：范围内的每一块都在窗口里
+static bool inside(uint64_t lba, uint32_t blocks, const struct ufs_window *w) {
+  for (uint32_t i = 0; i < blocks; i++) if (lba + i < w->first || lba + i > w->first + w->blocks - 1) return false;
+  return blocks;
+}
+
+static void test_write_window(void) {
+  struct ufs_command c;
+  const struct ufs_window w = {.first = 1000, .blocks = 50, .block_size = 4096, .lun = 0}, empty = {.first = 1000, .block_size = 4096};
+  int passed = 0;
+  for (uint64_t lba = 930; lba < 1120; lba++) for (uint32_t blocks = 1; blocks <= 64; blocks++) {
+    CHECK(ufs_cmd_write(&c, lba, blocks, 4096, 5000));
+    bool got = ufs_prepare(page, PA, &c, 0, DATA, &w);
+    CHECK(got == inside(lba, blocks, &w));
+    passed += got;
+    if (!got) continue;
+    CHECK(!ufs_guard(page, PA, 0) && !ufs_guard(page, PA, &empty));
+    CHECK(!ufs_prepare(page, PA, &c, 1, DATA, &w));           // 别的逻辑单元
+  }
+  CHECK(passed == 50 * 51 / 2);
+  // 超过 32 位的地址；回绕不能绕过检查
+  const struct ufs_window high = {.first = 0x100000000ull, .blocks = 8, .block_size = 4096};
+  CHECK(ufs_cmd_write(&c, 0x100000007ull, 1, 4096, 1ull << 33) && c.cdb[0] == 0x8a && ufs_prepare(page, PA, &c, 0, DATA, &high));
+  CHECK(ufs_cmd_write(&c, 7, 1, 4096, 1ull << 33) && !ufs_prepare(page, PA, &c, 0, DATA, &high));
+  CHECK(ufs_cmd_write(&c, 0x100000008ull, 1, 4096, 1ull << 33) && !ufs_prepare(page, PA, &c, 0, DATA, &high));
+  const struct ufs_window wrapped = {.first = UINT64_MAX - 3, .blocks = 100, .block_size = 4096};
+  CHECK(ufs_cmd_write(&c, 5, 1, 4096, 100) && !ufs_prepare(page, PA, &c, 0, DATA, &wrapped));
+  // 请求的内容：主机到设备，UPIU 写标志
+  CHECK(ufs_cmd_write(&c, 1010, 2, 4096, 5000) && ufs_prepare(page, PA, &c, 0, DATA, &w));
+  static const uint8_t upiu[32] = {0x01, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20, 0, 0x2a, 0, 0, 0, 0x03, 0xf2, 0, 0, 2};
+  CHECK(page[3] == 0x12 && !memcmp(page + UFS_REQUEST_OFFSET, upiu, 32));
+#define TAMPER_WRITE(statement) do { CHECK(ufs_prepare(page, PA, &c, 0, DATA, &w)); statement; CHECK(!ufs_guard(page, PA, &w)); } while (0)
+  uint8_t *request = page + UFS_REQUEST_OFFSET;
+  TAMPER_WRITE(page[3] = 0x14);                    // 方向与命令不符
+  TAMPER_WRITE(request[1] = 0x40);
+  TAMPER_WRITE(request[1] = 0);
+  TAMPER_WRITE(request[2] = 1);
+  TAMPER_WRITE(request[17] = 0x08);
+  TAMPER_WRITE(request[18] = 1);                   // 地址高位
+  TAMPER_WRITE(request[20] = 0);
+  TAMPER_WRITE(request[23] = 1);                   // 块数与数据长度不符
+  TAMPER_WRITE(request[24] = 1);
+  TAMPER_WRITE(request[24] = 3);
+  TAMPER_WRITE(page[UFS_PRDT_OFFSET + 13] = 0x3f);
+  // 其他会改变介质的命令，有窗口也不放行：FORMAT、UNMAP、WRITE BUFFER、MODE SELECT、SECURITY PROTOCOL OUT 等
+  for (int op = 0; op < 256; op++) {
+    if (op == 0x2a) continue;
+    TAMPER_WRITE(request[16] = (uint8_t)op);
+  }
+  // 读命令不受窗口影响，也不能借窗口变成写
+  CHECK(ufs_cmd_read(&c, 1010, 2, 4096, 5000) && ufs_prepare(page, PA, &c, 0, DATA, &w));
+  page[3] = 0x12; request[1] = 0x20;
+  CHECK(!ufs_guard(page, PA, &w));
+  CHECK(!ufs_cmd_write(&c, 4999, 2, 4096, 5000) && !ufs_cmd_write(&c, 0, 65, 4096, 5000) && !ufs_cmd_write(&c, 0, 0, 4096, 5000));
+  ufs_cmd_synchronize_cache(&c);
+  CHECK(ufs_prepare(page, PA, &c, 0, DATA, 0) && page[3] == 0x10 && request[16] == 0x35);
 }
 
 static void respond(uint8_t ocs, uint8_t type, uint8_t response, uint8_t status) {
@@ -113,7 +172,7 @@ static void test_decode(void) {
   respond(0, 0x20, 0, 0); CHECK(ufs_decode(page, &r) == UFS_OK);
   respond(0, 0x21, 0, 0); CHECK(ufs_decode(page, &r) == UFS_BAD_RESPONSE);
   ufs_cmd_read(&c, 0, 1, 4096, 100);
-  ufs_prepare(page, PA, &c, 2, DATA);
+  ufs_prepare(page, PA, &c, 2, DATA, 0);
   page[8] = 0; // 只写回了状态，没有写响应
   CHECK(ufs_decode(page, &r) == UFS_BAD_RESPONSE);
   respond(0, 0x21, 0, 0); CHECK(ufs_decode(page, &r) == UFS_OK && r.transferred == 4096);
@@ -229,7 +288,7 @@ static void test_fuzz(void) {
 }
 
 int main(void) {
-  test_wire_layout(); test_read_bounds(); test_whitelist(); test_guard_tampering(); test_decode();
+  test_wire_layout(); test_read_bounds(); test_whitelist(); test_guard_tampering(); test_write_window(); test_decode();
   test_adoption(); test_parsers(); test_gpt(); test_fuzz();
   printf("%s：%d 项检查，%d 项失败\n", failures ? "FAIL" : "PASS", checks, failures);
   return failures != 0;

@@ -84,9 +84,9 @@ const char *ufs_stream_name(enum ufs_stream s) {
 // ---- 请求 ----
 
 enum { UPIU_NOP_OUT = 0x00, UPIU_COMMAND = 0x01, UPIU_NOP_IN = 0x20, UPIU_RESPONSE = 0x21 };
-enum { UPIU_FLAG_READ = 0x40 };
+enum { UPIU_FLAG_READ = 0x40, UPIU_FLAG_WRITE = 0x20 };
 enum { OCS_SUCCESS = 0, OCS_INVALID = 0x0f };
-enum { DIRECTION_NONE = 0, DIRECTION_FROM_DEVICE = 2 };
+enum { DIRECTION_NONE = 0, DIRECTION_TO_DEVICE = 1, DIRECTION_FROM_DEVICE = 2 };
 
 static void command_clear(struct ufs_command *c, uint8_t opcode, uint32_t length) {
   fill((uint8_t *)c, 0, sizeof *c);
@@ -112,20 +112,43 @@ void ufs_cmd_report_luns(struct ufs_command *c, uint32_t length) {
   put_be32(c->cdb + 6, length);
 }
 
-bool ufs_cmd_read(struct ufs_command *c, uint64_t lba, uint32_t blocks, uint32_t block_size, uint64_t lu_blocks) {
+static bool transfer(struct ufs_command *c, uint8_t short_op, uint8_t long_op, uint64_t lba, uint32_t blocks,
+                     uint32_t block_size, uint64_t lu_blocks) {
   if (!blocks || !block_size || block_size > UFS_MAX_BLOCK_SIZE || blocks > UFS_MAX_TRANSFER / block_size ||
       lba >= lu_blocks || blocks > lu_blocks - lba) return false;
   if (lba + blocks - 1 <= UINT32_MAX) {
-    command_clear(c, UFS_OP_READ_10, blocks * block_size);
+    command_clear(c, short_op, blocks * block_size);
     put_be32(c->cdb + 2, (uint32_t)lba);
     c->cdb[7] = (uint8_t)(blocks >> 8);
     c->cdb[8] = (uint8_t)blocks;
   } else {
-    command_clear(c, UFS_OP_READ_16, blocks * block_size);
+    command_clear(c, long_op, blocks * block_size);
     put_be64(c->cdb + 2, lba);
     put_be32(c->cdb + 10, blocks);
   }
   return true;
+}
+
+bool ufs_cmd_read(struct ufs_command *c, uint64_t lba, uint32_t blocks, uint32_t block_size, uint64_t lu_blocks) {
+  return transfer(c, UFS_OP_READ_10, UFS_OP_READ_16, lba, blocks, block_size, lu_blocks);
+}
+
+bool ufs_cmd_write(struct ufs_command *c, uint64_t lba, uint32_t blocks, uint32_t block_size, uint64_t lu_blocks) {
+  return transfer(c, UFS_OP_WRITE_10, UFS_OP_WRITE_16, lba, blocks, block_size, lu_blocks);
+}
+
+void ufs_cmd_synchronize_cache(struct ufs_command *c) { command_clear(c, UFS_OP_SYNCHRONIZE_CACHE_10, 0); }
+
+static bool is_write(const uint8_t *cdb) { return cdb[0] == UFS_OP_WRITE_10 || cdb[0] == UFS_OP_WRITE_16; }
+
+// 按命令本身的字节重新算出写入范围，不相信调用者
+static bool write_allowed(const uint8_t *cdb, uint32_t length, uint8_t lun, const struct ufs_window *w) {
+  if (!w || !w->blocks || !w->block_size || lun != w->lun || w->first + w->blocks < w->first) return false;
+  bool small = cdb[0] == UFS_OP_WRITE_10;
+  uint64_t lba = small ? be32(cdb + 2) : be64(cdb + 2);
+  uint32_t blocks = small ? (uint32_t)be16(cdb + 7) : be32(cdb + 10);
+  if (!blocks || cdb[1] || (uint64_t)blocks * w->block_size != length) return false;
+  return lba >= w->first && lba - w->first < w->blocks && blocks <= w->blocks - (lba - w->first);
 }
 
 static bool opcode_allowed(const uint8_t *cdb) {
@@ -134,16 +157,21 @@ static bool opcode_allowed(const uint8_t *cdb) {
     case UFS_OP_INQUIRY:
     case UFS_OP_READ_10:
     case UFS_OP_READ_16:
+    case UFS_OP_WRITE_10:
+    case UFS_OP_WRITE_16:
     case UFS_OP_REPORT_LUNS: return true;
+    case UFS_OP_SYNCHRONIZE_CACHE_10:
+      for (int i = 1; i < 10; i++) if (cdb[i]) return false;
+      return true;
     case UFS_OP_READ_CAPACITY_16: return (cdb[1] & 0x1f) == 0x10;
     default: return false;
   }
 }
 
 // 传输请求描述符（UTRD）和请求 UPIU 的公共部分
-static void build(uint8_t *page, uint64_t page_pa, uint8_t type, uint8_t flags, uint8_t lun, uint32_t length) {
+static void build(uint8_t *page, uint64_t page_pa, uint8_t type, uint8_t flags, uint8_t lun, uint32_t length, bool write) {
   fill(page, 0, UFS_PAGE_SIZE);
-  uint32_t direction = length ? DIRECTION_FROM_DEVICE : DIRECTION_NONE;
+  uint32_t direction = !length ? DIRECTION_NONE : write ? DIRECTION_TO_DEVICE : DIRECTION_FROM_DEVICE;
   put_le32(page + 0, 1u << 28 | direction << 25); // UFS 存储命令，不加密，不产生中断
   put_le32(page + 8, OCS_INVALID);
   put_le32(page + 16, (uint32_t)(page_pa + UFS_REQUEST_OFFSET));
@@ -161,15 +189,17 @@ static void build(uint8_t *page, uint64_t page_pa, uint8_t type, uint8_t flags, 
 
 bool ufs_prepare_nop(void *page, uint64_t page_pa) {
   if (page_pa & (UFS_PAGE_SIZE - 1)) return false;
-  build((uint8_t *)page, page_pa, UPIU_NOP_OUT, 0, 0, 0);
-  return ufs_guard(page, page_pa);
+  build((uint8_t *)page, page_pa, UPIU_NOP_OUT, 0, 0, 0, false);
+  return ufs_guard(page, page_pa, 0);
 }
 
-bool ufs_prepare(void *memory, uint64_t page_pa, const struct ufs_command *c, uint8_t lun, uint64_t data_pa) {
+bool ufs_prepare(void *memory, uint64_t page_pa, const struct ufs_command *c, uint8_t lun, uint64_t data_pa,
+                 const struct ufs_window *writable) {
   uint8_t *page = (uint8_t *)memory;
   if ((page_pa & (UFS_PAGE_SIZE - 1)) || !opcode_allowed(c->cdb) || c->length > UFS_MAX_TRANSFER ||
       (c->length & 3) || (data_pa & 3)) return false;
-  build(page, page_pa, UPIU_COMMAND, c->length ? UPIU_FLAG_READ : 0, lun, c->length);
+  bool write = is_write(c->cdb);
+  build(page, page_pa, UPIU_COMMAND, !c->length ? 0 : write ? UPIU_FLAG_WRITE : UPIU_FLAG_READ, lun, c->length, write);
   uint8_t *upiu = page + UFS_REQUEST_OFFSET;
   put_be32(upiu + 12, c->length);
   for (int i = 0; i < 16; i++) upiu[16 + i] = c->cdb[i];
@@ -179,20 +209,23 @@ bool ufs_prepare(void *memory, uint64_t page_pa, const struct ufs_command *c, ui
     put_le32(prdt + 4, (uint32_t)(data_pa >> 32));
     put_le32(prdt + 12, c->length - 1);
   }
-  return ufs_guard(page, page_pa);
+  return ufs_guard(page, page_pa, writable);
 }
 
-bool ufs_guard(const void *memory, uint64_t page_pa) {
+bool ufs_guard(const void *memory, uint64_t page_pa, const struct ufs_window *writable) {
   const uint8_t *page = (const uint8_t *)memory, *upiu = page + UFS_REQUEST_OFFSET, *prdt = page + UFS_PRDT_OFFSET;
   uint32_t head = le32(page), direction = head >> 25 & 3, entries = le32(page + 28) & 0xffff;
   if (head >> 28 != 1 || (head & (1u << 23)) || le64(page + 16) != page_pa + UFS_REQUEST_OFFSET) return false;
-  if (direction != DIRECTION_NONE && direction != DIRECTION_FROM_DEVICE) return false;
   if (upiu[0] == UPIU_NOP_OUT) return direction == DIRECTION_NONE && !entries && !upiu[1];
   // 查询请求（0x16）能修改描述符、属性和标志，这里一律不放行
-  if (upiu[0] != UPIU_COMMAND || (upiu[1] & ~UPIU_FLAG_READ) || !opcode_allowed(upiu + 16)) return false;
+  if (upiu[0] != UPIU_COMMAND || !opcode_allowed(upiu + 16)) return false;
   uint32_t length = be32(upiu + 12);
+  bool write = is_write(upiu + 16);
+  if (write && !write_allowed(upiu + 16, length, upiu[2], writable)) return false;
+  if (length && upiu[16] == UFS_OP_SYNCHRONIZE_CACHE_10) return false;
   if (!length) return direction == DIRECTION_NONE && !entries && !upiu[1];
-  return direction == DIRECTION_FROM_DEVICE && upiu[1] == UPIU_FLAG_READ && entries == 1 &&
+  return direction == (write ? DIRECTION_TO_DEVICE : DIRECTION_FROM_DEVICE) &&
+         upiu[1] == (write ? UPIU_FLAG_WRITE : UPIU_FLAG_READ) && entries == 1 &&
          length <= UFS_MAX_TRANSFER && le32(prdt + 12) == length - 1;
 }
 

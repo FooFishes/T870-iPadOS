@@ -1,4 +1,4 @@
-// UFS 只读传输的协议部分：构造请求、解码结果、解析容量和 GPT。
+// UFS 传输的协议部分：构造请求、解码结果、解析容量和 GPT。
 // 纯 C，不依赖内核，可以在电脑上直接测试。
 // 依据 JEDEC UFSHCI 3.0（JESD223）、UFS 3.1（JESD220）、SBC/SPC 和 UEFI 规范的 GPT 一章。
 #ifndef GTS7L_UFS_CORE_H
@@ -71,12 +71,15 @@ enum {
   UFS_MAX_TRANSFER = 0x40000,  // 单个 PRDT 项的上限，256 KiB
   UFS_MAX_BLOCK_SIZE = 4096,
 };
-// 本驱动能够发出的全部 SCSI 命令，都不改变介质
+// 本驱动能够发出的全部 SCSI 命令。会改变介质的只有两条 WRITE，而且只能写进 ufs_window
 enum ufs_opcode {
   UFS_OP_TEST_UNIT_READY = 0x00,
   UFS_OP_INQUIRY = 0x12,
   UFS_OP_READ_10 = 0x28,
+  UFS_OP_WRITE_10 = 0x2a,
+  UFS_OP_SYNCHRONIZE_CACHE_10 = 0x35, // 仅整个逻辑单元，把设备缓存写入闪存
   UFS_OP_READ_16 = 0x88,
+  UFS_OP_WRITE_16 = 0x8a,
   UFS_OP_READ_CAPACITY_16 = 0x9e, // 仅服务动作 0x10
   UFS_OP_REPORT_LUNS = 0xa0,
 };
@@ -84,7 +87,13 @@ enum ufs_opcode {
 
 struct ufs_command {
   uint8_t cdb[16];
-  uint32_t length; // 期望读入的字节数，0 表示没有数据阶段
+  uint32_t length; // 传输的字节数，0 表示没有数据阶段
+};
+// 唯一允许写入的范围。没有窗口（空指针或 blocks 为 0）时不能写入
+struct ufs_window {
+  uint64_t first, blocks;
+  uint32_t block_size;
+  uint8_t lun;
 };
 void ufs_cmd_test_unit_ready(struct ufs_command *c);
 void ufs_cmd_inquiry(struct ufs_command *c, uint8_t length);
@@ -92,12 +101,14 @@ void ufs_cmd_read_capacity(struct ufs_command *c);
 void ufs_cmd_report_luns(struct ufs_command *c, uint32_t length);
 // 超出 lu_blocks、长度为 0 或超过 UFS_MAX_TRANSFER 时返回 false
 bool ufs_cmd_read(struct ufs_command *c, uint64_t lba, uint32_t blocks, uint32_t block_size, uint64_t lu_blocks);
+bool ufs_cmd_write(struct ufs_command *c, uint64_t lba, uint32_t blocks, uint32_t block_size, uint64_t lu_blocks);
+void ufs_cmd_synchronize_cache(struct ufs_command *c);
 
 // 在命令页里填好 0 号槽。返回 false 时没有生成可以发出的请求
 bool ufs_prepare_nop(void *page, uint64_t page_pa);
-bool ufs_prepare(void *page, uint64_t page_pa, const struct ufs_command *c, uint8_t lun, uint64_t data_pa);
-// 敲门铃之前的最后一道检查：重新读取命令页，只放行上面列出的只读请求
-bool ufs_guard(const void *page, uint64_t page_pa);
+bool ufs_prepare(void *page, uint64_t page_pa, const struct ufs_command *c, uint8_t lun, uint64_t data_pa, const struct ufs_window *writable);
+// 敲门铃之前的最后一道检查：重新读取命令页，只放行上面列出的请求，写入必须整个落在 writable 里
+bool ufs_guard(const void *page, uint64_t page_pa, const struct ufs_window *writable);
 
 enum ufs_status {
   UFS_OK = 0,

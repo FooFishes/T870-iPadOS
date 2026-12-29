@@ -71,6 +71,42 @@ class Monitor:
                 return r
 
 
+def report_writes(base, overlay):
+    """列出覆盖层里被写过的内容分别落在哪个 GPT 分区。base 是没有被改动的原镜像。"""
+    with open(base, "rb") as f:
+        f.seek(2 * 4096)
+        table = f.read(128 * 128)
+    parts = [(*struct.unpack_from("<QQ", table, i + 32), table[i + 56 : i + 128].decode("utf-16-le").rstrip("\0"))
+             for i in range(0, len(table), 128) if table[i : i + 16] != bytes(16)]
+    written = collections.Counter()
+    with open(overlay, "rb") as f:
+        head = f.read(104)
+        bits, count, first = struct.unpack_from(">I", head, 20)[0], struct.unpack_from(">I", head, 36)[0], struct.unpack_from(">Q", head, 40)[0]
+        cluster, mask = 1 << bits, 0x00FFFFFFFFFFFE00
+        f.seek(first)
+        for n, l1 in enumerate(struct.unpack(f">{count}Q", f.read(8 * count))):
+            if not l1 & mask:
+                continue
+            f.seek(l1 & mask)
+            for m, l2 in enumerate(struct.unpack(f">{cluster // 8}Q", f.read(cluster))):
+                if not l2:
+                    continue
+                at = (n * (cluster // 8) + m) * cluster // 4096
+                f_at = f.tell()
+                f.seek(l2 & mask)
+                new = f.read(cluster)
+                f.seek(f_at)
+                with open(base, "rb") as original:
+                    original.seek(at * 4096)
+                    old = original.read(cluster).ljust(cluster, b"\0")
+                # 一簇有多个块，覆盖层会连同旁边没写过的块一起复制，所以逐块比较
+                for k in range(cluster // 4096):
+                    if new[k * 4096 : k * 4096 + 4096] != old[k * 4096 : k * 4096 + 4096]:
+                        written[next((name for a, b, name in parts if a <= at + k <= b), "分区之外")] += 1
+    print("改动过的块：" + ("，".join(f"{name} {n}" for name, n in written.items()) or "没有"))
+    return set(written)
+
+
 def backtrace(monitor, frame, cpu=0):
     """沿帧指针向上走，返回各层的返回地址。"""
     result = []
@@ -170,6 +206,7 @@ def main():
     p.add_argument("--seconds", type=int, default=40)
     p.add_argument("--kernel", type=Path)
     p.add_argument("--ufs", type=Path, action="append", default=[], help="作为 UFS 逻辑单元接入的磁盘镜像，可多次给出")
+    p.add_argument("--overlay", action="store_true", help="第一个磁盘的写入放进 lu0.qcow2，不改动原镜像，结束后检查只写过 ipados-data")
     p.add_argument("--profile", action="store_true", help="每半秒记录一次各 CPU 的调用栈，写到 stacks.txt；需要 --kernel")
     a = p.parse_args()
     symbols = kernel_symbols(a.kernel) if a.kernel else []
@@ -205,6 +242,11 @@ def main():
                                                                            "-device", f"ufs-lu,bus=ufs0,drive=lu{i},lun={i}"))])
     try:
         monitor = Monitor(sock)
+        if a.overlay:
+            (out / "lu0.qcow2").unlink(missing_ok=True)
+            answer = monitor.call("blockdev-snapshot-sync", device="lu0", format="qcow2", **{"snapshot-file": str(out / "lu0.qcow2")})
+            if "error" in answer:
+                raise SystemExit(f"不能建立覆盖层：{answer['error']}")
         stopped = 0
         stacks = collections.Counter()
         for _ in range(a.seconds * 2):
@@ -228,6 +270,9 @@ def main():
         for name, addr, size in (("screen.raw", SCREEN, WIDTH * HEIGHT * 4), ("console.raw", CONSOLE, CONSOLE_SIZE), ("xnu.raw", XNU, XNU_SIZE)):
             monitor.call("pmemsave", val=addr, size=size, filename=str(out / name))
         kernel_log(monitor, out)
+        if a.overlay:
+            monitor.call("quit")   # 正常退出，覆盖层的元数据才会写完整
+            qemu.wait(timeout=30)
     finally:
         qemu.kill()
         qemu.wait()
@@ -243,6 +288,8 @@ def main():
     log = data[:size] if size < len(data) else data[start:] + data[:start]
     (out / "console.log").write_bytes(log)
     print(f"日志 {len(log)} 字节 -> {out / 'console.log'}")
+    if a.overlay and not report_writes(a.ufs[0], out / "lu0.qcow2") <= {"ipados-data"}:
+        raise SystemExit("写到了数据分区以外")
     if a.kernel:
         explain_kernel(symbols, out, registers, frames)
 

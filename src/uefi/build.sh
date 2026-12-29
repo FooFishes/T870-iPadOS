@@ -111,7 +111,7 @@ case ${1:-} in
     QEMU_ARGS='"autoreset=0", "gts7l-pmgr=1", "gts7l-ufs=2"'${2:+, $2}; qemu_device; pack boot-root.img
     before=$(stat -c '%Y %s' "$SYSTEM_DISK")
     python3 "$IPADOS/src/uefi/qemu/run.py" "$OUT_DIR/boot-root.img" "$OUT_DIR/root" --seconds "${SECONDS_TO_RUN:-60}" \
-      --kernel "$BUILD/kernel/kernel.macho" --ufs "$SYSTEM_DISK"
+      --kernel "$BUILD/kernel/kernel.macho" --ufs "$SYSTEM_DISK" --overlay
     [ "$before" = "$(stat -c '%Y %s' "$SYSTEM_DISK")" ] && echo "系统盘没有被改动"
     ;;
   *) sed -n '2,9s/^# \{0,1\}//p' "$0"; exit 2 ;;
