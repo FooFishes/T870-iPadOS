@@ -1,0 +1,30 @@
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -21,6 +21,9 @@
+ /* 16 KiB pages with a 39-bit address space, the layout XNU uses on the A10X of iPad7,1.
+  * CONFIG_XNU_ARM64_16K_PAGES must be set as well, for the prelinked kernel and the signature checks. */
+ #define __ARM_16K_PG__            1
++/* kIOMapRealTimeCache (IOSurface) becomes normal non-cacheable memory. As device memory it faults on
++ * the DC ZVA of bzero and on unaligned accesses, which the CoreAnimation software renderer uses. */
++#define HAS_UCNORMAL_MEM          1
+ 
+ /* Explicit native ARMv8.1+ bring-up; the original A53 target has no PAN. */
+ #if defined(XNU_NATIVE_PAN) && XNU_NATIVE_PAN
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -10747,7 +10747,12 @@
+ 				pmap_update_pp_attr_wimg_bits_locked(pai, cacheattr);
+ 			}
+ 
+-			if (wimg_bits_new == VM_WIMG_RT && wimg_bits_prev != VM_WIMG_RT) {
++			/*
++			 * Every change from cacheable to non-cacheable needs the flush, as in pmap_sync_wimg().
++			 * Without it a dirty line may be written back over data stored through the new mapping.
++			 */
++			if ((wimg_bits_new == VM_WIMG_RT && wimg_bits_prev != VM_WIMG_RT) ||
++			    ((wimg_bits_new & VM_MEM_NOT_CACHEABLE) && !(wimg_bits_prev & VM_MEM_NOT_CACHEABLE))) {
+ 				rt_cache_flush_pass_needed = true;
+ 			}
+ 
