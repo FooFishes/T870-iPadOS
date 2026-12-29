@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """从平板读出的两份分区表和 F2FS 超级块，算出新的分区表。只在电脑上读写文件，不接触平板。
 
-  plan.py <目录> [--data-gib 64]
+  plan.py <目录> [--data-gib 100]
 目录里需要 primary.before（开头 6 块）、backup.before（末尾 5 块）、super.before（userdata 开头 2 块）。
 生成 primary.after、backup.after 和 plan.env（on-pad.sh 使用）。
 
@@ -64,7 +64,7 @@ def superblock(data):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('directory', type=Path)
-    p.add_argument('--data-gib', type=int, default=64)
+    p.add_argument('--data-gib', type=int, default=100)
     a = p.parse_args()
     read = lambda n, size: data if len(data := (a.directory / n).read_bytes()) == size else sys.exit(f'{n} 的大小不对')
     primary, backup = read('primary.before', 6 * BLOCK), read('backup.before', 5 * BLOCK)
@@ -127,7 +127,7 @@ def main():
         print(f'  {slot:2} {label:16} {at:9}-{at + blocks - 1:9} {gib(blocks)}')
     print(f'  其余 {len(used) - 1} 个分区不变')
     (a.directory / 'plan.env').write_text(''.join(f'{k}={v}\n' for k, v in dict(
-        DISK_BLOCKS=last + 1, BACKUP_AT=last - 4, USER_FIRST=first, USER_BLOCKS=end - first + 1, LIMIT=limit,
+        DISK_BYTES=(last + 1) * BLOCK, BACKUP_AT=last - 4, USER_BYTES=(end - first + 1) * BLOCK, LIMIT=limit,
         FILESYSTEM=filesystem, REQUEST=request, EXPECTED=expected).items()), newline='\n')
 
 

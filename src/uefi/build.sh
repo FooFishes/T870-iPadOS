@@ -65,6 +65,13 @@ pack() {
   sha256sum "$OUT_DIR/$1"
 }
 
+# 把设备层副本里的测试参数换成 $1
+kernel_args() {
+  local default='"ps-hold=0xc264000", "autoreset=60", "gts7l-pmgr=1", "gts7l-ufs=1"'
+  grep -q "$default" "$OUT_DIR/device/board.toml"
+  sed -i "s/$default/$1/" "$OUT_DIR/device/board.toml"
+}
+
 # QEMU 的中断控制器、CPU 编号和 UFS 控制器与真机不同，用一份只改了这几处的设备层副本
 qemu_device() {
   rm -rf "$OUT_DIR/device"
@@ -77,15 +84,24 @@ qemu_device() {
     echo '}; };'
   } >> "$OUT_DIR/device/dts/gts7lwifi.dts"
   # QEMU 没有 PS_HOLD，重启走 PSCI。其余测试参数由 QEMU_ARGS 给出
-  grep -q '"ps-hold=0xc264000", "autoreset=60", "gts7l-pmgr=1", "gts7l-ufs=1"' "$OUT_DIR/device/board.toml"
-  sed -i "s/\"ps-hold=0xc264000\", \"autoreset=60\", \"gts7l-pmgr=1\", \"gts7l-ufs=1\"/${QEMU_ARGS:-$QEMU_DEFAULT_ARGS}/" "$OUT_DIR/device/board.toml"
+  kernel_args "${QEMU_ARGS:-$QEMU_DEFAULT_ARGS}"
   export UNIXNU_DEVICE=$OUT_DIR/device
 }
 
 mkdir -p "$OUT_DIR"
 case ${1:-} in
   setup) setup ;;
-  boot) firmware QEMU_TEST=0; pack boot.img ;;
+  boot)
+    # 第二个参数可以换掉默认的内核参数，例如从 iPadOS 分区启动：
+    #   boot '"ps-hold=0xc264000", "autoreset=150", "gts7l-pmgr=1", "gts7l-ufs=2"'
+    if [ -n "${2:-}" ]; then
+      rm -rf "$OUT_DIR/device"
+      cp -r "$IPADOS/src/device" "$OUT_DIR/device"
+      kernel_args "$2"
+      export UNIXNU_DEVICE=$OUT_DIR/device
+    fi
+    firmware QEMU_TEST=0; pack boot.img
+    ;;
   qemu)
     # 每个参数是一项测试的内核参数，不给时用默认参数。先依次打包，再同时运行
     qemu_device; firmware QEMU_TEST=1
@@ -108,7 +124,8 @@ case ${1:-} in
   root)
     # 用 make-disk.py 生成的系统盘启动一次，内核参数由第二个参数追加
     qemu_device; firmware QEMU_TEST=1
-    QEMU_ARGS='"autoreset=0", "gts7l-pmgr=1", "gts7l-ufs=2"'${2:+, $2}; qemu_device; pack boot-root.img
+    # QEMU 的时钟是 62.5 MHz，虚拟核心又会被宿主机暂停，所以放宽自旋锁的超时；真机用默认值
+    QEMU_ARGS='"autoreset=0", "gts7l-pmgr=1", "gts7l-ufs=2", "ml-timeout-ticket-lock-scale=100", "ml-timeout-lock-scale=100"'${2:+, $2}; qemu_device; pack boot-root.img
     before=$(stat -c '%Y %s' "$SYSTEM_DISK")
     python3 "$IPADOS/src/uefi/qemu/run.py" "$OUT_DIR/boot-root.img" "$OUT_DIR/root" --seconds "${SECONDS_TO_RUN:-60}" \
       --kernel "$BUILD/kernel/kernel.macho" --ufs "$SYSTEM_DISK" --overlay
