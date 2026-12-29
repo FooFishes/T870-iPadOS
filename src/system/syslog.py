@@ -195,16 +195,18 @@ def render(pattern, items):
         if value is None:
             return "<private>"
         if isinstance(value, int):
+            # 只有 0 补位影响阅读（例如分两半写的 64 位数），用空格对齐的宽度不管
+            width = int(width) if width and width != "*" and "0" in flags and "-" not in flags else 0
             if kind in "di":
                 bits = 8 * category if category in (1, 2, 4, 8) else 64
-                return str(value - (1 << bits) if value >> bits - 1 else value)
+                return f"{value - (1 << bits) if value >> bits - 1 else value:0{width}d}"
             if kind in "xXp":
-                return f"{value:#x}" if kind == "p" or "#" in flags else f"{value:x}"
+                return f"{value:#0{width}x}" if kind == "p" or "#" in flags else f"{value:0{width}x}"
             if kind in "fgeFGE":
                 return f"{struct.unpack('<d', value.to_bytes(8, 'little'))[0]:g}"
             if kind == "c":
                 return chr(value & 0xff)
-            return str(value)
+            return f"{value:0{width}d}"
         if hint and "uuid_t" in hint and len(value) == 16:
             return str(uuid.UUID(bytes=value)).upper()
         if kind == "P":
