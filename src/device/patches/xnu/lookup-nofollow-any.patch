@@ -1,0 +1,24 @@
+--- a/bsd/sys/vnode.h
++++ b/bsd/sys/vnode.h
+@@ -2101,6 +2101,8 @@
+ #define VNODE_LOOKUP_NOFOLLOW           0x01
+ #define VNODE_LOOKUP_NOCROSSMOUNT       0x02
+ #define VNODE_LOOKUP_CROSSMOUNTNOWAIT   0x04
++/* From newer XNU, for AppleKeyStoreState: refuse a symbolic link anywhere in the path. vnode_open only. */
++#define VNODE_LOOKUP_NOFOLLOW_ANY       0x08
+ /*!
+  *  @function vnode_lookup
+  *  @abstract Convert a path into a vnode.
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -7726,6 +7726,10 @@
+ 		ndflags |= CN_NBMOUNTLOOK;
+ 	}
+ 
++	if (lflags & VNODE_LOOKUP_NOFOLLOW_ANY) {
++		fmode |= O_NOFOLLOW_ANY;
++	}
++
+ 	/* XXX AUDITVNPATH1 needed ? */
+ 	NDINIT(ndp, LOOKUP, OP_OPEN, ndflags, UIO_SYSSPACE,
+ 	    CAST_USER_ADDR_T(path), ctx);

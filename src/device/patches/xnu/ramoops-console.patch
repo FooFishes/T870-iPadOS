@@ -12,7 +12,7 @@
  kern_return_t serial_irq_enable(serial_device_t device);
 --- a/pexpert/arm/pe_serial.c
 +++ b/pexpert/arm/pe_serial.c
-@@ -740,6 +740,175 @@
+@@ -740,6 +740,184 @@
  	const char *str,
  	struct pe_serial_functions *fns);
  
@@ -46,6 +46,7 @@
 +static volatile uint32_t *ramoops_pixels;
 +static uint32_t ramoops_stride, ramoops_width, ramoops_columns, ramoops_rows;
 +static uint32_t ramoops_column, ramoops_row;
++static volatile bool ramoops_screen_released;
 +
 +static void
 +ramoops_clear_row(uint32_t row)
@@ -118,7 +119,7 @@
 +	}
 +	__builtin_arm_dsb(DSB_SY);
 +
-+	if (ramoops_pixels != NULL) {
++	if (ramoops_pixels != NULL && !ramoops_screen_released) {
 +		ramoops_draw(c);
 +	}
 +}
@@ -183,12 +184,20 @@
 +	return true;
 +}
 +
++/* The display driver calls this when it takes the framebuffer over. */
++void ramoops_release_screen(void);
++void
++ramoops_release_screen(void)
++{
++	ramoops_screen_released = true;
++}
++
 +/*****************************************************************************/
 +
  static void
  register_serial_functions(struct pe_serial_functions *fns)
  {
-@@ -819,11 +988,15 @@
+@@ -819,11 +997,15 @@
  		return gPESF != NULL;
  	}
  
