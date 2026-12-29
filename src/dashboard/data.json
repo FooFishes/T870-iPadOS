@@ -1,0 +1,535 @@
+{
+ "updated": "2026-12-29",
+ "phases": [
+  {
+   "title": "准备",
+   "tasks": [
+    {
+     "done": true,
+     "text": "调研 UniXNU 及 SM8250 相关移植"
+    },
+    {
+     "done": true,
+     "text": "确定首个目标为 iPadOS 17.7.11（21H461）"
+    },
+    {
+     "done": true,
+     "text": "建立仓库结构和第三方文件清单"
+    },
+    {
+     "done": true,
+     "text": "确认设备：SM‑T870，8 GB / 256 GB，已解锁，已 root"
+    }
+   ]
+  },
+  {
+   "title": "设备体检与备份",
+   "tasks": [
+    {
+     "done": true,
+     "text": "只读探查并记录 GPT、内存布局、屏幕与触摸型号、固件版本（见 t870/hardware.md）"
+    },
+    {
+     "done": true,
+     "text": "保存主 GPT 到本机"
+    },
+    {
+     "done": true,
+     "text": "从镜像识别 Recovery：TWRP"
+    },
+    {
+     "done": false,
+     "text": "进入 TWRP，确认 root adb 可用"
+    },
+    {
+     "done": true,
+     "text": "备份两份 GPT、boot、recovery、EFS、persist 及 bootloader 所在 LUN，并与平板比对 SHA‑256"
+    },
+    {
+     "done": true,
+     "text": "把上述备份复制到 D 盘并校验"
+    },
+    {
+     "done": false,
+     "text": "备份 super、prism，并复制到 D 盘"
+    },
+    {
+     "done": false,
+     "text": "准备对应版本的原厂固件"
+    },
+    {
+     "done": false,
+     "text": "演练一次恢复"
+    }
+   ]
+  },
+  {
+   "title": "构建环境与输入",
+   "tasks": [
+    {
+     "done": false,
+     "text": "在 WSL2 中安装 UniXNU 的 Linux 工具链"
+    },
+    {
+     "done": false,
+     "text": "下载 IPSW 并校验 SHA‑256"
+    },
+    {
+     "done": true,
+     "text": "从本机平板提取 GPU、Wi‑Fi、蓝牙、ADSP、SLPI 固件并比对"
+    },
+    {
+     "done": true,
+     "text": "导出本机平板运行中的设备树"
+    }
+   ]
+  },
+  {
+   "title": "复现已有 T870 构建",
+   "tasks": [
+    {
+     "done": false,
+     "text": "构建 UEFI（Mu‑Silicium，gts7lwifi）"
+    },
+    {
+     "done": false,
+     "text": "构建 iPadOS 17.7.11 内核与 payload"
+    },
+    {
+     "done": false,
+     "text": "按本机 GPT 规划分区"
+    },
+    {
+     "done": false,
+     "text": "真机：UEFI 菜单"
+    },
+    {
+     "done": false,
+     "text": "真机：DarwinBoot 交接到内核"
+    },
+    {
+     "done": false,
+     "text": "真机：launchd"
+    }
+   ]
+  },
+  {
+   "title": "进入桌面",
+   "tasks": [
+    {
+     "done": false,
+     "text": "解决守护进程循环崩溃（参考移植记录的问题在 containermanagerd、mobileactivationd）"
+    },
+    {
+     "done": false,
+     "text": "显示首帧"
+    },
+    {
+     "done": false,
+     "text": "主屏幕"
+    }
+   ]
+  },
+  {
+   "title": "外设",
+   "tasks": [
+    {
+     "done": false,
+     "text": "触摸（Novatek）"
+    },
+    {
+     "done": false,
+     "text": "背光（NT36523 LCD）"
+    },
+    {
+     "done": false,
+     "text": "GPU 加速（Adreno 650）"
+    },
+    {
+     "done": false,
+     "text": "Wi‑Fi / 蓝牙（QCA6390）"
+    },
+    {
+     "done": false,
+     "text": "声音、电池、USB、S Pen"
+    }
+   ]
+  }
+ ],
+ "issues": [
+  [
+   "没找到 S7 系列用 fastboot boot 免写盘启动的成功记录",
+   "每次测试可能都要写分区，必须先有可靠的恢复手段"
+  ],
+  [
+   "参考移植的作者于 2026-12-18 恢复了原 boot 镜像",
+   "剩余的启动问题没有现成答案"
+  ],
+  [
+   "boot 分区只有 68 MiB，放不下完整镜像",
+   "需要单独的 ESP 分区存放内核和 payload"
+  ],
+  [
+   "本机 DRAM 顶端为 0x280000000，参考 T870 移植为 0x200000000",
+   "内存配置要按本机修改，并对照 S7+ 移植"
+  ],
+  [
+   "userdata 占满剩余空间",
+   "数据可以清空（2026-12-29 确认），计划重建 userdata；动手前先完成备份和恢复演练"
+  ]
+ ],
+ "log": [
+  "2026-12-29：完成调研，确定目标，建立仓库。",
+  "2026-12-29：连接平板，完成只读探查；没有写入平板。",
+  "2026-12-29：确认 userdata 可以清空；自己平板的资料移到 t870/，与参考资料分开；备份关键分区并提取固件。仍没有写入平板。",
+  "2026-12-29：关键分区备份已在 D 盘另存一份；新增项目总览页面。"
+ ],
+ "specs": [
+  [
+   "型号 / 代号",
+   "SM‑T870 / gts7lwifi，板级 revision 7"
+  ],
+  [
+   "SoC",
+   "SM8250（soc_id 356，rev 2.1），4×A55 1.80 GHz + 3×A77 2.42 GHz + 1×A77 3.09 GHz"
+  ],
+  [
+   "GPU",
+   "Adreno 650v3"
+  ],
+  [
+   "内存",
+   "8 GB"
+  ],
+  [
+   "存储",
+   "三星 KLUEG8UHDB-C2D1，256 GB UFS，逻辑扇区 4096 字节"
+  ],
+  [
+   "屏幕",
+   "ss_dsi_panel_NT36523_PPA957DB1_WQXGA，lcd_id 07F241，1600×2560，命令模式，48/60/96/120 Hz"
+  ],
+  [
+   "CPU 特性",
+   "无 PAC（Features 中没有 paca/pacg），因此使用 arm64 的 iPadOS 17"
+  ]
+ ],
+ "software": [
+  [
+   "Bootloader",
+   "T870XXS8DXH1，已解锁（内核命令行 verifiedbootstate=orange）"
+  ],
+  [
+   "Knox",
+   "已熔断（warranty_bit=1）"
+  ],
+  [
+   "系统",
+   "基于 Tab S9+（X810XXS6EZI2）的移植 ROM，MinsOS 1.2.3，Android 16"
+  ],
+  [
+   "vendor",
+   "T870XXS8DXH1"
+  ],
+  [
+   "内核",
+   "4.19.325‑Paradigm，4 KiB 页"
+  ],
+  [
+   "Root",
+   "KernelSU Next，adb shell 可用 su"
+  ],
+  [
+   "Recovery",
+   "TWRP（twrp_gts7lwifi-eng，基于 Android 12，2026‑10‑10 构建）；从镜像识别，尚未实际进入"
+  ],
+  [
+   "boot 镜像",
+   "header v2，page 4096，内核与 ramdisk 均在其中"
+  ]
+ ],
+ "memory": [
+  [
+   2147483648,
+   1001390080,
+   3148873728
+  ],
+  [
+   3221225472,
+   3221225472,
+   6442450944
+  ],
+  [
+   6442450944,
+   4294967296,
+   10737418240
+  ]
+ ],
+ "refTop": 8589934592,
+ "parts": [
+  [
+   "dtbo",
+   102163,
+   2560
+  ],
+  [
+   "boot",
+   104723,
+   17408
+  ],
+  [
+   "recovery",
+   122131,
+   21213
+  ],
+  [
+   "super",
+   159744,
+   2483200
+  ],
+  [
+   "cache",
+   2983424,
+   153600
+  ],
+  [
+   "userdata",
+   3166720,
+   59292155
+  ]
+ ],
+ "files": [
+  {
+   "dir": "t870",
+   "path": "device-tree/live.dtb",
+   "status": "verified",
+   "size": 760564,
+   "note": "运行中的设备树（/sys/firmware/fdt），已由 bootloader 修改，可能含设备标识，不要公开"
+  },
+  {
+   "dir": "t870",
+   "path": "backup/gpt-primary-sda.bin",
+   "status": "verified",
+   "size": 24576,
+   "note": "sda 主 GPT（前 24 KiB）"
+  },
+  {
+   "dir": "t870",
+   "path": "backup/gpt-backup-sda.bin",
+   "status": "verified",
+   "size": 20480,
+   "note": "sda 备份 GPT（最后 20 KiB）"
+  },
+  {
+   "dir": "t870",
+   "path": "backup/partitions/",
+   "status": "verified",
+   "size": null,
+   "note": "31 个 sda 分区和 sdb、sdc、sdd 整盘，校验值在本机 backup/SHA256SUMS；不含 userdata、cache"
+  },
+  {
+   "dir": "t870",
+   "path": "backup/partitions/super.img",
+   "status": "missing",
+   "size": null,
+   "note": "Android 系统分区"
+  },
+  {
+   "dir": "t870",
+   "path": "backup/partitions/prism.img",
+   "status": "missing",
+   "size": null,
+   "note": "三星 prism 分区"
+  },
+  {
+   "dir": "t870",
+   "path": "firmware/gpu/a650_gmu.bin",
+   "status": "verified",
+   "size": null,
+   "note": "/vendor/firmware/a650_gmu.bin"
+  },
+  {
+   "dir": "t870",
+   "path": "firmware/gpu/a650_sqe.fw",
+   "status": "verified",
+   "size": null,
+   "note": "/vendor/firmware/a650_sqe.fw"
+  },
+  {
+   "dir": "t870",
+   "path": "firmware/gpu/a650_zap.mdt",
+   "status": "verified",
+   "size": null,
+   "note": "/vendor/firmware_mnt/image/a650_zap.mdt"
+  },
+  {
+   "dir": "t870",
+   "path": "firmware/gpu/a650_zap.b00",
+   "status": "verified",
+   "size": null,
+   "note": "/vendor/firmware_mnt/image/a650_zap.b00"
+  },
+  {
+   "dir": "t870",
+   "path": "firmware/gpu/a650_zap.b01",
+   "status": "verified",
+   "size": null,
+   "note": "/vendor/firmware_mnt/image/a650_zap.b01"
+  },
+  {
+   "dir": "t870",
+   "path": "firmware/gpu/a650_zap.b02",
+   "status": "verified",
+   "size": null,
+   "note": "/vendor/firmware_mnt/image/a650_zap.b02"
+  },
+  {
+   "dir": "t870",
+   "path": "firmware/wifi/qca6390/amss20.bin",
+   "status": "verified",
+   "size": null,
+   "note": "/vendor/firmware/qca6390/amss20.bin"
+  },
+  {
+   "dir": "t870",
+   "path": "firmware/wifi/qca6390/m3.bin",
+   "status": "verified",
+   "size": null,
+   "note": "/vendor/firmware/qca6390/m3.bin"
+  },
+  {
+   "dir": "t870",
+   "path": "firmware/wifi/qca6390/bdwlan.elf",
+   "status": "verified",
+   "size": null,
+   "note": "/vendor/firmware/qca6390/bdwlan.elf"
+  },
+  {
+   "dir": "t870",
+   "path": "firmware/wifi/qca6390/bdwlan.elf1",
+   "status": "verified",
+   "size": null,
+   "note": "/vendor/firmware/qca6390/bdwlan.elf1"
+  },
+  {
+   "dir": "t870",
+   "path": "firmware/wifi/qca6390/bdwlan.elf2",
+   "status": "verified",
+   "size": null,
+   "note": "/vendor/firmware/qca6390/bdwlan.elf2"
+  },
+  {
+   "dir": "t870",
+   "path": "firmware/wifi/qca6390/regdb.bin",
+   "status": "verified",
+   "size": null,
+   "note": "/vendor/firmware/qca6390/regdb.bin"
+  },
+  {
+   "dir": "t870",
+   "path": "firmware/adsp/",
+   "status": "verified",
+   "size": null,
+   "note": "ADSP 固件分段（adsp.mdt 与 adsp.bNN），已与平板逐个比对"
+  },
+  {
+   "dir": "t870",
+   "path": "firmware/slpi/",
+   "status": "verified",
+   "size": null,
+   "note": "SLPI 固件分段（slpi.mdt 与 slpi.bNN），已与平板逐个比对"
+  },
+  {
+   "dir": "t870",
+   "path": "firmware/adsp/adsp.mbn",
+   "status": "missing",
+   "size": null,
+   "note": "由上述分段用参考移植的 scripts/squash-mdt.py 合成"
+  },
+  {
+   "dir": "t870",
+   "path": "firmware/bt/htbtfw20.tlv",
+   "status": "verified",
+   "size": null,
+   "note": "QCA6390 蓝牙固件"
+  },
+  {
+   "dir": "t870",
+   "path": "firmware/bt/htnv20.bin",
+   "status": "verified",
+   "size": null,
+   "note": "QCA6390 蓝牙固件"
+  },
+  {
+   "dir": "third-party",
+   "path": "ipsw/iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw",
+   "status": "missing",
+   "size": 6835124840,
+   "note": "iPadOS 17.7.11（21H461），iPad7,1"
+  },
+  {
+   "dir": "third-party",
+   "path": "ipsw/kernelcache.decompressed",
+   "status": "missing",
+   "size": null,
+   "note": "从上述 IPSW 提取并解压的 kernelcache"
+  },
+  {
+   "dir": "third-party",
+   "path": "stock/",
+   "status": "missing",
+   "size": null,
+   "note": "三星原厂固件包，版本待体检后确定"
+  }
+ ],
+ "docs": [
+  {
+   "id": "readme",
+   "path": "README.md",
+   "title": "项目说明",
+   "md": "# T870-iPadOS\n\n在三星 Galaxy Tab S7 Wi‑Fi（SM‑T870，`gts7lwifi`，骁龙 865+ / SM8250）上移植 iPadOS 17.7.11，基于 [UniXNU](https://github.com/UniXNU/UniXNU)。\n\n> **当前状态：准备阶段。** 已完成平板的只读探查；还没有编译过，也没有写入过平板。进度见 [PROGRESS.md](PROGRESS.md)。\n\n## 目标\n\n| 项目 | 选择 | 原因 |\n|---|---|---|\n| 系统 | iPadOS 17.7.11（21H461） | 属于 arm64；SM8250 没有硬件 PAC，不满足 iPadOS 27 / macOS 27 的 arm64e 要求 |\n| 系统来源 | iPad Pro 12.9 英寸第二代（iPad7,1）的 IPSW | UniXNU 的 `ipados-17.7.11-21H461` 配置使用它 |\n| 起点 | `randwardatake/unixnu-gts7lwifi` | 同型号，作者记录已启动到 launchd，未进入桌面 |\n| 驱动参考 | `rui12366B/UniXNU-gts7xlwifi` | 同 SoC 的 S7+（SM‑T970），作者记录桌面、触摸、Wi‑Fi、声音可用 |\n\n## 目录\n\n| 路径 | 内容 |\n|---|---|\n| [`ref/`](ref/README.md) | 他人的参考资料：参考仓库的固定版本、硬件笔记 |\n| [`third-party/`](third-party/README.md) | IPSW、原厂固件包等第三方文件。文件只留在本机，仓库里只有[清单](third-party/MANIFEST.toml) |\n| [`t870/`](t870/README.md) | 自己平板的实测数据、备份、固件和移植过程 |\n| [`src/`](src/README.md) | 开发过程中的代码 |\n| [`PROGRESS.md`](PROGRESS.md) | 开发计划与完成情况 |\n\n## 构建环境\n\n使用 Linux 或 WSL2。UniXNU 不支持在 Windows 上直接构建；用 WSL2 时，源码要放在 WSL 自己的文件系统里（如 `~/unixnu/`），不要放在 `/mnt/c/`。\n\n## 安全规则\n\n1. 写入平板之前，先备份 GPT、boot、recovery、EFS、persist 等分区，并实际演练一次恢复。\n2. 别人仓库里的分区号和 LBA 不能直接用，必须以自己平板的 GPT 为准。\n3. 每次写入分区后回读并比对 SHA‑256。\n4. 解锁 Bootloader 会清空数据，并永久触发 Knox 熔断。\n\n## 版权\n\n本仓库不包含 Apple、Qualcomm 或 Samsung 的二进制文件，需自行从官方 IPSW 和自己的平板获取。这是个人研究项目，与上述公司无关。\n"
+  },
+  {
+   "id": "progress",
+   "path": "PROGRESS.md",
+   "title": "计划与完成情况",
+   "md": "# 开发计划与完成情况\n\n更新日期：2026-12-29\n\n状态：`[x]` 完成，`[ ]` 未完成。只有在本项目中实际做过并看到结果的才算完成；其他作者的结果不算。\n\n## 0. 准备\n\n- [x] 调研 UniXNU 及 SM8250 相关移植\n- [x] 确定首个目标为 iPadOS 17.7.11（21H461）\n- [x] 建立仓库结构和第三方文件清单\n- [x] 确认设备：SM‑T870，8 GB / 256 GB，已解锁，已 root\n\n## 1. 设备体检与备份\n\n- [x] 只读探查并记录 GPT、内存布局、屏幕与触摸型号、固件版本（见 [t870/hardware.md](t870/hardware.md)）\n- [x] 保存主 GPT 到本机\n- [x] 从镜像识别 Recovery：TWRP\n- [ ] 进入 TWRP，确认 root adb 可用\n- [x] 备份两份 GPT、boot、recovery、EFS、persist 及 bootloader 所在 LUN，并与平板比对 SHA‑256\n- [x] 把上述备份复制到 D 盘并校验\n- [ ] 备份 super、prism，并复制到 D 盘\n- [ ] 准备对应版本的原厂固件\n- [ ] 演练一次恢复\n\n## 2. 构建环境与输入\n\n- [ ] 在 WSL2 中安装 UniXNU 的 Linux 工具链\n- [ ] 下载 IPSW 并校验 SHA‑256\n- [x] 从本机平板提取 GPU、Wi‑Fi、蓝牙、ADSP、SLPI 固件并比对\n- [x] 导出本机平板运行中的设备树\n\n## 3. 复现已有 T870 构建\n\n- [ ] 构建 UEFI（Mu‑Silicium，`gts7lwifi`）\n- [ ] 构建 iPadOS 17.7.11 内核与 payload\n- [ ] 按本机 GPT 规划分区\n- [ ] 真机：UEFI 菜单\n- [ ] 真机：DarwinBoot 交接到内核\n- [ ] 真机：launchd\n\n## 4. 进入桌面\n\n- [ ] 解决守护进程循环崩溃（参考移植记录的问题在 `containermanagerd`、`mobileactivationd`）\n- [ ] 显示首帧\n- [ ] 主屏幕\n\n## 5. 外设\n\n- [ ] 触摸（Novatek）\n- [ ] 背光（NT36523 LCD）\n- [ ] GPU 加速（Adreno 650）\n- [ ] Wi‑Fi / 蓝牙（QCA6390）\n- [ ] 声音、电池、USB、S Pen\n\n## 待解决问题\n\n| 问题 | 影响 |\n|---|---|\n| 没找到 S7 系列用 `fastboot boot` 免写盘启动的成功记录 | 每次测试可能都要写分区，必须先有可靠的恢复手段 |\n| 参考移植的作者于 2026-12-18 恢复了原 boot 镜像 | 剩余的启动问题没有现成答案 |\n| boot 分区只有 68 MiB，放不下完整镜像 | 需要单独的 ESP 分区存放内核和 payload |\n| 本机 DRAM 顶端为 `0x280000000`，参考 T870 移植为 `0x200000000` | 内存配置要按本机修改，并对照 S7+ 移植 |\n| `userdata` 占满剩余空间 | 数据可以清空（2026-12-29 确认），计划重建 `userdata`；动手前先完成备份和恢复演练 |\n\n## 记录\n\n- **2026-12-29**：完成调研，确定目标，建立仓库。\n- **2026-12-29**：连接平板，完成只读探查；没有写入平板。\n- **2026-12-29**：确认 `userdata` 可以清空；自己平板的资料移到 `t870/`，与参考资料分开；备份关键分区并提取固件。仍没有写入平板。\n- **2026-12-29**：关键分区备份已在 D 盘另存一份；新增项目总览页面。\n"
+  },
+  {
+   "id": "hardware",
+   "path": "t870/hardware.md",
+   "title": "本机硬件实测",
+   "md": "# 本机硬件实测\n\n除标明“参考”的内容外，均为 **2026-12-29 在自己的平板上只读实测**（adb + root）。序列号等唯一标识不记录。\n\n## 设备\n\n| 项目 | 实测值 |\n|---|---|\n| 型号 / 代号 | SM‑T870 / `gts7lwifi`，板级 revision 7 |\n| SoC | SM8250（`soc_id` 356，rev 2.1），4×A55 1.80 GHz + 3×A77 2.42 GHz + 1×A77 3.09 GHz |\n| GPU | Adreno 650v3 |\n| 内存 | 8 GB |\n| 存储 | 三星 `KLUEG8UHDB-C2D1`，256 GB UFS，逻辑扇区 4096 字节 |\n| 屏幕 | `ss_dsi_panel_NT36523_PPA957DB1_WQXGA`，lcd_id `07F241`，1600×2560，命令模式，48/60/96/120 Hz |\n| CPU 特性 | 无 PAC（`Features` 中没有 `paca`/`pacg`），因此使用 arm64 的 iPadOS 17 |\n\n## 软件状态\n\n| 项目 | 实测值 |\n|---|---|\n| Bootloader | `T870XXS8DXH1`，**已解锁**（内核命令行 `verifiedbootstate=orange`） |\n| Knox | 已熔断（`warranty_bit=1`） |\n| 系统 | 基于 Tab S9+（`X810XXS6EZI2`）的移植 ROM，MinsOS 1.2.3，Android 16 |\n| vendor | `T870XXS8DXH1` |\n| 内核 | 4.19.325‑Paradigm，4 KiB 页 |\n| Root | KernelSU Next，adb shell 可用 `su` |\n| Recovery | TWRP（`twrp_gts7lwifi-eng`，基于 Android 12，2026‑10‑10 构建）；从镜像识别，尚未实际进入 |\n| boot 镜像 | header v2，page 4096，内核与 ramdisk 均在其中 |\n\n`getprop` 会显示型号 SM‑X810、Bootloader 已锁定、Knox 未熔断。型号来自移植 ROM，后两项与内核命令行不符。**以 `/proc/cmdline` 为准。**\n\n## I2C 外设\n\n| 总线‑地址 | 芯片 | 用途 |\n|---|---|---|\n| 4‑0062 | NVT `nvt-ts`（NT36523） | 触摸 |\n| 10‑0056 | Wacom `w90xx` | S Pen |\n| 7‑0040 至 0043 | CS35L41 ×4 | 扬声器功放 |\n| 2‑0066 | MAX77705 | 充电与电量计 |\n| 2‑0057 | PCA9468 | 直充 |\n| 5‑0029 | ISL98608 | 显示供电 |\n| 6‑002a | `stm32_pogo` | 键盘触点 |\n| 8‑0028 | PS5169 | USB‑C redriver |\n\n总线号是 Linux 编号，不等于 QUP SE 编号。Wi‑Fi / 蓝牙为 QCA6390（由固件目录判断）。\n\n## 内存\n\n设备树 `/memory` 的三段：\n\n| 起始 | 长度 | 结束 |\n|---|---|---|\n| `0x80000000` | `0x3bb00000` | `0xbbb00000` |\n| `0xc0000000` | `0xc0000000` | `0x180000000` |\n| `0x180000000` | `0x100000000` | `0x280000000` |\n\n**与参考 T870 移植不同，不能直接用它的内存配置：**\n\n| 项目 | 本机 | 参考 T870 移植 | 参考 S7+ 移植 |\n|---|---|---|---|\n| DRAM 顶端 | `0x280000000` | `0x200000000` | `0x280000000` |\n| 第一段长度 | `0x3bb00000` | `0x3cc00000` | 未比较 |\n\n主要保留区：\n\n| 区域 | 起始 |\n|---|---|\n| hyp | `0x80000000` |\n| cont_splash（framebuffer） | `0x9c000000` |\n| ramoops | `0x9fa00000` |\n| hdm | `0x9fb00000` |\n| tima | `0xb0100000` |\n| rkp | `0xb0200000` |\n\n参考移植的 UEFI FD 位于 `0x9fc00000`，长 `0x300000`；是否适用于本机仍需验证。\n\n## 分区（`sda`，4096 字节块）\n\n| 分区 | 名称 | 起始块 | 块数 | 大小 |\n|---|---|---|---|---|\n| sda21 | dtbo | 102163 | 2560 | 10 MiB |\n| sda22 | boot | 104723 | 17408 | 68 MiB |\n| sda23 | recovery | 122131 | 21213 | 82 MiB |\n| sda28 | super | 159744 | 2483200 | 9.5 GiB |\n| sda31 | cache | 2983424 | 153600 | 600 MiB |\n| sda35 | userdata | 3166720 | 59292155 | 226 GiB |\n\n- 没有 A/B 槽位。\n- `userdata` 是最后一个分区，已占满磁盘，没有空闲空间。\n- `userdata` 为 F2FS，启用文件级加密，已用 43 GiB，剩余约 184 GiB。\n- 要放 iPadOS，必须缩小或重建 `userdata`。参考移植的 `sda36` 至 `sda38` 在本机不存在。\n\n## 固件与参考移植的比较\n\n| 固件 | 结果 |\n|---|---|\n| GPU：GMU、SQE、ZAP（6 个文件） | 全部一致 |\n| Wi‑Fi：`m3.bin` | 一致 |\n| Wi‑Fi：`amss20.bin`、`bdwlan.*`、`regdb.bin` | 不同，应使用本机文件 |\n| ADSP | 未比较；参考值对应合成后的 `adsp.mbn`，本机尚未合成 |\n\n## 按键（参考：LineageOS）\n\n- 下载模式：插着 USB，按住音量上 + 音量下 + 电源。\n- Recovery：关机后按住音量上 + 电源。\n\n## 参考来源\n\n- [LineageOS wiki 数据](https://github.com/LineageOS/lineage_wiki/blob/main/_data/devices/gts7lwifi.yml)\n- [T870 移植](https://github.com/randwardatake/unixnu-gts7lwifi)\n- [S7+ 移植](https://github.com/rui12366B/UniXNU-gts7xlwifi)\n"
+  },
+  {
+   "id": "t870",
+   "path": "t870/README.md",
+   "title": "本机资料目录",
+   "md": "# t870\n\n自己这台 SM‑T870 的设备资料与移植过程，不放他人资料。\n\n| 路径 | 内容 | 提交 |\n|---|---|---|\n| [`hardware.md`](hardware.md) | 硬件、内存、分区实测 | 是 |\n| [`MANIFEST.toml`](MANIFEST.toml) | 下列本机文件的清单 | 是 |\n| `backup/` | GPT 与分区备份 | 否 |\n| `firmware/` | 从平板提取的固件 | 否 |\n| `device-tree/` | 从平板导出的设备树 | 否 |\n| `logs/` | 启动与调试日志，可能含设备标识 | 否 |\n\n`backup/` 含 EFS 等设备唯一数据，丢失后可能无法重新获得。请在另一块磁盘再存一份，不要上传。\n\n他人资料在 [`ref/`](../ref/README.md)，代码在 [`src/`](../src/README.md)。\n"
+  },
+  {
+   "id": "ref",
+   "path": "ref/README.md",
+   "title": "参考仓库索引",
+   "md": "# 参考资料\n\n这里放笔记和索引，不复制他人仓库。下表的提交是 2026-12-29 调研时查看的版本。\n\n## 参考仓库\n\n| 仓库 | 提交 | 用途 |\n|---|---|---|\n| [UniXNU/UniXNU](https://github.com/UniXNU/UniXNU) | [`8d507acef18c`](https://github.com/UniXNU/UniXNU/tree/8d507acef18c003e276199af3a72edecf27fa881) | 上游框架、构建工具和文档 |\n| [randwardatake/unixnu-gts7lwifi](https://github.com/randwardatake/unixnu-gts7lwifi) | [`d7859eb3cf50`](https://github.com/randwardatake/unixnu-gts7lwifi/tree/d7859eb3cf5030291e1bfcde6f9e34cae4f05825) | T870 设备仓库，主要起点；启动记录在 `docs/STATUS.md` |\n| [randwardatake/mu-silicium-gts7lwifi](https://github.com/randwardatake/mu-silicium-gts7lwifi) | [`a6cec4956148`](https://github.com/randwardatake/mu-silicium-gts7lwifi/tree/a6cec495614864373ddb1acbb0996026af1b447e) | T870 的 Mu‑Silicium UEFI 改动 |\n| [vdgithubgo/firmware-gts7lwifi](https://github.com/vdgithubgo/firmware-gts7lwifi) | [`a547bb0c88e2`](https://github.com/vdgithubgo/firmware-gts7lwifi/tree/a547bb0c88e228cf13758797511da7d223fedf52) | T870 的另一套 UEFI（edk2‑msm），未经真机验证；内存映射和按键资料可参考 |\n| [rui12366B/UniXNU-gts7xlwifi](https://github.com/rui12366B/UniXNU-gts7xlwifi) | [`c7e2944c1512`](https://github.com/rui12366B/UniXNU-gts7xlwifi/tree/c7e2944c15122790c0bf8bcef392e2e7f3686793) | S7+（SM‑T970）设备仓库，驱动最完整 |\n| [llywll/unixnu-gts7xlwifi](https://github.com/llywll/unixnu-gts7xlwifi) | [`c1e252e36f6d`](https://github.com/llywll/unixnu-gts7xlwifi/tree/c1e252e36f6d102d975cd322f70e6a3ae5a3b168) | S7+ 移植，含 Windows/WSL 构建记录 |\n| [AKhilRaghav0/UniXNU-gts7xlwifi-ipados27](https://github.com/AKhilRaghav0/UniXNU-gts7xlwifi-ipados27) | [`52f6ddf30875`](https://github.com/AKhilRaghav0/UniXNU-gts7xlwifi-ipados27/tree/52f6ddf308757c19e5ef782fb1bfa8db10b8f19a) | S7+ 的 iPadOS 27 实验，已暂停 |\n| [7HE-W0R1D/UniXNU-pipa-macos27](https://github.com/7HE-W0R1D/UniXNU-pipa-macos27) | [`de805df2780d`](https://github.com/7HE-W0R1D/UniXNU-pipa-macos27/tree/de805df2780dd0924fc9b055582ff31e22623b6a) | 小米平板 6 的 macOS 27.3，后续做 macOS 时参考 |\n\nSM8250 公共层使用 [FFT-infra/UniXNU-sm8250-common](https://github.com/FFT-infra/UniXNU-sm8250-common) 的 `166235ec2480ff0992627b7aafa15c65ce6b4efa`，由 T870 设备仓库的 `feeds.toml` 固定。\n\n## UniXNU 文档\n\n- [构建环境](https://unixnu.com/zh/guide/requirements)\n- [移植步骤](https://unixnu.com/zh/porting/steps)\n- [UEFI 固件](https://unixnu.com/zh/porting/uefi-firmware)\n- [启动验证顺序](https://unixnu.com/zh/porting/bring-up)\n- [日志抓取](https://unixnu.com/zh/porting/log-capture)\n\n## 笔记\n\n- [T870 硬件与启动资料](t870-hardware.md)\n"
+  },
+  {
+   "id": "ref-t870",
+   "path": "ref/t870-hardware.md",
+   "title": "他人的 T870 资料",
+   "md": "# T870 硬件与启动资料\n\n以下全部来自他人资料。自己平板的实测值见 [`t870/hardware.md`](../t870/hardware.md)，两者不同时以实测为准。\n\n## 硬件\n\n| 项目 | 值 | 来源 |\n|---|---|---|\n| 型号 / 代号 | SM‑T870 / `gts7lwifi` | LineageOS |\n| SoC | SM8250‑AB（骁龙 865+），Adreno 650 | LineageOS |\n| 内存 / 存储 | 6 或 8 GB / 128、256、512 GB | LineageOS |\n| 屏幕 | 11 英寸 LCD，1600×2560，面板 IC 为 NT36523 | LineageOS、T870 移植 |\n| 触摸 | Novatek，QUP SE5 I2C | T870 移植 |\n| Wi‑Fi / 蓝牙 | QCA6390 | T870 移植 |\n\n## 与 S7+（SM‑T970）的主要差异\n\n| 项目 | T870 | T970 |\n|---|---|---|\n| 面板 | NT36523 LCD | S6TUUM3 双 DSI |\n| 触摸 | Novatek | STM fts1ba90a |\n\n## 内存与 UEFI（T870 移植作者的配置）\n\n| 项目 | 值 |\n|---|---|\n| DRAM bank | `0x80000000 + 0x3cc00000`，`0xc0000000 + 0x140000000` |\n| framebuffer | `0x9c000000`，保留区长 `0x2300000` |\n| UEFI FD | `0x9fc00000`，长 `0x300000` |\n\n## 分区（T870 移植作者重新分区后的布局）\n\n**不能照抄。** 分区号和 LBA 随存储容量和分区方式变化。\n\n| 分区 | 用途 |\n|---|---|\n| `sda22` | boot，68 MiB |\n| `sda35` | Android userdata（缩小后） |\n| `sda36` | ESP，512 MiB，存放内核与 payload |\n| `sda37` | 32 GiB，iPadOS 系统与数据 |\n| `sda38` | 512 MiB，持久启动日志 |\n\n## 按键（LineageOS）\n\n- 下载模式：插着 USB，按住音量上 + 音量下 + 电源。\n- Recovery：关机后按住音量上 + 电源。\n\n## 来源\n\n- [LineageOS wiki 数据](https://github.com/LineageOS/lineage_wiki/blob/main/_data/devices/gts7lwifi.yml)\n- [T870 移植](https://github.com/randwardatake/unixnu-gts7lwifi)\n- [S7+ 移植](https://github.com/rui12366B/UniXNU-gts7xlwifi)\n"
+  },
+  {
+   "id": "third-party",
+   "path": "third-party/README.md",
+   "title": "第三方文件说明",
+   "md": "# third-party\n\n存放与具体设备无关的第三方系统文件。这些文件体积大或受版权保护，**只留在本机**；Git 只跟踪本说明和 [`MANIFEST.toml`](MANIFEST.toml)。\n\n| 目录 | 内容 | 获取方式 |\n|---|---|---|\n| `ipsw/` | iPadOS IPSW 及提取物 | Apple 官方服务器 |\n| `stock/` | 三星原厂固件包 | 与自己平板的地区和版本对应 |\n\n从自己平板提取的固件、设备树和备份放在 [`t870/`](../t870/README.md)。添加文件后，更新清单中的 `status` 和 `sha256`。\n"
+  },
+  {
+   "id": "src",
+   "path": "src/README.md",
+   "title": "代码目录说明",
+   "md": "# src\n\n开发过程中的代码。\n\n| 目录 | 内容 |\n|---|---|\n| [`dashboard/`](dashboard/) | 项目总览页面。更新文档后运行 `python src/dashboard/build.py` 重新生成 `data.json`，再更新 [Artifact](https://claude.ai/artifact/LxiAaY5RDEdSB3KYXPS2K1) |\n\n- 上游 UniXNU 及其子模块不复制到这里，版本固定在 [`ref/README.md`](../ref/README.md)。\n- 从其他仓库改编的文件，保留原许可证和版权声明，并注明来源提交。\n"
+  }
+ ]
+}
