@@ -10,8 +10,9 @@ PAD_SSH=${PAD_SSH:-t870-win}
 PAD=${PAD:-auto}
 # 远程命令：启动 adb，报告就绪，然后等到管道关闭
 if [ "$PAD_SSH" = t870-win ]; then
-  adb_port=5038 # 这台电脑把 adb 服务设在 5038，沿用它，避免两个服务争抢平板
-  remote="set ANDROID_ADB_SERVER_PORT=$adb_port&& adb start-server >nul 2>&1 & echo ready& findstr x >nul"
+  # 这台电脑的环境变量指定 5038，但常驻的 adb 服务在 5037。Windows 上只有一个服务能占用平板，所以明确用 5037
+  adb_port=5037
+  remote="adb -P $adb_port start-server >nul 2>&1 & echo ready& findstr x >nul"
 else
   adb_port=5037
   remote="/opt/homebrew/bin/adb start-server >/dev/null 2>&1; echo ready; exec cat >/dev/null"
