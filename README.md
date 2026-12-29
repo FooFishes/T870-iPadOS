@@ -2,7 +2,7 @@
 
 在三星 Galaxy Tab S7 Wi‑Fi（SM‑T870，`gts7lwifi`，骁龙 865+ / SM8250）上移植 iPadOS 17.7.11，基于 [UniXNU](https://github.com/UniXNU/UniXNU)。
 
-> **当前状态：iPadOS 17.7.11 已能在平板上从闪存启动，显示锁屏和壁纸。** 还没有触摸，进不了主屏幕。各项功能见[功能对照表](FEATURES.md)，毛病见[已知问题](KNOWN_ISSUES.md)，进度见 [PROGRESS.md](PROGRESS.md)。
+> **当前状态：iPadOS 17.7.11 已能在平板上从闪存启动，用触摸解锁进入主屏幕并打开应用。** 画面还由 CPU 绘制，应用加载很慢，正在做 GPU 支持。各项功能见[功能对照表](FEATURES.md)，毛病见[已知问题](KNOWN_ISSUES.md)，进度见 [PROGRESS.md](PROGRESS.md)。
 
 ## 目标
 
