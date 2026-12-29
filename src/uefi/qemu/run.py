@@ -25,7 +25,7 @@ from pathlib import Path
 KERNEL, RAM_TOP = 0xA0080000, 0xB0000000
 SCREEN, WIDTH, HEIGHT = 0x9C000000, 1600, 2560
 CONSOLE, CONSOLE_SIZE = 0x9FA40000, 0x40000
-XNU, XNU_SIZE = 0xC0000000, 0x38000000
+XNU, XNU_SIZE = 0x110000000, 0x38000000   # 内核窗口的开头，内核和日志缓冲区在这里
 
 
 def split(image):
@@ -38,15 +38,17 @@ def split(image):
     return shim, d.unused_data, b[start : start + ramdisk]
 
 
-def write_png(path, raw):
+def write_png(path, raw, step=1):
+    """step 大于 1 时每隔 step 个像素取一个，得到缩小的图。"""
+    width, height = WIDTH // step, HEIGHT // step
     rows = bytearray()
-    for y in range(HEIGHT):
-        line = raw[y * WIDTH * 4 : (y + 1) * WIDTH * 4]
-        rgb = bytearray(WIDTH * 3)
-        rgb[0::3], rgb[1::3], rgb[2::3] = line[2::4], line[1::4], line[0::4]
+    for y in range(height):
+        line = raw[y * step * WIDTH * 4 : (y * step + 1) * WIDTH * 4]
+        rgb = bytearray(width * 3)
+        rgb[0::3], rgb[1::3], rgb[2::3] = line[2 :: 4 * step], line[1 :: 4 * step], line[0 :: 4 * step]
         rows += b"\0" + rgb
     chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
-    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", WIDTH, HEIGHT, 8, 2, 0, 0, 0))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
                      + chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + chunk(b"IEND", b""))
 
 
@@ -142,6 +144,19 @@ def backtrace(monitor, frame, cpu=0):
     return result
 
 
+def save_console(monitor, out):
+    """取出 ramoops 里的日志，写到 console.log。"""
+    monitor.call("pmemsave", val=CONSOLE, size=CONSOLE_SIZE, filename=str(out / "console.raw"))
+    raw = (out / "console.raw").read_bytes()
+    signature, start, size = struct.unpack_from("<III", raw)
+    if signature != 0x43474244:
+        return 0
+    data = raw[12:]
+    log = data[:size] if size < len(data) else data[start:] + data[:start]
+    (out / "console.log").write_bytes(log)
+    return len(log)
+
+
 def kernel_log(monitor, out):
     """取出内核的消息缓冲区（bsd/sys/msgbuf.h 的 struct msgbuf）。"""
     memory = (out / "xnu.raw").read_bytes()
@@ -229,6 +244,7 @@ def main():
     p.add_argument("--ufs", type=Path, action="append", default=[], help="作为 UFS 逻辑单元接入的磁盘镜像，可多次给出")
     p.add_argument("--overlay", action="store_true", help="第一个磁盘的写入放进 lu0.qcow2，不改动原镜像，结束后检查只写过 ipados-data")
     p.add_argument("--profile", action="store_true", help="每半秒记录一次各 CPU 的调用栈，写到 stacks.txt；需要 --kernel")
+    p.add_argument("--shots", type=int, default=0, help="每隔这么多秒更新一次 console.log，并保存一张缩小的屏幕画面 shot-<秒>.png（画面没变时不保存）")
     a = p.parse_args()
     symbols = kernel_symbols(a.kernel) if a.kernel else []
     trap = next(((v, symbols[i + 1][0]) for i, (v, n) in enumerate(symbols) if n == "_handle_debugger_trap"), (0, 0))
@@ -253,13 +269,13 @@ def main():
     sock = out / "qmp.sock"
     sock.unlink(missing_ok=True)
     load = lambda f, addr: ["-device", f"loader,file={out / f},addr={addr:#x},force-raw=on"]
-    qemu = subprocess.Popen(["qemu-system-aarch64", "-M", "virt,gic-version=3,virtualization=on", "-cpu", "cortex-a76", "-smp", "8", "-m", "8G",
+    qemu = subprocess.Popen(["qemu-system-aarch64", "-M", "virt,gic-version=3,virtualization=on", "-cpu", "cortex-a76", "-smp", "8", "-m", "9G",
                              "-nic", "none", "-display", "none", "-serial", "none", "-monitor", "none", "-no-reboot", "-no-shutdown", "-qmp", f"unix:{sock},server=on,wait=off",
                              "-d", "int,guest_errors,unimp", "-D", str(out / "qemu.log"),
                              *load("kernel.bin", KERNEL), *load("abl.dtb", device_tree), *load("ramdisk.bin", initrd),
                              "-device", f"loader,file={out / 'abl.elf'},cpu-num=0",
                              *(["-device", "ufs,id=ufs0,serial=test,addr=5"] if a.ufs else []),
-                             *(x for i, disk in enumerate(a.ufs) for x in ("-drive", f"if=none,id=lu{i},file={disk},format=raw",
+                             *(x for i, disk in enumerate(a.ufs) for x in ("-drive", f"if=none,id=lu{i},file={disk},format=raw" + (",file.locking=off" if a.overlay else ""),
                                                                            "-device", f"ufs-lu,bus=ufs0,drive=lu{i},lun={i}"))])
     try:
         monitor = Monitor(sock)
@@ -270,10 +286,20 @@ def main():
                 raise SystemExit(f"不能建立覆盖层：{answer['error']}")
         stopped = 0
         stacks = collections.Counter()
-        for _ in range(a.seconds * 2):
+        for old in out.glob("shot-*.png"):
+            old.unlink()
+        started, shot, previous = time.monotonic(), 0, b""
+        while (elapsed := time.monotonic() - started) < a.seconds:
             if qemu.poll() is not None:
                 raise SystemExit("QEMU 提前退出")
             time.sleep(0.5)
+            if a.shots and elapsed // a.shots > shot:
+                shot = elapsed // a.shots
+                save_console(monitor, out)
+                monitor.call("pmemsave", val=SCREEN, size=WIDTH * HEIGHT * 4, filename=str(out / "screen.raw"))
+                if (raw := (out / "screen.raw").read_bytes()) != previous:
+                    write_png(out / f"shot-{int(elapsed):04}.png", raw, 4)
+                    previous = raw
             # -no-reboot 加 -no-shutdown：系统请求重启时 QEMU 停住，内存还在，照常收集日志
             if monitor.call("query-status")["return"]["status"] == "shutdown":
                 print("系统请求了重启")
@@ -288,8 +314,9 @@ def main():
         monitor.call("stop")
         registers = read_registers(monitor)
         frames = backtrace(monitor, int(re.search(r"X29=([0-9a-f]+)", registers)[1], 16))
-        for name, addr, size in (("screen.raw", SCREEN, WIDTH * HEIGHT * 4), ("console.raw", CONSOLE, CONSOLE_SIZE), ("xnu.raw", XNU, XNU_SIZE)):
+        for name, addr, size in (("screen.raw", SCREEN, WIDTH * HEIGHT * 4), ("xnu.raw", XNU, XNU_SIZE)):
             monitor.call("pmemsave", val=addr, size=size, filename=str(out / name))
+        console = save_console(monitor, out)
         kernel_log(monitor, out)
         if a.overlay:
             monitor.call("quit")   # 正常退出，覆盖层的元数据才会写完整
@@ -301,14 +328,9 @@ def main():
     if a.profile:
         (out / "stacks.txt").write_text("".join(f"{n}\t{' < '.join(k)}\n" for k, n in stacks.most_common()))
     write_png(out / "screen.png", (out / "screen.raw").read_bytes())
-    raw = (out / "console.raw").read_bytes()
-    signature, start, size = struct.unpack_from("<III", raw)
-    if signature != 0x43474244:
+    if not console:
         raise SystemExit("ramoops 里没有日志")
-    data = raw[12:]
-    log = data[:size] if size < len(data) else data[start:] + data[:start]
-    (out / "console.log").write_bytes(log)
-    print(f"日志 {len(log)} 字节 -> {out / 'console.log'}")
+    print(f"日志 {console} 字节 -> {out / 'console.log'}")
     if a.overlay and not report_writes(a.ufs[0], out / "lu0.qcow2") <= {"ipados-data"}:
         raise SystemExit("写到了数据分区以外")
     if a.kernel:
