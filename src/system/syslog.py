@@ -395,7 +395,7 @@ def main():
     p.add_argument("db", type=Path)
     p.add_argument("--process", help="只看这些程序，逗号分隔")
     p.add_argument("--errors", action="store_true", help="只看错误")
-    p.add_argument("--last-boot", action="store_true", help="只看最近一次开机。平板没有真实时钟，每次开机的时间都从同一刻算起")
+    p.add_argument("--boot", type=int, help="只看第几次开机，-1 是最近一次。平板没有真实时钟，每次开机的时间都从同一刻算起")
     a = p.parse_args()
     wanted = set(a.process.split(",")) if a.process else None
     paths = [path for folder in ("Persist", "Special", "HighVolume", "Signpost")
@@ -408,7 +408,8 @@ def main():
             rows += part
             if problem:
                 print(problem, file=sys.stderr)
-    rows = [row for row in rows if not a.last_boot or boots[row[0]] == len(boots) - 1]
+    if a.boot is not None:
+        rows = [row for row in rows if boots[row[0]] == a.boot % len(boots)]
     rows.sort(key=lambda row: (boots[row[0]], row[1]))
     known = names_from_launchd(a.db)
     for _, when, pid, name, thread, level, kind, library, subsystem, message in rows:
