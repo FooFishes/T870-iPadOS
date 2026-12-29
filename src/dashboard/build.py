@@ -34,6 +34,17 @@ for title, body in re.findall(r"^## \d+\. ([^\n]+)\n(.*?)(?=^## |\Z)", prog, re.
     phases.append({"title": title, "tasks": [{"done": d == "x", "skip": d == "-", "text": plain(t)}
                                              for d, t in re.findall(r"^- \[([ x-])\] (.+)$", body, re.M)]})
 mem = tables(section(hw, "内存"))
+STATUS = {"✅": "ok", "🟡": "part", "🔧": "doing", "⬜": "todo", "➖": "na"}
+features = []
+for title, body in re.findall(r"^## ([^\n]+)\n(.*?)(?=^## |\Z)", read("FEATURES.md"), re.S | re.M):
+    # 有的表没有“硬件”一列
+    rows = [r if len(r) == 4 else [r[0], "", *r[1:]] for r in tables(body)[0]]
+    features.append({"title": title, "items": [{"name": n, "hw": h.strip("–"), "status": STATUS[s], "note": t} for n, h, s, t in rows]})
+issues = []
+for group, body in re.findall(r"^## ([^\n]+)\n(.*?)(?=^## |\Z)", read("KNOWN_ISSUES.md"), re.S | re.M):
+    for title, text in re.findall(r"^### ([^\n]+)\n(.*?)(?=^### |\Z)", body, re.S | re.M):
+        issues.append({"group": group, "title": plain(title), "fixed": group == "已修复",
+                       "points": [[plain(a), plain(b)] for a, b in re.findall(r"^- \*\*([^*]+)\*\*：(.+)$", text, re.M)]})
 files = []
 for d in ("t870", "third-party"):
     for f in tomllib.loads(read(f"{d}/MANIFEST.toml"))["file"]:
@@ -42,8 +53,10 @@ for d in ("t870", "third-party"):
 data = {
     "updated": re.search(r"更新日期：(\S+)", prog)[1],
     "phases": phases,
-    "issues": tables(section(prog, "待解决问题"))[0],
-    "log": [plain(x) for x in re.findall(r"^- (.+)$", section(prog, "记录"), re.M)],
+    "version": re.search(r"真机版本 (v\d+)", read("FEATURES.md"))[1], "features": features, "issues": issues,
+    # 日期、加粗的标题（可能没有）、正文
+    "log": [[a, plain(b or ""), plain(c)] for a, b, c in
+            re.findall(r"^- \*\*([\d-]+)\*\*：(?:\*\*(.+?)\*\*)?(.*)$", section(prog, "记录"), re.M)],
     "specs": tables(section(hw, "设备"))[0], "software": tables(section(hw, "软件状态"))[0],
     "memory": [[int(x, 16) for x in r] for r in mem[0]], "refTop": int(mem[1][0][2], 16),
     "parts": [[r[1], int(r[2]), int(r[3])] for r in tables(section(hw, "分区"))[0]],
