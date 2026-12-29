@@ -83,6 +83,8 @@ static bool publishPowerManagerNub ()
   return true;
 }
 
+extern "C" void gts7l_ufs_start (void);  // package/Gts7lUfs
+
 extern "C" void gts7l_platform_start (void)
 {
   unsigned value = 0;
@@ -103,4 +105,6 @@ extern "C" void gts7l_platform_start (void)
   if (PE_parse_boot_argn ("gts7l-pmgr", &pmgr, sizeof (pmgr)) && pmgr) {
     IOLog ("Gts7lPlatform: ApplePMGRNub %s\n", publishPowerManagerNub () ? "published" : "FAILED");
   }
+
+  gts7l_ufs_start ();
 }

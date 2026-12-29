@@ -30,6 +30,24 @@
   .globl _start
 _start:
   enter_el1_setup
+#ifdef UFS
+  // 真机的引导程序交出控制时 UFS 链路已经建立。这里对 QEMU 的 PCI UFS 控制器做同样的事：
+  // 把 BAR 放到 0x10000000，使能控制器并建立链路
+  ldr   x9, =0x4010028000       // PCI 配置空间，0 号总线 5 号设备
+  ldr   w10, =0x10000000
+  str   w10, [x9, #0x10]
+  mov   w10, #6                 // 内存访问和总线主控
+  strh  w10, [x9, #4]
+  dsb   sy
+  ldr   x9, =0x10000000
+  mov   w10, #1
+  str   w10, [x9, #0x34]        // HCE
+1:
+  ldr   w10, [x9, #0x30]
+  tbz   w10, #3, 1b             // HCS.UCRDY
+  mov   w10, #0x16              // DME_LINK_STARTUP
+  str   w10, [x9, #0x90]
+#endif
   ldr   x9, =KERNEL
   msr   elr_el2, x9
   ldr   x0, =DEVICE_TREE

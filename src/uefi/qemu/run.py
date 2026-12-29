@@ -145,6 +145,7 @@ def main():
     p.add_argument("output", type=Path)
     p.add_argument("--seconds", type=int, default=40)
     p.add_argument("--kernel", type=Path)
+    p.add_argument("--ufs", type=Path, action="append", default=[], help="作为 UFS 逻辑单元接入的磁盘镜像，可多次给出")
     a = p.parse_args()
     symbols = kernel_symbols(a.kernel) if a.kernel else []
     trap = next(((v, symbols[i + 1][0]) for i, (v, n) in enumerate(symbols) if n == "_handle_debugger_trap"), (0, 0))
@@ -163,7 +164,7 @@ def main():
     (out / "kernel.bin").write_bytes(shim)
     (out / "ramdisk.bin").write_bytes(ramdisk)
     subprocess.run(["clang", "--target=aarch64-none-elf", "-march=armv8.2-a", "-nostdlib", "-fuse-ld=lld", "-Wl,-Ttext=0x40100000", "-Wl,-e,_start",
-                    f"-DKERNEL={KERNEL:#x}", f"-DDEVICE_TREE={device_tree:#x}", Path(__file__).with_name("abl.S"), "-o", out / "abl.elf"], check=True)
+                    f"-DKERNEL={KERNEL:#x}", *(["-DUFS"] if a.ufs else []), f"-DDEVICE_TREE={device_tree:#x}", Path(__file__).with_name("abl.S"), "-o", out / "abl.elf"], check=True)
     print(f"设备树 {device_tree:#x}，ramdisk {initrd:#x}，{len(ramdisk)} 字节")
 
     sock = out / "qmp.sock"
@@ -173,7 +174,10 @@ def main():
                              "-nic", "none", "-display", "none", "-serial", "none", "-monitor", "none", "-no-reboot", "-no-shutdown", "-qmp", f"unix:{sock},server=on,wait=off",
                              "-d", "int,guest_errors,unimp", "-D", str(out / "qemu.log"),
                              *load("kernel.bin", KERNEL), *load("abl.dtb", device_tree), *load("ramdisk.bin", initrd),
-                             "-device", f"loader,file={out / 'abl.elf'},cpu-num=0"])
+                             "-device", f"loader,file={out / 'abl.elf'},cpu-num=0",
+                             *(["-device", "ufs,id=ufs0,serial=test,addr=5"] if a.ufs else []),
+                             *(x for i, disk in enumerate(a.ufs) for x in ("-drive", f"if=none,id=lu{i},file={disk},format=raw",
+                                                                           "-device", f"ufs-lu,bus=ufs0,drive=lu{i},lun={i}"))])
     try:
         monitor = Monitor(sock)
         stopped = 0

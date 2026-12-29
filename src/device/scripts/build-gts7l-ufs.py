@@ -181,12 +181,14 @@ def locate(family, methods):
 
     # 注册元类时传入的类大小，应与公开头文件一致，否则子类的成员会和父类重叠
     sizes = set()
-    for i in range(len(code) - 12):
+    for i in range(12, len(code) - 12):
         if code[i] & 0x9f00001f == 0x90000000 and code[i + 1] & 0xffc003ff == 0x91000000 and \
                 page(base + 4 * i, code[i]) + (code[i + 1] >> 10 & 0xfff) == meta:
-            for j in range(max(0, i - 8), i + 12):
-                if code[j] & 0xffe0001f == 0x52800003:
-                    sizes.add(code[j] >> 5 & 0xffff)
+            # 只看这一次调用的参数：上一条跳转之后，到下一条跳转为止
+            is_call = [w & 0x7c000000 == 0x14000000 or w == 0xd65f03c0 for w in code[i - 12:i + 12]]
+            first = i - 12 + max((k + 1 for k in range(12) if is_call[k]), default=0)
+            last = i - 12 + min((k for k in range(12, 24) if is_call[k]), default=12)
+            sizes |= {w >> 5 & 0xffff for w in code[first:last] if w & 0xffe0001f == 0x52800003}
     if sizes != {CLASS_SIZE}:
         raise SystemExit(f'IOBlockStorageDevice 的大小是 {[hex(s) for s in sizes]}，应为 {CLASS_SIZE:#x}')
     return found

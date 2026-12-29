@@ -18,7 +18,7 @@ UEFI_REV=e97f9b0
 DTB=$IPADOS/t870/firmware/boot/base.dtb
 SEED=$IPADOS/t870/firmware/boot/chip-seed
 BUILD=$CORE/out/gts7lwifi/ipados-17.7.11-21H461/gts7lwifi
-QEMU_DEFAULT_ARGS='"autoreset=30", "gts7l-pmgr=1"'
+QEMU_DEFAULT_ARGS='"autoreset=30", "gts7l-pmgr=1", "gts7l-ufs=0"'
 export NO_COLOR=1 CLANG_BIN=${CLANG_BIN:-/usr/bin} PATH=$VENV/bin:$PATH
 
 setup() {
@@ -60,19 +60,20 @@ pack() {
   sha256sum "$OUT_DIR/$1"
 }
 
-# QEMU 的中断控制器地址和 CPU 编号与真机不同，用一份只改了这两处的设备层副本
+# QEMU 的中断控制器、CPU 编号和 UFS 控制器与真机不同，用一份只改了这几处的设备层副本
 qemu_device() {
   rm -rf "$OUT_DIR/device"
   cp -r "$IPADOS/src/device" "$OUT_DIR/device"
   {
+    echo '&ufs { compatible = "jedec,ufs-2.0"; reg = <0 0x10000000 0 0x1000>; };'
     echo '&gic { reg = <0 0x8000000 0 0x10000>, <0 0x80a0000 0 0x100000>; };'
     echo '/ { cpus {'
     for i in 1 2 3 4 5 6 7; do echo "cpu@${i}00 { reg = <0 $i>; };"; done
     echo '}; };'
   } >> "$OUT_DIR/device/dts/gts7lwifi.dts"
   # QEMU 没有 PS_HOLD，重启走 PSCI。其余测试参数由 QEMU_ARGS 给出
-  grep -q '"ps-hold=0xc264000", "autoreset=120", "gts7l-pmgr=1"' "$OUT_DIR/device/board.toml"
-  sed -i "s/\"ps-hold=0xc264000\", \"autoreset=120\", \"gts7l-pmgr=1\"/${QEMU_ARGS:-$QEMU_DEFAULT_ARGS}/" "$OUT_DIR/device/board.toml"
+  grep -q '"ps-hold=0xc264000", "autoreset=60", "gts7l-pmgr=1", "gts7l-ufs=1"' "$OUT_DIR/device/board.toml"
+  sed -i "s/\"ps-hold=0xc264000\", \"autoreset=60\", \"gts7l-pmgr=1\", \"gts7l-ufs=1\"/${QEMU_ARGS:-$QEMU_DEFAULT_ARGS}/" "$OUT_DIR/device/board.toml"
   export UNIXNU_DEVICE=$OUT_DIR/device
 }
 
@@ -87,12 +88,17 @@ case ${1:-} in
     shift
     n=0
     for QEMU_ARGS in "$@"; do n=$((n + 1)); qemu_device; pack "boot-qemu$n.img"; done
+    python3 "$IPADOS/src/device/package/Gts7lUfs/tests/qemu/make-disk.py" "$OUT_DIR/ufs.img"
     for n in $(seq $n); do
+      cp "$OUT_DIR/ufs.img" "$OUT_DIR/ufs$n.img"
       python3 "$IPADOS/src/uefi/qemu/run.py" "$OUT_DIR/boot-qemu$n.img" "$OUT_DIR/qemu$n" --seconds "${SECONDS_TO_RUN:-60}" \
-        --kernel "$BUILD/kernel/kernel.macho" > "$OUT_DIR/qemu$n.txt" 2>&1 &
+        --kernel "$BUILD/kernel/kernel.macho" --ufs "$OUT_DIR/ufs$n.img" > "$OUT_DIR/qemu$n.txt" 2>&1 &
     done
     wait
-    for n in $(seq $n); do echo "== 测试 $n"; cat "$OUT_DIR/qemu$n.txt"; done
+    for n in $(seq $n); do
+      echo "== 测试 $n"; cat "$OUT_DIR/qemu$n.txt"
+      cmp "$OUT_DIR/ufs.img" "$OUT_DIR/ufs$n.img" && echo "测试盘没有被改动"
+    done
     ;;
   *) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac
