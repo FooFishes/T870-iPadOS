@@ -18,4 +18,4 @@ bash src/metal/build-plugin.sh plugin     # MacBook：编译 Turnip 和插件
 
 ## MacBook 上的过程
 
-iPhoneOS SDK 只能在 MacBook 上使用。脚本在那里只建一个临时目录，工具（Python、bison、glslang、meson、ninja）都随输入送过去，主目录和缓存也指到这个目录里。结束或中断时删除，前后对照用户目录里的文件名，有残留就报错。连接中断后可用 `build-plugin.sh check` 查看。
+iPhoneOS SDK 只能在 MacBook 上使用。脚本在那里只建一个临时目录，工具（Python、bison、glslang、meson、ninja）都随输入送过去，主目录和缓存也指到这个目录里。结束或中断时删除，没有删掉就报错；`xcrun` 自己的小缓存不处理，其他新出现的文件会列出来。连接中断后可用 `build-plugin.sh check` 查看。

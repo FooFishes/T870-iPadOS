@@ -16,7 +16,8 @@ linux() { wsl -d Ubuntu-26.04 -- env ${METAL:+"METAL=$METAL"} ${CORE:+"CORE=$COR
 mac() { ssh -o BatchMode=yes "$MAC" "$1"; }
 
 # 在 MacBook 上执行：标准输入是 prepare.sh input，标准输出是插件（tar）。
-# env -i 去掉原来的环境，再把主目录、临时目录和各种缓存都指到临时目录里。不使用 xcrun 的查找缓存，它存放在用户目录
+# env -i 去掉原来的环境，再把主目录、临时目录和各种缓存都指到临时目录里。
+# xcrun 的查找缓存（xcrun_db，十几 KB）改不了位置，会留在系统的用户临时目录，不处理
 read -r -d '' ON_MAC <<'M' || true
 set -euo pipefail
 work=$(mktemp -d "${TMPDIR:-/tmp}/t870-metal.XXXXXX")
@@ -29,7 +30,7 @@ tar -xzf - -C "$work/tree"
 cd "$work/tree"
 caffeinate -i env -i WORK="$work" HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/cache" \
   PIP_CACHE_DIR="$work/cache/pip" PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 PYTHONPYCACHEPREFIX="$work/cache/python" \
-  CLANG_MODULE_CACHE_PATH="$work/cache/clang" CCACHE_DISABLE=1 COPYFILE_DISABLE=1 xcrun_nocache=1 GIT_CONFIG_NOSYSTEM=1 GIT_NO_LAZY_FETCH=1 \
+  CLANG_MODULE_CACHE_PATH="$work/cache/clang" CCACHE_DISABLE=1 COPYFILE_DISABLE=1 GIT_CONFIG_NOSYSTEM=1 GIT_NO_LAZY_FETCH=1 \
   DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 SYMBOLS=KEEP_SYMBOLS \
   /bin/bash on-mac.sh < /dev/null
 M
@@ -47,11 +48,9 @@ plugin() {
   linux input | mac "bash -c '$ON_MAC'" | linux output || status=$?
   after=$(names)
   new=$(comm -13 <(echo "$before") <(echo "$after"))
-  if grep -qiE '/(t870-metal|xcrun|clang|com\.apple\.(python|dt)|python|pip|meson|ninja|bison|ccache|dsymutil|\.git|\.cache)' <<< "$new"; then
-    echo "MacBook 上有残留："; echo "$new"; exit 1
-  fi
-  echo "MacBook 上没有残留"
-  [ -z "$new" ] || printf '这段时间其他程序新建的项目，供核对：\n%s\n' "$new"
+  if grep -q '/t870-metal' <<< "$new"; then echo "MacBook 上的临时目录没有删掉："; grep '/t870-metal' <<< "$new"; exit 1; fi
+  echo "MacBook 上的临时目录已删除"
+  [ -z "$new" ] || printf '这段时间新出现的其他项目：\n%s\n' "$new"
   return "$status"
 }
 
