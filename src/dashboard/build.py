@@ -4,6 +4,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = [("readme", "README.md", "项目说明"), ("progress", "PROGRESS.md", "计划与完成情况"),
+        ("features", "FEATURES.md", "功能对照表"), ("issues", "KNOWN_ISSUES.md", "已知问题"),
         ("hardware", "t870/hardware.md", "本机硬件实测"), ("t870", "t870/README.md", "本机资料目录"),
         ("ref", "ref/README.md", "参考仓库索引"), ("ref-t870", "ref/t870-hardware.md", "他人的 T870 资料"),
         ("third-party", "third-party/README.md", "第三方文件说明"), ("src", "src/README.md", "代码目录说明"),

@@ -2,7 +2,7 @@
 
 在三星 Galaxy Tab S7 Wi‑Fi（SM‑T870，`gts7lwifi`，骁龙 865+ / SM8250）上移植 iPadOS 17.7.11，基于 [UniXNU](https://github.com/UniXNU/UniXNU)。
 
-> **当前状态：自己的第一份内核已编译成功，尚未在平板上运行。** 平板的分区还没有写入过任何内容。进度见 [PROGRESS.md](PROGRESS.md)。
+> **当前状态：iPadOS 17.7.11 已能在平板上从闪存启动，显示锁屏和壁纸。** 还没有触摸，进不了主屏幕。各项功能见[功能对照表](FEATURES.md)，毛病见[已知问题](KNOWN_ISSUES.md)，进度见 [PROGRESS.md](PROGRESS.md)。
 
 ## 目标
 
@@ -22,6 +22,8 @@
 | [`t870/`](t870/README.md) | 自己平板的实测数据、备份、固件和移植过程 |
 | [`src/`](src/README.md) | 开发过程中的代码 |
 | [`PROGRESS.md`](PROGRESS.md) | 开发计划与完成情况 |
+| [`FEATURES.md`](FEATURES.md) | 功能对照表：硬件、当前状态 |
+| [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) | 已知问题和修复方向 |
 
 ## 构建环境
 
