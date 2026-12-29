@@ -67,6 +67,17 @@ git -C .cache/gpu-reference/metal2vulkan reset -q --hard
 git -C .cache/mesa-work reset -q --hard
 python -c 'import json; print("\n".join(json.load(open("scripts/data/adreno-compiler-inputs.json"))["patches"]))' > "$WORK/patches"
 while read -r patch; do git -C .cache/mesa-work apply "$PWD/$patch" < /dev/null; done < "$WORK/patches"
+# Turnip 用 -undefined dynamic_lookup 链接。Xcode 27 的链接器这时改用旧的重定位格式，而上游最后一步
+# （macho-self-bind-weak-imports.py）只认 chained fixups，所以在链接参数里明确要求它
+python - <<'P'
+from pathlib import Path
+script = Path('scripts/build-turnip-darwin.py')
+text = script.read_text()
+old, new = '% (k, flags) for k in', "% (k, flags + ['-Wl,-fixup_chains'] * ('link' in k)) for k in"
+if text.count(old) != 1:
+    raise SystemExit('build-turnip-darwin.py 的写法变了，不能加链接参数')
+script.write_text(text.replace(old, new))
+P
 wait "$bison" || { tail -20 "$WORK/bison.log"; exit 1; }
 
 step "检查插件源码"
