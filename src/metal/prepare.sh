@@ -52,7 +52,7 @@ crypto-common 0.2.2 15449
 digest 0.10.7 19557
 digest 0.11.3 28955
 find-msvc-tools 0.1.18 33376
-generic-array 0.14.9 17439
+generic-array 0.14.7 15950
 hybrid-array 0.4.16 37092
 itoa 1.0.19 16014
 libc 0.2.192 866801
