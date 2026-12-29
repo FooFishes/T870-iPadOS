@@ -18,6 +18,20 @@ SERIAL = re.compile(r"\bR(?=[0-9A-Z]*\d[0-9A-Z]*\d)[0-9][0-9A-Z]{9}\b")  # 三�
 redact = lambda s: SERIAL.sub("<序列号>", s)
 
 
+def decode(raw):
+    """逐行识别编码：wsl.exe 的提示是 UTF-16LE，部分 Windows 程序是 GBK，其余为 UTF-8。"""
+    raw = raw.lstrip(b"\0")  # UTF-16 按 \n 切行后，换行符的后半个字节会落到下一行开头
+    if b"\0" in raw:
+        raw = raw.removesuffix(b"\n")
+        return raw[: len(raw) // 2 * 2].decode("utf-16-le", "replace").rstrip("\r\n")
+    for enc in ("utf-8", "gb18030"):
+        try:
+            return raw.decode(enc).rstrip("\r\n")
+        except UnicodeDecodeError:
+            pass
+    return raw.decode("utf-8", "replace").rstrip("\r\n")
+
+
 def save(path, meta):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -58,7 +72,8 @@ def run(title):
         while not done.wait(2):
             os.utime(js)
 
-    proc = subprocess.Popen([find_bash(), "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    proc = subprocess.Popen([find_bash(), "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env={**os.environ, "WSL_UTF8": "1", "PYTHONUTF8": "1"})
     # 整段包进花括号，bash 会先读完再执行，adb 等命令就不会吃掉后面的脚本
     proc.stdin.write(("{\n" + script + "\n} </dev/null\n").encode("utf-8"))
     proc.stdin.close()
@@ -66,7 +81,7 @@ def run(title):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     with log.open("w", encoding="utf-8", newline="\n") as f:
         for raw in proc.stdout:
-            line = redact(raw.decode("utf-8", "replace").rstrip("\r\n"))
+            line = redact(decode(raw))
             f.write(f"{datetime.now():%H:%M:%S} {line}\n")
             f.flush()
             print(line, flush=True)
