@@ -130,9 +130,9 @@
      "text": "制作 payload 和 boot 镜像（10.9 MB，只需写 boot 分区）"
     },
     {
-     "done": false,
+     "done": true,
      "skip": false,
-     "text": "按本机 GPT 规划分区"
+     "text": "按本机 GPT 规划分区（userdata 缩小到 117.4 GiB，新增四个 iPadOS 分区）"
     },
     {
      "done": true,
@@ -160,24 +160,24 @@
      "text": "CPU 改用 16 KiB 页，真机启动正常"
     },
     {
-     "done": false,
+     "done": true,
      "skip": false,
-     "text": "核心间信号（QEMU 已通过，真机收不到）"
+     "text": "真机 8 个核心全部运行，核心间信号正常"
     },
     {
-     "done": false,
+     "done": true,
      "skip": false,
      "text": "可写的数据卷"
     },
     {
-     "done": false,
+     "done": true,
      "skip": false,
      "text": "UFS 存储与系统镜像写入平板"
     },
     {
-     "done": false,
+     "done": true,
      "skip": false,
-     "text": "真机：launchd"
+     "text": "真机：launchd 启动，系统服务运行"
     }
    ]
   },
@@ -248,10 +248,6 @@
   [
    "本机 DRAM 顶端为 0x280000000，参考 T870 移植为 0x200000000",
    "内存配置要按本机修改，并对照 S7+ 移植"
-  ],
-  [
-   "userdata 占满剩余空间",
-   "数据可以清空（2026-12-29 确认），计划重建 userdata；动手前先完成备份和恢复演练"
   ]
  ],
  "log": [
@@ -276,7 +272,12 @@
   "2026-12-30：QEMU 里挂载了 iPadOS 系统卷。 src/system/make-disk.py 把 IPSW 里的两个 APFS 容器放进独立的 GPT 分区，原版分区和 APFS 驱动经由我们的 UFS 驱动识别并挂载 DawnUpdate21H461.J120J121J207J208OS。随后内核 panic：rootvp not authenticated after mounting，设备树里还没有提供系统卷的签名数据（system-volume-auth-blob）。",
   "2026-12-30：系统卷通过校验，launchd 在 QEMU 里启动。 不使用苹果设备的签名数据，改为自己的逐块校验：ipados-hashes 分区存放每个 4 KiB 块的 SHA‑256，顶层摘要写在 boot 镜像里，UFS 驱动每读一块都核对；校验代码有 918 项单元测试。加入 IPSW 自带的信任列表后，launchd 通过签名检查并执行 fsck、keybag、usermanagerd 等启动任务，随后因为 /private/var 只读而停下，需要数据卷。",
   "2026-12-30：CPU 改用 16 KiB 页。 iPadOS 的签名按 16 KiB 页计算，4 KiB 页的内核每次启动都要先读完约 3 GB 共享缓存来换算。上游的 16 KiB 选项只有 XNU 12377 的补丁，对 iPadOS 17 的 10063 不起作用，所以自己加了一个补丁。QEMU 里到达启动任务的时间从 704 秒降到 49 秒。真机启动正常，大核和小核的寄存器都报告支持 16 KiB 页。",
-  "2026-12-30：上游默认用 SPI 1004 起的中断在核心之间发信号，QEMU 里收不到；改用 SGI 后 QEMU 的 8 个核心都响应，真机仍只有当前核心响应，正在排查。"
+  "2026-12-30：上游默认用 SPI 1004 起的中断在核心之间发信号，QEMU 里收不到；改用 SGI 后 QEMU 的 8 个核心都响应，真机当时仍只有当前核心响应。",
+  "2026-12-30：真机 8 个核心全部运行。 之前以为是信号没有送达，加上启动状态的日志后发现，另外 7 个核心根本没有进入内核：它们启动时缓存还关着，要从内存读 cpu_ttep（内核页表地址）和 sysreg_restore（页大小等配置），而主核写过这两个变量后没有写回内存。QEMU 不模拟缓存，所以测不出来。补丁 start-cpu-clean.patch 在启动从核前写回它们。真机结果：4 个小核和 4 个大核都支持 16 KiB 页，62 个核心间信号全部收到。",
+  "2026-12-30：真机测试脚本改为核对平板的开机编号。v11 那一轮平板没有真正重启，脚本取回了上一轮的日志，该轮结果作废。",
+  "2026-12-30：QEMU 里挂载了可写的数据卷。 UFS 驱动只允许写入名为 ipados-data 的分区，每条写命令发出前重新核对范围，其余分区仍然只读；测试后逐块比较，改动只落在这个分区。watchdogd 没有硬件看门狗可用而反复崩溃，launchd 随后让系统 panic，已在数据卷里停用它。之后跑满 170 秒，没有 panic。",
+  "2026-12-30：平板分区完成。 userdata 从 226.2 GiB 缩小到 117.4 GiB，新增 ipados-os（5.7 GiB）、ipados-systemos（3.1 GiB）、ipados-hashes（72 MiB）和 ipados-data（100 GiB），其他 34 个分区不变，GPT 主备两份读回一致。缩小后 /data 一度无法挂载：平板内核缩小 f2fs 时，在检查点里留下 6 条指向已删除区域的空记录，挂载时被判为损坏，而 fsck.f2fs 只提示不算错误。核对这 6 条都不含有效数据后清除，fsck 通过，/data 在 TWRP 里正常挂载；还没有启动过 Android。演练用的是电脑的 Linux 内核，没有出现这个问题。",
+  "2026-12-30：iPadOS 在真机上从闪存启动。 四个分区写入并校验后，v13 镜像从 ipados-os 启动，launchd 完成早期启动，数据卷可写挂载，运行到 150 秒定时返回，没有 panic。之后核对，两份分区表、boot、系统分区和校验分区都没有变化。取回数据卷里的 launchd.log（记录到 launchd 启动后约 32 秒）：backboardd、mobileactivationd 等服务在运行，没有服务反复崩溃；webbookmarksd 因为没有装入 App Cryptex 而无法启动。还没有显示驱动，屏幕上仍是内核日志。"
  ],
  "specs": [
   [
@@ -594,7 +595,7 @@
    "id": "progress",
    "path": "PROGRESS.md",
    "title": "计划与完成情况",
-   "md": "# 开发计划与完成情况\n\n更新日期：2026-12-29\n\n状态：`[x]` 完成，`[ ]` 未完成。只有在本项目中实际做过并看到结果的才算完成；其他作者的结果不算。\n\n## 0. 准备\n\n- [x] 调研 UniXNU 及 SM8250 相关移植\n- [x] 确定首个目标为 iPadOS 17.7.11（21H461）\n- [x] 建立仓库结构和第三方文件清单\n- [x] 确认设备：SM‑T870，8 GB / 256 GB，已解锁，已 root\n\n## 1. 设备体检与备份\n\n- [x] 只读探查并记录 GPT、内存布局、屏幕与触摸型号、固件版本（见 [t870/hardware.md](t870/hardware.md)）\n- [x] 保存主 GPT 到本机\n- [x] 从镜像识别 Recovery：TWRP\n- [x] 进入 TWRP，确认 root adb 可用\n- [x] 备份两份 GPT、boot、recovery、EFS、persist 及 bootloader 所在 LUN，并与平板比对 SHA‑256\n- [x] 把上述备份复制到 D 盘并校验\n- [x] 备份 super、prism，并复制到 D 盘\n- [x] 准备对应版本的原厂固件\n- [-] 演练一次恢复\n\n## 2. 构建环境与输入\n\n- [x] 在 WSL2 中安装 UniXNU 的 Linux 工具链\n- [x] 下载 IPSW 并校验 SHA‑256\n- [x] 从本机平板提取 GPU、Wi‑Fi、蓝牙、ADSP、SLPI 固件并比对\n- [x] 导出本机平板运行中的设备树\n\n## 3. 自己的移植：启动到内核\n\n设备层自己编写，以上游 UniXNU 和公共组件为依赖；其他作者的 T870 移植只作参考，不复制。\n\n- [x] 用参考移植试编一次，确认工具链可用\n- [x] 建立自己的设备层 [src/device](src/device/README.md)，内存布局按本机实测\n- [x] 编译自己的第一份内核（最小配置，未上机）\n- [x] 编写并构建 [UEFI](src/uefi/README.md)，模拟器里启动到内核等待根分区\n- [x] 制作 payload 和 boot 镜像（10.9 MB，只需写 `boot` 分区）\n- [ ] 按本机 GPT 规划分区\n- [x] 真机：UEFI 菜单\n- [x] 真机：DarwinBoot 交接到内核，屏幕输出内核日志\n- [x] QEMU：从 UFS 挂载并逐块校验 iPadOS 系统卷\n- [x] QEMU：launchd 开始执行启动任务\n- [x] CPU 改用 16 KiB 页，真机启动正常\n- [ ] 核心间信号（QEMU 已通过，真机收不到）\n- [ ] 可写的数据卷\n- [ ] UFS 存储与系统镜像写入平板\n- [ ] 真机：launchd\n\n## 4. 进入桌面\n\n- [ ] 解决守护进程循环崩溃（参考移植记录的问题在 `containermanagerd`、`mobileactivationd`）\n- [ ] 显示首帧\n- [ ] 主屏幕\n\n## 5. 外设\n\n- [ ] 触摸（Novatek）\n- [ ] 背光（NT36523 LCD）\n- [ ] GPU 加速（Adreno 650）\n- [ ] Wi‑Fi / 蓝牙（QCA6390）\n- [ ] 声音、电池、USB、S Pen\n\n## 待解决问题\n\n| 问题 | 影响 |\n|---|---|\n| 没找到 S7 系列用 `fastboot boot` 免写盘启动的成功记录 | 每次测试可能都要写分区，必须先有可靠的恢复手段 |\n| 参考移植的作者于 2026-12-18 恢复了原 boot 镜像 | 剩余的启动问题没有现成答案 |\n| boot 分区只有 68 MiB，放不下完整镜像 | 需要单独的 ESP 分区存放内核和 payload |\n| 本机 DRAM 顶端为 `0x280000000`，参考 T870 移植为 `0x200000000` | 内存配置要按本机修改，并对照 S7+ 移植 |\n| `userdata` 占满剩余空间 | 数据可以清空（2026-12-29 确认），计划重建 `userdata`；动手前先完成备份和恢复演练 |\n\n## 记录\n\n- **2026-12-29**：完成调研，确定目标，建立仓库。\n- **2026-12-29**：连接平板，完成只读探查；没有写入平板。\n- **2026-12-29**：确认 `userdata` 可以清空；自己平板的资料移到 `t870/`，与参考资料分开；备份关键分区并提取固件。仍没有写入平板。\n- **2026-12-29**：关键分区备份已在 D 盘另存一份；新增项目总览页面。\n- **2026-12-29**：`super`、`prism` 备份完成，与平板一致，并已复制到 D 盘校验。除 `userdata`、`cache` 外的分区都有备份。\n- **2026-12-29**：TWRP 3.7.1 可正常进入，adb 直接是 root；有 `sgdisk`、`make_f2fs`、`mke2fs`、`simg2img`，没有 `parted`、`screencap`；GPT 校验无问题；重启后能读到上次的 ramoops 日志。在 TWRP 里执行 `adb reboot` 后又回到了 TWRP（原因未查明），改用 `twrp reboot system` 后离开。\n- **2026-12-29**：新增本机实时日志页，平板相关命令和输出留存在 `t870/logs/`。\n- **2026-12-29**：iPadOS 17.7.11 IPSW 已下载并校验；UniXNU 工具链已装到 WSL 的 `/opt/unixnu-linux`，带 XNU 补丁的 Clang、ld64、mig、iig 验证可用。源码在 WSL 的 `~/unixnu/UniXNU`。\n- **2026-12-29**：港版原厂固件 `T870XXS8DXH1` 已下载并校验；Odin 3.14.4 已比对四个来源，代码一致但都没有签名。开始首次构建内核：参考移植 `d7859eb`，UniXNU `4144043a`（参考作者的三个主机补丁只能套用在这一版附近，当前主线不行），配置 `gts7lwifi_bootstrap_defconfig`。\n- **2026-12-29**：完整内核编译成功（Darwin 23.6.0，54 MB），含屏幕、触摸、A650、USB、SD 卡、Wi‑Fi、UFS 驱动，不含蓝牙。`src/kernel/build.sh` 已在全新目录从零跑通，用时约 5 分钟，两次内核的符号名一致。根分区签名策略为占位，内存布局和分区仍是参考移植的值，不能用于启动。\n- **2026-12-29**：改为自己实现。之前编出的完整内核来自参考移植的设备仓库，只用于验证工具链，不再使用。新的设备层在 `src/device`，基于 UniXNU 主线 `8d507ac`，最小配置已编译成功：Darwin 23.6.0，没有未定义符号。上游 iPadOS 17.7.11 的补丁清单漏列了 `sheng-platform-power.patch`，已在设备层补上引用。\n- **2026-12-29**：远程调试可用：平板接在 MacBook 上，本机经 Tailscale 和 SSH 使用它的 adb，直连时自动切回。64 MiB 推送和读回校验一致（约 4 秒和 5 秒）；平板 boot 分区的 SHA‑256 与备份一致。\n- **2026-12-30**：自己的 UEFI 完成，只含开源模块。在 QEMU 里用与真机相同的内存布局启动：菜单、DarwinBoot、XNU、AMFI、沙盒、APFS 和从核启动都正常，停在等待根分区；30 秒后因为没有苹果的电源管理器（`AMFI: No PMGR?`）而 panic，属于后续工作。内核新增 ramoops 控制台，日志同时显示在屏幕上并写入 `0x9FA40000`，重启后可在 TWRP 里读取。尚未上机，平板没有写入任何分区。\n- **2026-12-30**：**首次真机启动成功。** 只写入 `boot`（镜像 SHA‑256 `601f0298…`），三星引导器接受镜像，UEFI 菜单、DarwinBoot、XNU 都正常，内核日志显示在屏幕上，停在等待根分区；约 30 秒后 `AMFI: No PMGR?` panic，与 QEMU 一致。UEFI 和内核日志重启后可在 TWRP 读出，有个别字符损坏。测试后 `boot` 已恢复并校验一致。写入前演练过退路：从下载模式只用按键进入 TWRP，Windows 笔记本能识别下载模式。待查：菜单高亮的是第二项；panic 后其他核心没有停下；8 个核心是否都已启动。\n- **2026-12-30**：**AMFI 的电源管理器问题解决，真机测试可以无人操作。** `Gts7lPlatform` 发布原版 `ApplePMGRNub`，真机日志为 `PMGRAON latched to: ffffffff`，不再 panic。固件启动时写好“下次进 recovery”的标记，内核 panic 或到时后用 PS_HOLD 重启，平板自己回到 TWRP。v2 只写标记没有生效；对照三星内核源码后把重启类型从热重启改成冷重启，v3 生效。`src/remote/test-boot.sh` 完成写入、校验、重启、取日志、恢复，一轮约 2 分钟。\n- **2026-12-30**：**自己的 UFS 只读驱动在 QEMU 通过。** 49800 项单元测试；能识别逻辑单元、读出 GPT 并发布只读磁盘；测试盘没有被改动。\n- **2026-12-30**：**真机读到闪存。** 我们的 UFS 驱动在 T870 上识别 4 个逻辑单元，读出主磁盘 GPT，35 个分区全部有效。此前两次失败的原因：UEFI 启动时断开了除显示以外的所有 SMMU 流，而 UFS 的两条（第 2、3 组，上下文 2、3，转换关闭）由引导程序登记，三星内核也直接沿用。现在固件保留它们。链路为 HS-G3 双通道。\n- **2026-12-30**：iPadOS 系统盘镜像在电脑上制作完成（OS 5.66 GiB，SystemOS 3.08 GiB），还没有写入平板。“演练一次恢复”按决定跳过；`boot` 的写入、校验和恢复已在多轮测试中反复验证。\n- **2026-12-30**：**QEMU 里挂载了 iPadOS 系统卷。** `src/system/make-disk.py` 把 IPSW 里的两个 APFS 容器放进独立的 GPT 分区，原版分区和 APFS 驱动经由我们的 UFS 驱动识别并挂载 `DawnUpdate21H461.J120J121J207J208OS`。随后内核 panic：`rootvp not authenticated after mounting`，设备树里还没有提供系统卷的签名数据（`system-volume-auth-blob`）。\n- **2026-12-30**：**系统卷通过校验，`launchd` 在 QEMU 里启动。** 不使用苹果设备的签名数据，改为自己的逐块校验：`ipados-hashes` 分区存放每个 4 KiB 块的 SHA‑256，顶层摘要写在 boot 镜像里，UFS 驱动每读一块都核对；校验代码有 918 项单元测试。加入 IPSW 自带的信任列表后，`launchd` 通过签名检查并执行 fsck、keybag、usermanagerd 等启动任务，随后因为 `/private/var` 只读而停下，需要数据卷。\n- **2026-12-30**：**CPU 改用 16 KiB 页。** iPadOS 的签名按 16 KiB 页计算，4 KiB 页的内核每次启动都要先读完约 3 GB 共享缓存来换算。上游的 16 KiB 选项只有 XNU 12377 的补丁，对 iPadOS 17 的 10063 不起作用，所以自己加了一个补丁。QEMU 里到达启动任务的时间从 704 秒降到 49 秒。真机启动正常，大核和小核的寄存器都报告支持 16 KiB 页。\n- **2026-12-30**：上游默认用 SPI 1004 起的中断在核心之间发信号，QEMU 里收不到；改用 SGI 后 QEMU 的 8 个核心都响应，真机仍只有当前核心响应，正在排查。\n"
+   "md": "# 开发计划与完成情况\n\n更新日期：2026-12-29\n\n状态：`[x]` 完成，`[ ]` 未完成。只有在本项目中实际做过并看到结果的才算完成；其他作者的结果不算。\n\n## 0. 准备\n\n- [x] 调研 UniXNU 及 SM8250 相关移植\n- [x] 确定首个目标为 iPadOS 17.7.11（21H461）\n- [x] 建立仓库结构和第三方文件清单\n- [x] 确认设备：SM‑T870，8 GB / 256 GB，已解锁，已 root\n\n## 1. 设备体检与备份\n\n- [x] 只读探查并记录 GPT、内存布局、屏幕与触摸型号、固件版本（见 [t870/hardware.md](t870/hardware.md)）\n- [x] 保存主 GPT 到本机\n- [x] 从镜像识别 Recovery：TWRP\n- [x] 进入 TWRP，确认 root adb 可用\n- [x] 备份两份 GPT、boot、recovery、EFS、persist 及 bootloader 所在 LUN，并与平板比对 SHA‑256\n- [x] 把上述备份复制到 D 盘并校验\n- [x] 备份 super、prism，并复制到 D 盘\n- [x] 准备对应版本的原厂固件\n- [-] 演练一次恢复\n\n## 2. 构建环境与输入\n\n- [x] 在 WSL2 中安装 UniXNU 的 Linux 工具链\n- [x] 下载 IPSW 并校验 SHA‑256\n- [x] 从本机平板提取 GPU、Wi‑Fi、蓝牙、ADSP、SLPI 固件并比对\n- [x] 导出本机平板运行中的设备树\n\n## 3. 自己的移植：启动到内核\n\n设备层自己编写，以上游 UniXNU 和公共组件为依赖；其他作者的 T870 移植只作参考，不复制。\n\n- [x] 用参考移植试编一次，确认工具链可用\n- [x] 建立自己的设备层 [src/device](src/device/README.md)，内存布局按本机实测\n- [x] 编译自己的第一份内核（最小配置，未上机）\n- [x] 编写并构建 [UEFI](src/uefi/README.md)，模拟器里启动到内核等待根分区\n- [x] 制作 payload 和 boot 镜像（10.9 MB，只需写 `boot` 分区）\n- [x] 按本机 GPT 规划分区（`userdata` 缩小到 117.4 GiB，新增四个 iPadOS 分区）\n- [x] 真机：UEFI 菜单\n- [x] 真机：DarwinBoot 交接到内核，屏幕输出内核日志\n- [x] QEMU：从 UFS 挂载并逐块校验 iPadOS 系统卷\n- [x] QEMU：launchd 开始执行启动任务\n- [x] CPU 改用 16 KiB 页，真机启动正常\n- [x] 真机 8 个核心全部运行，核心间信号正常\n- [x] 可写的数据卷\n- [x] UFS 存储与系统镜像写入平板\n- [x] 真机：launchd 启动，系统服务运行\n\n## 4. 进入桌面\n\n- [ ] 解决守护进程循环崩溃（参考移植记录的问题在 `containermanagerd`、`mobileactivationd`）\n- [ ] 显示首帧\n- [ ] 主屏幕\n\n## 5. 外设\n\n- [ ] 触摸（Novatek）\n- [ ] 背光（NT36523 LCD）\n- [ ] GPU 加速（Adreno 650）\n- [ ] Wi‑Fi / 蓝牙（QCA6390）\n- [ ] 声音、电池、USB、S Pen\n\n## 待解决问题\n\n| 问题 | 影响 |\n|---|---|\n| 没找到 S7 系列用 `fastboot boot` 免写盘启动的成功记录 | 每次测试可能都要写分区，必须先有可靠的恢复手段 |\n| 参考移植的作者于 2026-12-18 恢复了原 boot 镜像 | 剩余的启动问题没有现成答案 |\n| boot 分区只有 68 MiB，放不下完整镜像 | 需要单独的 ESP 分区存放内核和 payload |\n| 本机 DRAM 顶端为 `0x280000000`，参考 T870 移植为 `0x200000000` | 内存配置要按本机修改，并对照 S7+ 移植 |\n\n## 记录\n\n- **2026-12-29**：完成调研，确定目标，建立仓库。\n- **2026-12-29**：连接平板，完成只读探查；没有写入平板。\n- **2026-12-29**：确认 `userdata` 可以清空；自己平板的资料移到 `t870/`，与参考资料分开；备份关键分区并提取固件。仍没有写入平板。\n- **2026-12-29**：关键分区备份已在 D 盘另存一份；新增项目总览页面。\n- **2026-12-29**：`super`、`prism` 备份完成，与平板一致，并已复制到 D 盘校验。除 `userdata`、`cache` 外的分区都有备份。\n- **2026-12-29**：TWRP 3.7.1 可正常进入，adb 直接是 root；有 `sgdisk`、`make_f2fs`、`mke2fs`、`simg2img`，没有 `parted`、`screencap`；GPT 校验无问题；重启后能读到上次的 ramoops 日志。在 TWRP 里执行 `adb reboot` 后又回到了 TWRP（原因未查明），改用 `twrp reboot system` 后离开。\n- **2026-12-29**：新增本机实时日志页，平板相关命令和输出留存在 `t870/logs/`。\n- **2026-12-29**：iPadOS 17.7.11 IPSW 已下载并校验；UniXNU 工具链已装到 WSL 的 `/opt/unixnu-linux`，带 XNU 补丁的 Clang、ld64、mig、iig 验证可用。源码在 WSL 的 `~/unixnu/UniXNU`。\n- **2026-12-29**：港版原厂固件 `T870XXS8DXH1` 已下载并校验；Odin 3.14.4 已比对四个来源，代码一致但都没有签名。开始首次构建内核：参考移植 `d7859eb`，UniXNU `4144043a`（参考作者的三个主机补丁只能套用在这一版附近，当前主线不行），配置 `gts7lwifi_bootstrap_defconfig`。\n- **2026-12-29**：完整内核编译成功（Darwin 23.6.0，54 MB），含屏幕、触摸、A650、USB、SD 卡、Wi‑Fi、UFS 驱动，不含蓝牙。`src/kernel/build.sh` 已在全新目录从零跑通，用时约 5 分钟，两次内核的符号名一致。根分区签名策略为占位，内存布局和分区仍是参考移植的值，不能用于启动。\n- **2026-12-29**：改为自己实现。之前编出的完整内核来自参考移植的设备仓库，只用于验证工具链，不再使用。新的设备层在 `src/device`，基于 UniXNU 主线 `8d507ac`，最小配置已编译成功：Darwin 23.6.0，没有未定义符号。上游 iPadOS 17.7.11 的补丁清单漏列了 `sheng-platform-power.patch`，已在设备层补上引用。\n- **2026-12-29**：远程调试可用：平板接在 MacBook 上，本机经 Tailscale 和 SSH 使用它的 adb，直连时自动切回。64 MiB 推送和读回校验一致（约 4 秒和 5 秒）；平板 boot 分区的 SHA‑256 与备份一致。\n- **2026-12-30**：自己的 UEFI 完成，只含开源模块。在 QEMU 里用与真机相同的内存布局启动：菜单、DarwinBoot、XNU、AMFI、沙盒、APFS 和从核启动都正常，停在等待根分区；30 秒后因为没有苹果的电源管理器（`AMFI: No PMGR?`）而 panic，属于后续工作。内核新增 ramoops 控制台，日志同时显示在屏幕上并写入 `0x9FA40000`，重启后可在 TWRP 里读取。尚未上机，平板没有写入任何分区。\n- **2026-12-30**：**首次真机启动成功。** 只写入 `boot`（镜像 SHA‑256 `601f0298…`），三星引导器接受镜像，UEFI 菜单、DarwinBoot、XNU 都正常，内核日志显示在屏幕上，停在等待根分区；约 30 秒后 `AMFI: No PMGR?` panic，与 QEMU 一致。UEFI 和内核日志重启后可在 TWRP 读出，有个别字符损坏。测试后 `boot` 已恢复并校验一致。写入前演练过退路：从下载模式只用按键进入 TWRP，Windows 笔记本能识别下载模式。待查：菜单高亮的是第二项；panic 后其他核心没有停下；8 个核心是否都已启动。\n- **2026-12-30**：**AMFI 的电源管理器问题解决，真机测试可以无人操作。** `Gts7lPlatform` 发布原版 `ApplePMGRNub`，真机日志为 `PMGRAON latched to: ffffffff`，不再 panic。固件启动时写好“下次进 recovery”的标记，内核 panic 或到时后用 PS_HOLD 重启，平板自己回到 TWRP。v2 只写标记没有生效；对照三星内核源码后把重启类型从热重启改成冷重启，v3 生效。`src/remote/test-boot.sh` 完成写入、校验、重启、取日志、恢复，一轮约 2 分钟。\n- **2026-12-30**：**自己的 UFS 只读驱动在 QEMU 通过。** 49800 项单元测试；能识别逻辑单元、读出 GPT 并发布只读磁盘；测试盘没有被改动。\n- **2026-12-30**：**真机读到闪存。** 我们的 UFS 驱动在 T870 上识别 4 个逻辑单元，读出主磁盘 GPT，35 个分区全部有效。此前两次失败的原因：UEFI 启动时断开了除显示以外的所有 SMMU 流，而 UFS 的两条（第 2、3 组，上下文 2、3，转换关闭）由引导程序登记，三星内核也直接沿用。现在固件保留它们。链路为 HS-G3 双通道。\n- **2026-12-30**：iPadOS 系统盘镜像在电脑上制作完成（OS 5.66 GiB，SystemOS 3.08 GiB），还没有写入平板。“演练一次恢复”按决定跳过；`boot` 的写入、校验和恢复已在多轮测试中反复验证。\n- **2026-12-30**：**QEMU 里挂载了 iPadOS 系统卷。** `src/system/make-disk.py` 把 IPSW 里的两个 APFS 容器放进独立的 GPT 分区，原版分区和 APFS 驱动经由我们的 UFS 驱动识别并挂载 `DawnUpdate21H461.J120J121J207J208OS`。随后内核 panic：`rootvp not authenticated after mounting`，设备树里还没有提供系统卷的签名数据（`system-volume-auth-blob`）。\n- **2026-12-30**：**系统卷通过校验，`launchd` 在 QEMU 里启动。** 不使用苹果设备的签名数据，改为自己的逐块校验：`ipados-hashes` 分区存放每个 4 KiB 块的 SHA‑256，顶层摘要写在 boot 镜像里，UFS 驱动每读一块都核对；校验代码有 918 项单元测试。加入 IPSW 自带的信任列表后，`launchd` 通过签名检查并执行 fsck、keybag、usermanagerd 等启动任务，随后因为 `/private/var` 只读而停下，需要数据卷。\n- **2026-12-30**：**CPU 改用 16 KiB 页。** iPadOS 的签名按 16 KiB 页计算，4 KiB 页的内核每次启动都要先读完约 3 GB 共享缓存来换算。上游的 16 KiB 选项只有 XNU 12377 的补丁，对 iPadOS 17 的 10063 不起作用，所以自己加了一个补丁。QEMU 里到达启动任务的时间从 704 秒降到 49 秒。真机启动正常，大核和小核的寄存器都报告支持 16 KiB 页。\n- **2026-12-30**：上游默认用 SPI 1004 起的中断在核心之间发信号，QEMU 里收不到；改用 SGI 后 QEMU 的 8 个核心都响应，真机当时仍只有当前核心响应。\n- **2026-12-30**：**真机 8 个核心全部运行。** 之前以为是信号没有送达，加上启动状态的日志后发现，另外 7 个核心根本没有进入内核：它们启动时缓存还关着，要从内存读 `cpu_ttep`（内核页表地址）和 `sysreg_restore`（页大小等配置），而主核写过这两个变量后没有写回内存。QEMU 不模拟缓存，所以测不出来。补丁 `start-cpu-clean.patch` 在启动从核前写回它们。真机结果：4 个小核和 4 个大核都支持 16 KiB 页，62 个核心间信号全部收到。\n- **2026-12-30**：真机测试脚本改为核对平板的开机编号。v11 那一轮平板没有真正重启，脚本取回了上一轮的日志，该轮结果作废。\n- **2026-12-30**：**QEMU 里挂载了可写的数据卷。** UFS 驱动只允许写入名为 `ipados-data` 的分区，每条写命令发出前重新核对范围，其余分区仍然只读；测试后逐块比较，改动只落在这个分区。`watchdogd` 没有硬件看门狗可用而反复崩溃，launchd 随后让系统 panic，已在数据卷里停用它。之后跑满 170 秒，没有 panic。\n- **2026-12-30**：**平板分区完成。** `userdata` 从 226.2 GiB 缩小到 117.4 GiB，新增 `ipados-os`（5.7 GiB）、`ipados-systemos`（3.1 GiB）、`ipados-hashes`（72 MiB）和 `ipados-data`（100 GiB），其他 34 个分区不变，GPT 主备两份读回一致。缩小后 `/data` 一度无法挂载：平板内核缩小 f2fs 时，在检查点里留下 6 条指向已删除区域的空记录，挂载时被判为损坏，而 `fsck.f2fs` 只提示不算错误。核对这 6 条都不含有效数据后清除，`fsck` 通过，`/data` 在 TWRP 里正常挂载；还没有启动过 Android。演练用的是电脑的 Linux 内核，没有出现这个问题。\n- **2026-12-30**：**iPadOS 在真机上从闪存启动。** 四个分区写入并校验后，v13 镜像从 `ipados-os` 启动，launchd 完成早期启动，数据卷可写挂载，运行到 150 秒定时返回，没有 panic。之后核对，两份分区表、`boot`、系统分区和校验分区都没有变化。取回数据卷里的 `launchd.log`（记录到 launchd 启动后约 32 秒）：`backboardd`、`mobileactivationd` 等服务在运行，没有服务反复崩溃；`webbookmarksd` 因为没有装入 App Cryptex 而无法启动。还没有显示驱动，屏幕上仍是内核日志。\n"
   },
   {
    "id": "hardware",

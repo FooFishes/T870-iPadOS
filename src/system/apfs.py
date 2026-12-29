@@ -244,6 +244,7 @@ def decompress(path, header, fork):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--at', type=int, default=0)
+    parser.add_argument('--skip-bad', action='store_true', help='跳过读不出来的文件并在最后列出，用于查看启动后的数据卷')
     parser.add_argument('image')
     parser.add_argument('directory')
     parser.add_argument('output', nargs='?')
@@ -254,8 +255,17 @@ def main():
         number = dict(volume.children(number)).get(part) or sys.exit(f'{volume.name} 里没有 {args.directory}')
     out = tarfile.open(args.output, 'w', format=tarfile.PAX_FORMAT) if args.output else None
     count = total = 0
+    bad = []
 
     def walk(number, path):
+        try:
+            one(number, path)
+        except (SystemExit, struct.error, zlib.error, IndexError) as error:
+            if not args.skip_bad:
+                raise
+            bad.append(f'{path}：{error}')
+
+    def one(number, path):
         nonlocal count, total
         info = volume.inode(number)
         item, data = tarfile.TarInfo(path), b''
@@ -287,6 +297,8 @@ def main():
     walk(number, '.')
     if out:
         out.close()
+    for line in bad:
+        print(f'跳过 {line}', file=sys.stderr)
     print(f'{volume.name}：{count} 项，{total} 字节', file=sys.stderr)
 
 

@@ -13,6 +13,7 @@ import argparse
 import bisect
 import collections
 import json
+import os
 import re
 import socket
 import struct
@@ -72,13 +73,31 @@ class Monitor:
 
 
 def report_writes(base, overlay):
-    """列出覆盖层里被写过的内容分别落在哪个 GPT 分区。base 是没有被改动的原镜像。"""
+    """列出覆盖层里被写过的内容分别落在哪个 GPT 分区。base 是没有被改动的原镜像。
+    写到 ipados-data 的内容另存为 data-after.img（稀疏文件），可以用 src/system/apfs.py 查看。"""
     with open(base, "rb") as f:
         f.seek(2 * 4096)
         table = f.read(128 * 128)
     parts = [(*struct.unpack_from("<QQ", table, i + 32), table[i + 56 : i + 128].decode("utf-16-le").rstrip("\0"))
              for i in range(0, len(table), 128) if table[i : i + 16] != bytes(16)]
     written = collections.Counter()
+    data = next(((a, b) for a, b, name in parts if name == "ipados-data"), None)
+    after = open(overlay.parent / "data-after.img", "wb") if data else None
+    if after:
+        first_byte, end = data[0] * 4096, (data[1] + 1) * 4096
+        after.truncate(end - first_byte)
+        with open(base, "rb") as f:
+            at = first_byte
+            while at < end:
+                try:
+                    at = os.lseek(f.fileno(), at, os.SEEK_DATA)
+                except OSError:   # 后面没有内容了
+                    break
+                stop = min(os.lseek(f.fileno(), at, os.SEEK_HOLE), end)
+                while at < stop:
+                    chunk = os.pread(f.fileno(), min(1 << 20, stop - at), at)
+                    os.pwrite(after.fileno(), chunk, at - first_byte)
+                    at += len(chunk)
     with open(overlay, "rb") as f:
         head = f.read(104)
         bits, count, first = struct.unpack_from(">I", head, 20)[0], struct.unpack_from(">I", head, 36)[0], struct.unpack_from(">Q", head, 40)[0]
@@ -103,6 +122,8 @@ def report_writes(base, overlay):
                 for k in range(cluster // 4096):
                     if new[k * 4096 : k * 4096 + 4096] != old[k * 4096 : k * 4096 + 4096]:
                         written[next((name for a, b, name in parts if a <= at + k <= b), "分区之外")] += 1
+                        if after and data[0] <= at + k <= data[1]:
+                            os.pwrite(after.fileno(), new[k * 4096 : k * 4096 + 4096], (at + k - data[0]) * 4096)
     print("改动过的块：" + ("，".join(f"{name} {n}" for name, n in written.items()) or "没有"))
     return set(written)
 
