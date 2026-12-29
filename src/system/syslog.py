@@ -7,6 +7,7 @@
 """
 import argparse
 import bisect
+import multiprocessing
 import re
 import struct
 import sys
@@ -302,7 +303,7 @@ class Reader:
                 message, library, subsystem = self.message(process, kind, flags, where, data, private, (first, second), large)
             except (struct.error, IndexError):
                 message, library, subsystem = f"<无法解读 {kind} {flags:#x}>", "?", ""
-            yield when, process[0], self.strings(process[1]).name, thread, level, KINDS.get(kind, "?"), library, subsystem, message
+            yield boot, when, process[0], self.strings(process[1]).name, thread, level, KINDS.get(kind, "?"), library, subsystem, message
 
     def message(self, process, kind, flags, where, data, private, owner, large):
         _, main, shared, loaded, subsystems = process
@@ -378,23 +379,39 @@ def names_from_launchd(db):
     return {int(pid): name for name, pid in re.findall(r"Successfully spawned (\S+)\[(\d+)\]", data)}
 
 
+def decode(path):
+    """解码一个文件，在单独的进程里运行。返回各条记录和出错说明。"""
+    rows = []
+    try:
+        for row in Reader(path.parents[2]).entries(path):
+            rows.append(row)
+    except (ValueError, struct.error, IndexError) as error:   # 没写完的文件
+        return rows, f"{path.name}：后面的内容读不出来（{error}）"
+    return rows, None
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("db", type=Path)
     p.add_argument("--process", help="只看这些程序，逗号分隔")
     p.add_argument("--errors", action="store_true", help="只看错误")
+    p.add_argument("--last-boot", action="store_true", help="只看最近一次开机。平板没有真实时钟，每次开机的时间都从同一刻算起")
     a = p.parse_args()
     wanted = set(a.process.split(",")) if a.process else None
-    reader, rows = Reader(a.db), []
-    for folder in ("Persist", "Special", "HighVolume", "Signpost"):
-        for path in sorted((a.db / "diagnostics" / folder).glob("*.tracev3")):
-            try:
-                rows += reader.entries(path)
-            except (ValueError, struct.error, IndexError) as error:   # 没写完的文件
-                print(f"{path.name}：后面的内容读不出来（{error}）", file=sys.stderr)
-    rows.sort(key=lambda row: row[0])
+    paths = [path for folder in ("Persist", "Special", "HighVolume", "Signpost")
+             for path in sorted((a.db / "diagnostics" / folder).glob("*.tracev3"))]
+    rows, boots = [], {}   # 开机的先后按 Persist 文件的编号，它们按时间顺序写入
+    with multiprocessing.Pool() as pool:
+        for part, problem in pool.imap(decode, paths, chunksize=1):
+            for row in part:
+                boots.setdefault(row[0], len(boots))
+            rows += part
+            if problem:
+                print(problem, file=sys.stderr)
+    rows = [row for row in rows if not a.last_boot or boots[row[0]] == len(boots) - 1]
+    rows.sort(key=lambda row: (boots[row[0]], row[1]))
     known = names_from_launchd(a.db)
-    for when, pid, name, thread, level, kind, library, subsystem, message in rows:
+    for _, when, pid, name, thread, level, kind, library, subsystem, message in rows:
         if re.fullmatch("[0-9A-F]{8}", name):
             name = "kernel" if pid == 0 else known.get(pid, name)
         if wanted and name not in wanted or a.errors and level < 0x10:
