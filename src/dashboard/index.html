@@ -1,111 +1,138 @@
 <!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>T870 iPadOS 移植</title>
-<meta name="claude:search" content="Project hub for porting iPadOS to a Galaxy Tab S7 tablet. Shows phase progress on a drawn tablet, task lists, open problems, measured hardware, memory and partition maps, a file checklist and a searchable document reader. Dark plum page with rose accents. Also known as project dashboard, dev log, documentation viewer.">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@300;600&family=Inter:wght@400;600&display=swap">
+<meta name="claude:search" content="Multi-page project hub for porting iPadOS to a Galaxy Tab S7. A sidebar switches between an overview with a drawn tablet whose lock screen shows progress rings, tasks by phase, open problems, device specs with memory and storage maps, a file checklist and a searchable document reader. Light porcelain or dark theme with raspberry and bronze. Also known as project dashboard, dev log, documentation viewer.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;700&display=swap">
 <style>
-:root{color-scheme:dark;--bg:#1a0f1f;--up:#271830;--line:#46324f;--ink:#fff;--soft:#c9b8d2;--dusk:#8f7aa8;--rose:#ff8fa3}
-*{box-sizing:border-box;min-width:0}html{scroll-padding-top:72px;scroll-behavior:smooth}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 Inter,"PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;overflow-x:clip}
-.band{padding:clamp(32px,4vw,60px) max(5vw,16px)}.band>*{max-width:1240px;margin-inline:auto}
-h1,h2,h3{font-family:"Inter Tight","PingFang SC","Microsoft YaHei",sans-serif;font-weight:600;line-height:1.15;margin:0}
-h1{font-size:clamp(32px,4vw,46px);word-break:keep-all}h2{font-size:clamp(26px,3vw,36px);margin-bottom:24px}h3{font-size:19px}
-p{margin:0}a{color:var(--rose);text-underline-offset:3px}code{overflow-wrap:anywhere;font:.92em Consolas,Menlo,monospace}
-:focus-visible{outline:2px solid var(--rose);outline-offset:3px;border-radius:4px}
-nav{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line);display:flex;gap:4px;overflow-x:auto;padding:0 max(5vw - 12px,4px)}
-nav a{flex:none;color:var(--soft);text-decoration:none;padding:11px 12px;min-height:44px}nav a:hover{color:var(--ink)}
-.hero{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,7fr);gap:clamp(24px,4vw,56px);align-items:center}
-.big{font:300 clamp(72px,10vw,132px)/1 "Inter Tight",sans-serif;margin:20px 0 4px;letter-spacing:-.03em}.big small{font-size:.4em;color:var(--dusk);letter-spacing:0}
-.soft{color:var(--soft)}.next{margin-top:22px;padding-top:18px;border-top:1px solid var(--line)}
-.tab{position:relative;margin-top:18px;padding:clamp(9px,1.5vw,18px);border-radius:clamp(16px,2.4vw,30px);background:linear-gradient(155deg,#e9b9a8,#a86f62 45%,#7a4a45);box-shadow:0 26px 0 -12px #100814}
-.tab:before{content:"";position:absolute;left:14%;right:22%;top:-15px;height:11px;border-radius:9px 3px 3px 9px;background:linear-gradient(#f0c9bb,#9c6559)}
-.scr{background:#0b060e;border-radius:clamp(8px,1.2vw,15px);aspect-ratio:16/10;display:flex;flex-direction:column;justify-content:space-evenly;padding:3.5% 5%}
-.scr div{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 12px;font-size:clamp(13px,1.5vw,18px);line-height:1.35}
-.scr i{grid-column:1/-1;height:clamp(5px,.8vw,9px);background:#33223c;border-radius:9px;margin-top:4px;overflow:hidden}.scr b{display:block;height:100%;background:var(--rose)}
-.scr span+span{color:var(--soft)}
-.alt{background:var(--up)}
-.head{display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px 24px;margin-bottom:24px}.head h2{margin:0}
-button,input{font:inherit;color:inherit;min-height:44px;border-radius:8px;border:1px solid var(--dusk);background:none;padding:8px 14px}button{cursor:pointer}
-button[aria-pressed=true]{background:var(--rose);border-color:var(--rose);color:#1a0f1f;font-weight:600}
-.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:36px 44px}
-ul{list-style:none;margin:12px 0 0;padding:0}.tasks li{position:relative;padding:6px 0 6px 30px;color:var(--ink)}
-.tasks li:before{content:"";position:absolute;left:2px;top:12px;width:14px;height:14px;border:2px solid var(--dusk);border-radius:50%}
-.tasks .d{color:#b9a8c6}.tasks .d:before{background:var(--rose);border-color:var(--rose)}
-.open .d{display:none}.none{display:none}.open .none{display:block;color:var(--soft);margin-top:12px}
-.rows>div{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:4px 32px;padding:14px 0;border-top:1px solid var(--line)}
-dl{margin:12px 0 0}dl div{display:grid;grid-template-columns:7em minmax(0,1fr);gap:14px;padding:9px 0;border-top:1px solid var(--line)}dt{color:var(--soft)}dd{margin:0;overflow-wrap:anywhere}
-.map{margin-top:44px}.strip{display:flex;height:64px;margin:14px 0 10px;gap:2px;position:relative}.strip>span{background:var(--dusk);min-width:2px}.strip .hot{background:var(--rose)}.strip .gap{background:none;border:1px dashed var(--line)}
-.mark{position:absolute;top:-8px;bottom:-8px;width:3px;background:#fff}.keys{display:flex;flex-wrap:wrap;gap:4px 24px;color:var(--soft);font-size:15px}.keys b{color:var(--ink);font-weight:600}
-.st{color:var(--rose);font-weight:600;white-space:nowrap}.st.m{color:var(--soft);font-weight:400}
-table{border-collapse:collapse;width:100%}td,th{text-align:start;vertical-align:top;padding:9px 14px 9px 0;border-top:1px solid var(--line)}th{color:var(--soft);font-weight:400}
-.reader{display:grid;grid-template-columns:240px minmax(0,1fr);gap:24px 52px}#list{display:grid;gap:4px;align-content:start}
-#list button{text-align:start;border:0;line-height:1.35}#list small{display:block;font-size:13px;opacity:.75;overflow-wrap:anywhere}
-#q{width:min(100%,280px)}#doc{overflow-wrap:break-word}#doc h1{font-size:30px;margin-bottom:16px}#doc h2{font-size:22px;margin:34px 0 10px}#doc p,#doc ul{max-width:70ch;margin:12px 0}
-#doc ul,#doc ol{padding-left:22px;list-style:disc}#doc ol{list-style:decimal}#doc li:has(>input){list-style:none;margin-left:-22px}#doc input{min-height:0;accent-color:var(--rose)}
-#doc pre{background:#0b060e;padding:16px;border-radius:8px}#doc blockquote{margin:16px 0;padding:12px 18px;background:var(--bg);border-radius:8px}#doc table{margin:14px 0}.scroll,pre{overflow-x:auto}
-.scroll td:first-child{min-width:7em}.scroll td{min-width:6em}
-@media(max-width:820px){.hero,.reader{grid-template-columns:minmax(0,1fr)}#list{display:flex;overflow-x:auto}#list button{flex:none;max-width:210px}}
-@media(max-width:600px){.rows>div{grid-template-columns:minmax(0,1fr)}table{font-size:14px}}
-@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+:root{color-scheme:light dark;--bg:light-dark(#fff,#151214);--side:light-dark(#f6f3f5,#1c181b);--ink:light-dark(#1e191d,#f5f0f2);--soft:light-dark(#6b6068,#aea2a9);--line:light-dark(#e9e3e7,#332c31);--acc:light-dark(#b0355a,#ff93ab);--tint:light-dark(#fbeaef,#3b212b);--on:light-dark(#fff,#2a0f18);--bar:light-dark(#d9cfd5,#4a4047);--brz:light-dark(#c4907f,#b9826f);--up:light-dark(#fff,#322b30)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 Figtree,"Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased;overflow-x:clip}
+h1,h2,h3,p,ul,dl,dd{margin:0;padding:0}ul{list-style:none}h1{font-size:clamp(28px,3.2vw,38px);font-weight:700;line-height:1.2;letter-spacing:-.01em}h2{font-size:18px;font-weight:600;line-height:1.4}
+a{color:var(--acc);text-underline-offset:3px}button,input{font:inherit;color:inherit}button{cursor:pointer;border:0;background:none;text-align:start}
+code{font:.9em ui-monospace,Consolas,Menlo,monospace;overflow-wrap:anywhere}.soft{color:var(--soft)}small{font-size:14px;line-height:1.5}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+svg.i{width:21px;height:21px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none}
+#app{display:grid;grid-template-columns:228px minmax(0,1fr);min-height:100%}
+aside{position:sticky;top:0;height:100vh;background:var(--side);padding:28px 14px 22px;display:flex;flex-direction:column;gap:26px}
+.me{padding:0 12px}.me b{display:block;font-size:18px;line-height:1.3}
+nav{display:grid;gap:3px}nav a{display:flex;align-items:center;gap:12px;min-height:44px;padding:0 12px;border-radius:11px;color:var(--soft);text-decoration:none;font-weight:500;transition:background .15s,color .15s}
+nav a:hover{color:var(--ink);background:color-mix(in srgb,var(--ink) 5%,transparent)}nav a[aria-current]{background:var(--up);color:var(--acc);box-shadow:0 1px 3px #0000001a}
+nav em{margin-inline-start:auto;font-style:normal;font-size:14px;color:var(--soft)}aside footer{margin-top:auto;padding:0 12px;font-size:14px;color:var(--soft);line-height:1.7}
+main{padding:clamp(26px,3.6vw,52px) clamp(18px,4.4vw,68px) 64px;max-width:1340px;width:100%}
+.v{display:none}.v.on{display:block;animation:in .22s ease-out}@keyframes in{from{opacity:0;transform:translateY(6px)}}
+.top{display:flex;flex-wrap:wrap;align-items:end;justify-content:space-between;gap:14px 28px;margin-bottom:clamp(22px,2.6vw,36px)}.top p{margin-top:6px;color:var(--soft)}
+.seg{display:inline-flex;background:var(--side);border-radius:12px;padding:4px}.seg button{min-height:40px;padding:0 16px;border-radius:9px;color:var(--soft);font-weight:500}.seg button[aria-pressed=true]{background:var(--up);color:var(--ink);box-shadow:0 1px 3px #0000001f}
+.ring{display:block;transform:rotate(-90deg)}.ring circle{fill:none;stroke-width:3.4}.ring .t{stroke:var(--bar)}.ring .f{stroke:var(--acc);stroke-linecap:round}
+/* 总览 */
+.ov{display:grid;grid-template-columns:minmax(0,1.72fr) minmax(0,1fr);gap:clamp(26px,3.4vw,54px);align-items:center}
+.pad{container-type:inline-size;padding:3px;border-radius:26px;background:linear-gradient(150deg,#f3d5ca,#b87f6e 38%,#e2b5a6 62%,#8a5649);box-shadow:0 30px 50px -28px #5b2a2a80}
+.bez{position:relative;background:#0a0809;border-radius:23px;padding:3.1%}.bez:before{content:"";position:absolute;top:1.1%;left:50%;width:7px;height:7px;margin-left:-3px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#4a5670,#14161d 70%)}
+.scr{position:relative;aspect-ratio:16/10;border-radius:9px;overflow:hidden;color:#fff;display:flex;flex-direction:column;align-items:center;text-align:center;padding:4.6cqw 3cqw 3.4cqw}
+.scr>svg.w{position:absolute;inset:0;width:100%;height:100%}.scr>*{position:relative}.scr>svg.w{position:absolute}
+.scr .day{font-size:clamp(13px,2.5cqw,19px);font-weight:500}.scr .pc{font-size:17cqw;font-weight:600;line-height:1.02;letter-spacing:-.04em;font-variant-numeric:tabular-nums}.pc span{font-size:.45em;letter-spacing:0;margin-inline-start:.06em}
+.wid{margin-top:auto;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));width:100%;gap:1cqw}.wid a{color:#fff;text-decoration:none;font-size:13px;line-height:1.3;display:flex;flex-direction:column;align-items:center;gap:7px;border-radius:12px}
+.wid u{position:relative;display:grid;place-items:center;width:clamp(42px,9cqw,68px);text-decoration:none;border-radius:50%;background:#1c0c1666}.wid u b{position:absolute;font-weight:600;font-size:clamp(13px,2.1cqw,16px)}.wid .ring{width:100%}.wid .t{stroke:#ffffff3d}.wid .f{stroke:#fff}
+@container(max-width:560px){.wid a>span{display:none}}
+.nx h2{color:var(--soft);font-weight:500;font-size:16px}.nx .now{font-size:clamp(21px,2.1vw,27px);font-weight:600;line-height:1.4;margin:6px 0 20px}.nx li{display:flex;gap:12px;padding:11px 0;border-top:1px solid var(--line)}
+.dot{width:19px;height:19px;margin-top:4px;border-radius:50%;border:1.8px solid var(--bar);flex:none;display:grid;place-items:center}.dot.d{background:var(--acc);border-color:var(--acc);color:var(--on)}.dot svg{width:12px;height:12px;stroke-width:3}
+.low{display:grid;grid-template-columns:minmax(0,1.72fr) minmax(0,1fr);gap:clamp(26px,3.4vw,54px);margin-top:clamp(36px,4vw,60px)}.low h2{margin-bottom:12px}
+.tl li{position:relative;padding:0 0 18px 26px}.tl li:before{content:"";position:absolute;left:3px;top:9px;width:9px;height:9px;border-radius:50%;background:var(--acc)}.tl li:not(:last-child):after{content:"";position:absolute;left:7px;top:22px;bottom:-5px;width:1px;background:var(--line)}
+.st{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 18px;align-items:center;padding:13px 0;border-top:1px solid var(--line);text-decoration:none;color:inherit}.st b{font-size:28px;font-weight:600;line-height:1.1;min-width:3.1em;font-variant-numeric:tabular-nums}
+/* 任务、文档 */
+.md{display:grid;grid-template-columns:264px minmax(0,1fr);gap:clamp(26px,4vw,64px);align-items:start}
+.pick{display:grid;gap:4px}.pick button{display:flex;align-items:center;gap:13px;width:100%;min-height:58px;padding:8px 13px;border-radius:13px;line-height:1.35;font-weight:500}.pick button:hover{background:var(--side)}.pick button[aria-pressed=true]{background:var(--tint);color:var(--acc)}
+.pick small{display:block;color:var(--soft);font-weight:400;overflow-wrap:anywhere}.pick .ring{width:34px;flex:none}
+.pane h2{font-size:25px;font-weight:700}.pane .soft{margin:4px 0 16px}.tk li{display:flex;gap:14px;padding:14px 0;border-top:1px solid var(--line)}.tk .d+span{color:var(--soft)}
+/* 问题 */
+.pr li{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:6px 48px;padding:24px 0;border-top:1px solid var(--line)}.pr p:first-child{font-size:19px;font-weight:600;line-height:1.5}
+/* 设备 */
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:36px clamp(30px,4vw,64px)}dl div{display:grid;grid-template-columns:6.4em minmax(0,1fr);gap:16px;padding:12px 0;border-top:1px solid var(--line)}.two h2{margin-bottom:12px}dt{color:var(--soft)}dd{overflow-wrap:anywhere}
+.say{font-size:clamp(20px,2.2vw,26px);font-weight:600;line-height:1.45;max-width:40em;text-wrap:balance;margin-bottom:30px}.say em{font-style:normal;color:var(--acc)}
+.lane{margin-bottom:26px}.lane p{display:flex;justify-content:space-between;gap:16px;margin-bottom:8px;font-weight:500}.strip{display:flex;height:62px;border-radius:12px;overflow:hidden;background:var(--side)}.strip span{background:var(--brz);min-width:3px;box-shadow:inset -2px 0 var(--bg)}.strip .hot{background:var(--acc)}.strip .no{background:none;box-shadow:none}
+.ax{display:flex;justify-content:space-between;color:var(--soft);font-size:14px}
+.zoom{height:40px;display:block;width:100%;margin:2px 0;fill:var(--line)}.bars li{display:grid;grid-template-columns:7em minmax(0,1fr) 5.5em;gap:16px;align-items:center;padding:10px 0}.bars i{height:12px;border-radius:9px;background:var(--side);overflow:hidden}.bars i b{display:block;height:100%;min-width:3px;border-radius:9px;background:var(--brz)}.bars span:last-child{text-align:end;font-variant-numeric:tabular-nums}
+/* 文件 */
+.fg{margin-bottom:40px}.fg h2{display:flex;justify-content:space-between;gap:16px;margin-bottom:12px}.fg h2 span{font-weight:400;color:var(--soft);font-size:16px}
+.fr{display:grid;grid-template-columns:minmax(0,1fr) 6em 6.6em;gap:4px 20px;align-items:center;padding:14px 0;border-top:1px solid var(--line)}.fr small{display:block;color:var(--soft)}.fr>span:nth-child(2){text-align:end;color:var(--soft)}
+.pill{justify-self:end;display:inline-flex;align-items:center;gap:6px;padding:3px 12px;border-radius:99px;font-size:14px;font-weight:500;background:var(--tint);color:var(--acc)}.pill svg{width:13px;height:13px;stroke-width:2.8}.pill.m{background:var(--side);color:var(--soft)}
+/* 文档 */
+.find{position:relative;width:min(100%,264px);display:block}.find svg{position:absolute;left:13px;top:12px;color:var(--soft)}#q{width:100%;min-height:44px;border:1px solid transparent;border-radius:12px;background:var(--side);padding:0 12px 0 43px}#q:focus{border-color:var(--acc);outline:0}
+#doc{max-width:820px}#doc h1{font-size:30px;margin-bottom:18px}#doc h2{font-size:21px;margin:38px 0 12px}#doc p,#doc ul,#doc ol{margin:12px 0}#doc ul{list-style:disc;padding-left:22px}#doc ol{padding-left:22px}#doc li{margin:5px 0}#doc li:has(>input){list-style:none;margin-left:-22px}#doc input{accent-color:var(--acc);margin-inline-end:8px}
+#doc blockquote{margin:18px 0;padding:4px 20px;background:var(--tint);border-radius:12px}#doc pre{background:var(--side);padding:16px 18px;border-radius:12px;line-height:1.6}#doc :not(pre)>code{background:var(--side);padding:2px 6px;border-radius:6px}.scroll,pre{overflow-x:auto}
+table{border-collapse:collapse;width:100%}td,th{text-align:start;vertical-align:top;padding:11px 18px 11px 0;border-top:1px solid var(--line);min-width:6.5em}th{color:var(--soft);font-weight:500;border-top:0}
+.nil{padding:28px 0;color:var(--soft)}
+@media(max-width:1080px){.md{grid-template-columns:220px minmax(0,1fr)}}
+@media(max-width:900px){#app{display:block}aside{position:fixed;inset:auto 0 0;z-index:5;height:auto;padding:6px max(6px,env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom)) max(6px,env(safe-area-inset-left));border-top:1px solid var(--line)}.me,aside footer,nav em{display:none}
+nav{grid-template-columns:repeat(6,minmax(0,1fr))}nav a{flex-direction:column;justify-content:center;gap:2px;font-size:13px;line-height:1.3;padding:6px 0;min-height:50px}main{padding-top:max(26px,env(safe-area-inset-top));padding-bottom:calc(100px + env(safe-area-inset-bottom))}}
+@media(max-width:760px){.ov,.low,.md,.two{grid-template-columns:minmax(0,1fr)}.pick{display:flex;overflow-x:auto;scrollbar-width:none;margin-inline:-18px;padding:0 18px 6px}.pick button{width:auto;flex:none;max-width:230px}.pick small{display:none}.pick button{min-height:48px}.pr li{grid-template-columns:minmax(0,1fr)}.find{width:100%}
+.fr{grid-template-columns:minmax(0,1fr) auto}.fr>span:nth-child(2){grid-row:2;grid-column:2}.fr>span:empty{display:none}.bars li{grid-template-columns:5.4em minmax(0,1fr) 5em;gap:12px}}
+@media(prefers-reduced-motion:reduce){.v.on{animation:none}nav a{transition:none}}
 </style></head><body>
-<nav aria-label="页面章节"><a href="#top">总览</a><a href="#tasks">任务</a><a href="#problems">问题与记录</a><a href="#device">设备</a><a href="#files">文件</a><a href="#docs">文档</a></nav>
+<div id="app"><aside><div class="me"><b>T870 iPadOS</b><small class="soft">Galaxy Tab S7 移植项目</small></div><nav id="nav" aria-label="页面"></nav><footer><span id="upd"></span><br><a href="https://github.com/FooFishes/T870-iPadOS">GitHub 仓库</a></footer></aside>
 <main>
-<section class="band" id="top"><div class="hero"><div><h1>T870 iPadOS 移植</h1><p class="big" id="n">…</p><p class="soft" id="sum">正在读取项目数据</p><div class="next"><p class="soft">接下来</p><p id="next"></p></div></div>
-<div class="tab"><div class="scr" id="scr"></div></div></div></section>
-<section class="band alt" id="tasks"><div class="head"><h2>任务</h2><button id="only" aria-pressed="false">只看未完成</button></div><div class="cols" id="phases"></div></section>
-<section class="band" id="problems"><h2>待解决问题</h2><div class="rows" id="issues"></div><h2 style="margin-top:52px">开发记录</h2><div id="log"></div></section>
-<section class="band alt" id="device"><h2>我的 T870</h2><div class="cols"><div><h3>硬件</h3><dl id="specs"></dl></div><div><h3>软件</h3><dl id="soft"></dl></div></div>
-<div class="map"><h3>内存：参考移植少配了顶端的一段</h3><div class="strip" id="mem"></div><div class="keys" id="memk"></div></div>
-<div class="map"><h3>存储：iPadOS 的空间要从 userdata 划出</h3><div class="strip" id="disk"></div><div class="keys" id="diskk"></div></div>
-<div class="map"><h3>放大：userdata 之前的分区</h3><div class="strip" id="zoom"></div><div class="keys" id="zoomk"></div></div></section>
-<section class="band" id="files"><h2>文件清单</h2><div class="cols" id="flist"></div></section>
-<section class="band alt" id="docs"><div class="head"><h2>文档</h2><input id="q" type="search" placeholder="搜索全部文档" aria-label="搜索全部文档"></div><div class="reader"><div id="list"></div><article id="doc"></article></div></section>
-</main>
+<section class="v on" id="v-home"><div class="top"><div><h1 id="h">T870 iPadOS 移植</h1><p id="hs">正在读取项目数据</p></div></div>
+<div class="ov"><div class="pad"><div class="bez"><div class="scr"><svg class="w" viewBox="0 0 800 500" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><defs><linearGradient id="a" x2=".4" y2="1"><stop stop-color="#5a1f3f"/><stop offset="1" stop-color="#a4405c"/></linearGradient><linearGradient id="b" x2="1" y2=".6"><stop stop-color="#e79a86"/><stop offset="1" stop-color="#c25a6b"/></linearGradient><linearGradient id="c" x2="1" y2=".5"><stop stop-color="#a23a5a"/><stop offset="1" stop-color="#d9776f"/></linearGradient><linearGradient id="d" x2="1" y2=".4"><stop stop-color="#5b1d3d"/><stop offset="1" stop-color="#8f2f52"/></linearGradient></defs><path fill="url(#a)" d="M0 0h800v500H0z"/><path fill="url(#b)" d="M800 60C640 70 600 210 430 250S130 270 0 390v110h800z"/><path fill="url(#c)" d="M800 190C680 200 610 310 450 335S150 350 0 440v60h800z"/><path fill="url(#d)" d="M800 330c-120 0-200 70-350 85S130 430 0 480v20h800z"/></svg><p class="day" id="day"></p><p class="pc" id="pc"></p><div class="wid" id="wid"></div></div></div></div>
+<div class="nx"><h2>下一步</h2><p class="now" id="now"></p><h2>之后</h2><ul id="then" style="margin-top:8px"></ul></div></div>
+<div class="low"><div><h2>开发记录</h2><ul class="tl" id="log"></ul></div><div id="stats"></div></div></section>
+<section class="v" id="v-tasks"><div class="top"><div><h1>任务</h1><p id="ts"></p></div><div class="seg" id="tf"><button aria-pressed="true">全部</button><button aria-pressed="false">未完成</button></div></div><div class="md"><div class="pick" id="ph"></div><div class="pane" id="tl"></div></div></section>
+<section class="v" id="v-issues"><div class="top"><div><h1>待解决问题</h1><p>左侧是问题，右侧是影响和对策。</p></div></div><ul class="pr" id="is"></ul></section>
+<section class="v" id="v-device"><div class="top"><div><h1>我的 T870</h1><p>除标明参考的内容外，都是在平板上读取的实测值。</p></div><div class="seg" id="df"><button data-h="device" aria-pressed="true">参数</button><button data-h="device-memory">内存</button><button data-h="device-storage">存储</button></div></div><div id="dv"></div></section>
+<section class="v" id="v-files"><div class="top"><div><h1>文件</h1><p>文件只保存在本机，仓库里只有清单。</p></div><div class="seg" id="ff"><button data-s="" aria-pressed="true">全部</button><button data-s="verified" aria-pressed="false">已校验</button><button data-s="missing" aria-pressed="false">缺少</button></div></div><div id="fl"></div></section>
+<section class="v" id="v-docs"><div class="top"><div><h1>文档</h1><p>仓库里的全部说明文档。</p></div><label class="find"><svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg><input id="q" type="search" placeholder="搜索文档内容" aria-label="搜索文档内容"></label></div><div class="md"><div class="pick" id="dl"></div><article id="doc"></article></div></section>
+</main></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"></script>
 <script>{
 const $=i=>document.getElementById(i),e=s=>String(s??'').replace(/[&<>"']/g,c=>`&#${c.charCodeAt()};`),put=(i,a,f)=>$(i).innerHTML=a.map(f).join('');
-const G=2**30,gib=b=>b>=G?(b/G).toFixed(b>=10*G?0:1)+' GiB':b>=2**20?Math.round(b/2**20)+' MiB':Math.round(b/1024)+' KiB',hex=n=>'0x'+n.toString(16);
+const G=2**30,B=4096,gib=b=>b>=G?(b/G).toFixed(b>=10*G?0:1)+' GiB':b>=2**20?Math.round(b/2**20)+' MiB':Math.round(b/1024)+' KiB',hex=n=>'0x'+n.toString(16);
+const svg=p=>`<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${p}</svg>`,tick=svg('<path d="m5 12.5 4.5 4.5L19 7.5"/>');
+const NAV=[['home','总览','<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M8 15.5h8"/>'],['tasks','任务','<path d="m4 7 1.8 1.8L9 5.5M4 16l1.8 1.8L9 14.5M13 7.5h7M13 16.5h7"/>'],['issues','问题','<path d="M12 4 2.8 19.5h18.4zM12 10v4.5M12 17v.1"/>'],['device','设备','<rect x="7" y="7" width="10" height="10" rx="2"/><path d="M10 3.5V7m4-3.5V7m-4 10v3.5m4-3.5v3.5M3.5 10H7m-3.5 4H7m10-4h3.5M17 14h3.5"/>'],['files','文件','<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'],['docs','文档','<path d="M6 3.5h8l4 4v13H6zM14 3.5v4h4M9 12h6m-6 4h6"/>']];
+put('nav',NAV,([i,t,p])=>`<a href="#${i}" data-v="${i}">${svg(p)}<span>${t}</span><em id="c-${i}"></em></a>`);
+const ring=(k,n)=>`<svg class="ring" viewBox="0 0 40 40" aria-hidden="true"><circle class="t" cx="20" cy="20" r="17"/>${k?`<circle class="f" cx="20" cy="20" r="17" pathLength="100" stroke-dasharray="${100*k/n} 100"/>`:''}</svg>`;
+const dot=d=>`<i class="dot ${d?'d':''}">${d?tick:''}</i>`,press=(box,b)=>box.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b)),nd=p=>p.tasks.filter(t=>t.done).length;
 const REPO='https://github.com/FooFishes/T870-iPadOS/blob/main/';
-const dl=([k,v])=>`<div><dt>${e(k)}</dt><dd>${e(v)}</dd></div>`;
-function show(d){
- const all=d.phases.flatMap(p=>p.tasks),done=all.filter(t=>t.done).length,cur=d.phases.find(p=>p.tasks.some(t=>!t.done));
- $('n').innerHTML=`${done}<small> / ${all.length} 项</small>`;
- $('sum').textContent=`${cur?'当前阶段：'+cur.title:'全部完成'}。更新于 ${d.updated}`;
- $('next').textContent=cur?cur.tasks.find(t=>!t.done).text:'没有未完成的任务';
- put('scr',d.phases,p=>{const k=p.tasks.filter(t=>t.done).length;return`<div><span>${e(p.title)}</span><span>${k}/${p.tasks.length}</span><i><b style="width:${100*k/p.tasks.length}%"></b></i></div>`});
- put('phases',d.phases,p=>`<div><h3>${e(p.title)}</h3><ul class="tasks">${p.tasks.map(t=>`<li class="${t.done?'d':''}">${e(t.text)}</li>`).join('')}</ul>${p.tasks.every(t=>t.done)?'<p class="none">已全部完成</p>':''}</div>`);
- $('only').onclick=ev=>{const on=$('phases').classList.toggle('open');ev.currentTarget.setAttribute('aria-pressed',on)};
- put('issues',d.issues,([a,b])=>`<div><p>${e(a)}</p><p class="soft">${e(b)}</p></div>`);
- const days={};for(const l of d.log){const[,day,t]=l.match(/^(\S+?)：(.*)$/)||[,'',l];(days[day]??=[]).push(t)}
- $('log').innerHTML=Object.entries(days).reverse().map(([k,v])=>`<h3>${e(k)}</h3><ul class="tasks">${v.map(t=>`<li class="d" style="color:inherit">${e(t)}</li>`).join('')}</ul>`).join('');
- put('specs',d.specs,dl);put('soft',d.software,dl);
- const lo=d.memory[0][0],top=Math.max(...d.memory.map(m=>m[2])),pc=x=>100*x/(top-lo);let at=lo,h='';
- for(const[s,,x]of[...d.memory].sort((a,b)=>a[0]-b[0])){if(s>at)h+=`<span class="gap" style="width:${pc(s-at)}%"></span>`;
-  const m=Math.max(s,Math.min(x,d.refTop));if(m>s)h+=`<span style="width:${pc(m-s)}%"></span>`;if(x>m)h+=`<span class="hot" style="width:${pc(x-m)}%"></span>`;at=x}
- $('mem').innerHTML=h+`<span class="mark" style="left:${pc(d.refTop-lo)}%"></span>`;
- $('memk').innerHTML=`<span>起点 <b>${hex(lo)}</b></span><span>白线：参考移植的顶端 <b>${hex(d.refTop)}</b></span><span>本机顶端 <b>${hex(top)}</b></span><span>粉色：未覆盖的 <b>${gib(top-d.refTop)}</b></span>`;
- const B=4096,u=d.parts.find(p=>p[0]==='userdata'),pre=u[1]*B,us=u[2]*B,rest=d.parts.filter(p=>p!==u).sort((a,b)=>b[2]-a[2]),oth=pre-rest.reduce((s,p)=>s+p[2]*B,0);
- $('disk').innerHTML=`<span style="flex:${pre/G}"></span><span class="hot" style="flex:${us/G}"></span>`;
- $('diskk').innerHTML=`<span>系统与固件分区 <b>${gib(pre)}</b></span><span>粉色：userdata <b>${gib(us)}</b></span>`;
- const z=[...rest.map(p=>[p[0],p[2]*B]),['其他分区',oth]].sort((a,b)=>b[1]-a[1]);
- put('zoom',z,([,s])=>`<span style="flex:${s/G}"></span>`);put('zoomk',z,([k,s])=>`<span>${e(k)} <b>${gib(s)}</b></span>`);
+function start(d){
+ const all=d.phases.flatMap(p=>p.tasks),done=all.filter(t=>t.done).length,ci=Math.max(0,d.phases.findIndex(p=>nd(p)<p.tasks.length)),todo=d.phases.flatMap((p,i)=>p.tasks.filter(t=>!t.done).map(t=>({...t,p:p.title})));
+ const ok=d.files.filter(f=>f.status==='verified').length;
+ $('upd').textContent='更新于 '+d.updated;$('c-tasks').textContent=todo.length||'';$('c-issues').textContent=d.issues.length||'';
+ $('h').textContent=todo.length?`正在进行：${d.phases[ci].title}`:'全部任务已完成';$('hs').textContent=`在 Galaxy Tab S7 上移植 iPadOS 17.7.11，已完成 ${done} 项，还剩 ${todo.length} 项。`;
+ const[,mo,da]=d.updated.split('-');$('day').textContent=`${+mo}月${+da}日`;$('pc').innerHTML=`${Math.round(100*done/all.length)}<span>%</span>`;
+ put('wid',d.phases,(p,i)=>`<a href="#tasks-${i}" aria-label="${e(p.title)}，${nd(p)}/${p.tasks.length}"><u>${ring(nd(p),p.tasks.length)}<b>${nd(p)}/${p.tasks.length}</b></u><span>${e(p.title)}</span></a>`);
+ $('now').textContent=todo[0]?.text??'没有未完成的任务';put('then',todo.slice(1,5),t=>`<li>${dot(0)}<span>${e(t.text)}</span></li>`);
+ put('log',[...d.log].reverse(),l=>{const m=l.match(/^(\S+?)：(.*)$/)||[,'',l];return`<li><small class="soft">${e(m[1])}</small><br>${e(m[2])}</li>`});
+ $('stats').innerHTML=`<h2>当前状况</h2><a class="st" href="#issues"><b>${d.issues.length}</b><span>个问题待解决</span></a><a class="st" href="#files"><b>${ok}/${d.files.length}</b><span>项文件已备齐并校验</span></a><a class="st" href="#docs"><b>${d.docs.length}</b><span>篇文档</span></a>`;
+ // 任务
+ let ph=ci,only=false;$('ts').textContent=`共 ${all.length} 项，分 ${d.phases.length} 个阶段。`;
+ const tasks=()=>{put('ph',d.phases,(p,i)=>`<button data-i="${i}" aria-pressed="${i===ph}">${ring(nd(p),p.tasks.length)}<span>${e(p.title)}<small>${nd(p)} / ${p.tasks.length} 完成</small></span></button>`);
+  const p=d.phases[ph],l=p.tasks.filter(t=>!only||!t.done);$('tl').innerHTML=`<h2>${e(p.title)}</h2><p class="soft">已完成 ${nd(p)} 项，共 ${p.tasks.length} 项</p>`+(l.length?`<ul class="tk">${l.map(t=>`<li>${dot(t.done)}<span>${e(t.text)}</span></li>`).join('')}</ul>`:'<p class="nil">这个阶段已全部完成。</p>')};
+ $('ph').onclick=v=>{const b=v.target.closest('button');if(b)location.hash='tasks-'+b.dataset.i};$('tf').onclick=v=>{const b=v.target.closest('button');if(!b)return;only=b.textContent==='未完成';press($('tf'),b);tasks()};
+ put('is',d.issues,([a,b])=>`<li><p>${e(a)}</p><p class="soft">${e(b)}</p></li>`);
+ // 设备
+ const rows=l=>`<dl>${l.map(([k,v])=>`<div><dt>${e(k)}</dt><dd>${e(v)}</dd></div>`).join('')}</dl>`;
+ const lo=d.memory[0][0],top=Math.max(...d.memory.map(m=>m[2])),pc=x=>100*x/(top-lo),seg=max=>{let at=lo,h='';for(const[s,,x]of[...d.memory].sort((a,b)=>a[0]-b[0])){if(s>=max)break;if(s>at)h+=`<span class="no" style="width:${pc(s-at)}%"></span>`;const m=Math.min(x,d.refTop,max);if(m>s)h+=`<span style="width:${pc(m-s)}%"></span>`;if(x>d.refTop&&max>d.refTop)h+=`<span class="hot" style="width:${pc(x-Math.max(s,d.refTop))}%"></span>`;at=x}return h};
+ const u=d.parts.find(p=>p[0]==='userdata'),pre=u[1]*B,us=u[2]*B,rest=d.parts.filter(p=>p!==u),z=[...rest.map(p=>[p[0],p[2]*B]),['其他分区',pre-rest.reduce((s,p)=>s+p[2]*B,0)]].sort((a,b)=>b[1]-a[1]),cut=100*pre/(pre+us);
+ const DEV={device:()=>`<div class="two"><div><h2>硬件</h2>${rows(d.specs)}</div><div><h2>软件</h2>${rows(d.software)}</div></div>`,
+ 'device-memory':()=>`<p class="say">参考移植只配置到 ${hex(d.refTop)}，我的平板还有 <em>${gib(top-d.refTop)}</em> 在它之上。</p><div class="lane"><p><span>我的 T870</span><span class="soft">顶端 ${hex(top)}</span></p><div class="strip">${seg(top)}</div></div><div class="lane"><p><span>参考 T870 移植</span><span class="soft">顶端 ${hex(d.refTop)}</span></p><div class="strip">${seg(d.refTop)}</div></div><div class="ax"><span>${hex(lo)}</span><span>${hex(top)}</span></div><p class="soft" style="margin-top:20px">空白处是地址空洞。参考移植一行只按顶端地址画出，它的第一段长度也与本机略有不同，见 <a href="#doc-hardware">本机硬件实测</a>。</p>`,
+ 'device-storage':()=>`<p class="say">userdata 占了 <em>${gib(us)}</em>，iPadOS 的分区要从这里划出。</p><div class="lane" style="margin:0"><p><span>整块存储</span><span class="soft">共 ${gib(pre+us)}</span></p><div class="strip"><span style="width:${cut}%"></span><span class="hot" style="flex:1"></span></div></div><svg class="zoom" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"><path d="M0 0H${cut}L100 40H0z"/></svg><p style="font-weight:500">userdata 之前的 ${gib(pre)}</p><ul class="bars">${z.map(([k,s])=>`<li><span>${e(k)}</span><i><b style="width:${100*s/z[0][1]}%"></b></i><span>${gib(s)}</span></li>`).join('')}</ul>`};
+ const dev=k=>{$('dv').innerHTML=DEV[k]();press($('df'),$('df').querySelector(`[data-h=${k}]`))};$('df').onclick=v=>{const b=v.target.closest('button');if(b)location.hash=b.dataset.h};
+ // 文件
  const S={verified:'已校验',present:'未校验',missing:'缺少'};
- put('flist',[['t870','从我的平板取得'],['third-party','Apple 与三星官方文件']],([k,t])=>{const f=d.files.filter(x=>x.dir===k),g={};
-  for(const x of f){const c=x.path.lastIndexOf('/'),dir=x.path.slice(0,c+1),multi=dir.startsWith('firmware/')&&c<x.path.length-1;const key=multi?dir+x.status:x.path;(g[key]??={...x,path:multi?dir:x.path,names:[]}).names.push(x.path.slice(c+1));if(multi)g[key].note=g[key].names.join('、')}
-  return`<div><h3>${t}</h3><p class="soft">${f.filter(x=>x.status==='verified').length} / ${f.length} 已校验</p><table style="margin-top:12px"><tbody>${Object.values(g).map(x=>`<tr><td><code>${e(x.path)}</code><br><small class="soft">${e(x.note)}${x.size?'，'+gib(x.size):''}</small></td><td class="st ${x.status==='missing'?'m':''}">${S[x.status]||e(x.status)}</td></tr>`).join('')}</tbody></table></div>`});
- let id=d.docs[0].id;
- const list=()=>{const q=$('q').value.trim().toLowerCase(),m=d.docs.filter(x=>!q||(x.title+x.path+x.md).toLowerCase().includes(q));
-  $('list').innerHTML=m.map(x=>`<button data-id="${e(x.id)}" aria-pressed="${x.id===id}">${e(x.title)}<small>${e(x.path)}</small></button>`).join('')||'<p class="soft">没有匹配的文档</p>'};
- const open=i=>{const x=d.docs.find(v=>v.id===i);if(!x)return;id=i;const a=$('doc');
-  a.innerHTML=DOMPurify.sanitize(marked.parse(x.md));
+ const files=s=>{$('fl').innerHTML=[['t870','从我的平板取得'],['third-party','Apple 与三星官方文件']].map(([k,t])=>{const f=d.files.filter(x=>x.dir===k),g={};
+  for(const x of f.filter(x=>!s||x.status===s)){const c=x.path.lastIndexOf('/'),m=x.path.startsWith('firmware/')&&c<x.path.length-1&&x.status!=='missing',key=m?x.path.slice(0,c+1):x.path;(g[key]??={...x,path:key,n:[]}).n.push(x.path.slice(c+1));if(m)g[key].note=g[key].n.join('、')}
+  const l=Object.values(g);return`<div class="fg"><h2>${t}<span>${f.filter(x=>x.status==='verified').length} / ${f.length} 已校验</span></h2>${l.map(x=>`<div class="fr"><span><code>${e(x.path)}</code><small>${e(x.note)}</small></span><span>${x.size?gib(x.size):''}</span><span class="pill ${x.status==='verified'?'':'m'}">${x.status==='verified'?tick:''}${S[x.status]||e(x.status)}</span></div>`).join('')||'<p class="nil">没有符合条件的文件。</p>'}</div>`}).join('')};
+ $('ff').onclick=v=>{const b=v.target.closest('button');if(b){press($('ff'),b);files(b.dataset.s)}};files('');
+ // 文档
+ let id=d.docs[0].id;const list=()=>{const q=$('q').value.trim().toLowerCase(),l=d.docs.filter(x=>!q||(x.title+x.path+x.md).toLowerCase().includes(q));$('dl').innerHTML=l.map(x=>`<button data-id="${e(x.id)}" aria-pressed="${x.id===id}"><span>${e(x.title)}<small>${e(x.path)}</small></span></button>`).join('')||'<p class="nil">没有匹配的文档。</p>'};
+ const open=i=>{const x=d.docs.find(v=>v.id===i)||d.docs[0];id=x.id;const a=$('doc');a.innerHTML=DOMPurify.sanitize(marked.parse(x.md));
   a.querySelectorAll('table').forEach(t=>{const w=document.createElement('div');w.className='scroll';t.replaceWith(w);w.append(t)});
-  a.querySelectorAll('a[href]').forEach(l=>{const r=l.getAttribute('href');if(/^(https?:|#)/.test(r))return;
-   const p=new URL(r,'http://x/'+x.path).pathname.slice(1),t=d.docs.find(v=>v.path===p);l.href=t?'#doc-'+t.id:REPO+p});list()};
- $('list').onclick=ev=>{const b=ev.target.closest('button');if(b)location.hash='doc-'+b.dataset.id};
- $('q').oninput=list;
- const route=()=>{const m=location.hash.match(/^#doc-(.+)$/);if(m){open(m[1]);$('docs').scrollIntoView()}};
- addEventListener('hashchange',route);open(id);route();
+  a.querySelectorAll('a[href]').forEach(l=>{const r=l.getAttribute('href');if(/^(https?:|#)/.test(r))return;const p=new URL(r,'http://x/'+x.path).pathname.slice(1),t=d.docs.find(v=>v.path===p);l.href=t?'#doc-'+t.id:REPO+p});list()};
+ $('dl').onclick=v=>{const b=v.target.closest('button');if(b)location.hash='doc-'+b.dataset.id};$('q').oninput=list;
+ const go=()=>{const h=location.hash.slice(1);let v='home',m;if(m=h.match(/^tasks(?:-(\d+))?$/)){v='tasks';if(d.phases[m[1]])ph=+m[1]}else if(DEV[h]){v='device'}else if(m=h.match(/^doc-(.+)$/)){v='docs';id=m[1]}else if(NAV.some(n=>n[0]===h))v=h;
+  const was=document.querySelector('.v.on').id;if(v==='tasks')tasks();if(v==='device')dev(h);if(v==='docs')open(id);
+  document.querySelectorAll('.v').forEach(x=>x.classList.toggle('on',x.id==='v-'+v));document.querySelectorAll('#nav a').forEach(a=>a.dataset.v===v?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'));
+  if(was!=='v-'+v||v==='docs')scrollTo(0,0)};
+ addEventListener('hashchange',go);go();
 }
-fetch('data.json').then(r=>{if(!r.ok)throw Error(r.status);return r.json()}).then(show).catch(x=>{$('n').textContent='—';$('sum').textContent='数据没有加载成功，请刷新页面重试。';console.error(x)});
+fetch('data.json').then(r=>{if(!r.ok)throw Error(r.status);return r.json()}).then(start).catch(x=>{$('hs').textContent='数据没有加载成功，请刷新页面重试。';console.error(x)});
 }</script></body></html>
