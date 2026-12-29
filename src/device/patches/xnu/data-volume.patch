@@ -1,10 +1,37 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8048,6 +8048,58 @@
+@@ -8048,6 +8048,88 @@
  }
  #endif
  
++/* Shows the bundles in /private/var/ngpu/addons next to those of /System/Library/Extensions, where Metal looks for the
++ * plugin of a GPU. The system volume itself does not change, and code in the bundles still has to be in a trust cache. */
++static void
++gts7l_show_plugins(proc_t p, user_addr_t scratch)
++{
++	extern volatile int native_bindfs_boot_mount;
++	static const char source[] = "/private/var/ngpu/addons", point[] = "/System/Library/Extensions";
++	vnode_t found = NULLVP;
++	int32_t result = 0;
++	int error = vnode_lookup(source, 0, &found, vfs_context_current());
++
++	if (error) {
++		printf("gts7l: no plugins (%d)\n", error);
++		return;
++	}
++	vnode_put(found);
++	struct mount_args request = { .type = scratch, .path = scratch + 0x20, .flags = MNT_RDONLY | MNT_UNION, .data = scratch + 0x100 };
++	if ((error = copyout("bindfs", request.type, sizeof("bindfs"))) == 0 &&
++	    (error = copyout(point, request.path, sizeof(point))) == 0 &&
++	    (error = copyout(source, request.data, sizeof(source))) == 0) {
++		native_bindfs_boot_mount = 1;
++		error = mount(p, &request, &result);
++		native_bindfs_boot_mount = 0;
++	}
++	printf("gts7l: plugins in %s: %s (%d)\n", point, error ? "failed" : "shown", error);
++}
++
 +/* Mounts the APFS volume of the ipados-data partition on /private/var. The device comes from package/Gts7lUfs, which
 + * publishes that partition as its only writable disk. Without the partition, or when the mount fails, launchd still
 + * starts and /private/var stays the read-only directory of the system volume; the log says which. */
@@ -55,12 +82,15 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		vnode_put(root);
 +	}
 +	printf("gts7l: %s on /private/var: %s (%d)\n", path, error ? "failed" : "mounted", error);
++	if (!error) {
++		gts7l_show_plugins(p, scratch);
++	}
 +}
 +
  static int
  load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
  {
-@@ -8191,5 +8243,6 @@
+@@ -8191,5 +8273,6 @@
  	boot_progress_stage("SystemOS mount returned");
  	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
  #endif
