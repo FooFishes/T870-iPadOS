@@ -170,6 +170,7 @@ extern "C" void gts7l_trace_start (void);  // SyscallTrace.cpp
 extern "C" void gts7l_stuck_start (void);
 extern "C" void gts7l_top_start (void);  // SyscallTrace.cpp
 extern "C" void gts7l_ufs_start (void);  // package/Gts7lUfs
+extern "C" void gts7l_touch_start (void);  // package/Gts7lTouch
 
 extern "C" void gts7l_platform_start (void)
 {
@@ -207,4 +208,5 @@ extern "C" void gts7l_platform_start (void)
   }
 
   gts7l_ufs_start ();
+  gts7l_touch_start ();
 }

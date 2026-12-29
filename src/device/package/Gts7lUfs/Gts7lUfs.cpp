@@ -26,6 +26,7 @@
 #include <libkern/crypto/sha2.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include "../Common/Registers.h"
 #include "RootPolicy.h"
 #include "UfsCore.h"
 
@@ -40,44 +41,11 @@ constexpr uint16_t streams[] = {0x0e0, 0x4e0};
 constexpr unsigned transferSize = UFS_MAX_TRANSFER;
 constexpr unsigned commandTimeoutMs = 2000;
 
-inline void barrier() { __asm__ volatile("dsb sy" ::: "memory"); }
-
-struct Registers {
-  IOMemoryMap *map = nullptr;
-  volatile uint32_t *base = nullptr;
-  bool adopt(IOMemoryMap *m) {
-    map = m;
-    base = m ? reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress()) : nullptr;
-    return base != nullptr;
-  }
-  uint32_t read(unsigned offset) const { return base[offset / 4]; }
-  void write(unsigned offset, uint32_t value) const { base[offset / 4] = value; barrier(); }
-  void release() { OSSafeReleaseNULL(map); base = nullptr; }
-};
-
-IOMemoryMap *mapPhysical(uint64_t address, uint64_t size, IOOptionBits options = kIOMapReadOnly) {
-  IODeviceMemory *memory = IODeviceMemory::withRange(address, size);
-  if (!memory) return nullptr;
-  IOMemoryMap *map = memory->map(kIOMapInhibitCache | options);
-  memory->release();
-  return map;
-}
-
 void sha256(const void *bytes, size_t length, uint8_t digest[ROOT_DIGEST]) {
   SHA256_CTX context;
   SHA256_Init(&context);
   SHA256_Update(&context, bytes, length);
   SHA256_Final(digest, &context);
-}
-
-bool isCompatible(IOService *provider, const char *wanted) {
-  OSData *data = OSDynamicCast(OSData, provider->getProperty("compatible"));
-  if (!data) return false;
-  auto *text = static_cast<const char *>(data->getBytesNoCopy());
-  size_t length = data->getLength(), size = strlen(wanted) + 1;
-  for (size_t at = 0; at + size <= length; at += strnlen(text + at, length - at) + 1)
-    if (!memcmp(text + at, wanted, size)) return true;
-  return false;
 }
 }
 

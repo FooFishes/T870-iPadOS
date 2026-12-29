@@ -1,0 +1,40 @@
+// 交给系统的 HID 报告：触摸屏和按键各一份描述符，以及把手指数据编成报告的规则。不访问硬件
+//
+// 系统的 IOHIDEventDriver 为描述符里的每个 Finger 集合建立一个触点。几条由它的行为决定的规则：
+//   - 触摸屏集合（用法 0x0D/4）会被标记为内置主屏；
+//   - 有 Untouch 元素时，同一份报告里的手指合成一个事件，否则每根手指单独成一个事件；
+//   - Touch Valid 为 0 的触点当作手掌，所以始终置 1；
+//   - 手指抬起时要再报一次，两个标志都为 0，坐标保持最后的位置；
+//   - 报告里没有“来自屏幕边缘”的标记，系统的边缘手势（回主屏幕、控制中心）却要靠它，由驱动另外加到事件上。
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include "Nt36523.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum {
+  TOUCH_WIDTH = 1600, TOUCH_HEIGHT = 2560,        // 竖屏，与帧缓冲的方向相同
+  TOUCH_REPORT_SIZE = 6 * NVT_CONTACTS,
+  // 按键报告只有 1 字节
+  BUTTON_HOME = 1, BUTTON_POWER = 2, BUTTON_VOLUME_UP = 4, BUTTON_VOLUME_DOWN = 8,
+};
+
+extern const uint8_t touch_descriptor[], button_descriptor[];
+extern const size_t touch_descriptor_size, button_descriptor_size;
+
+struct touch_tracker {
+  struct { uint8_t down, edge; uint16_t x, y; } fingers[NVT_CONTACTS];   // edge：这次触摸是从屏幕边缘开始的
+};
+
+// 用一帧手指数据更新状态并编成报告。没有任何变化时返回 0，不需要发送
+int touch_encode(struct touch_tracker *tracker, const struct nvt_contact *contacts, int count, uint8_t report[TOUCH_REPORT_SIZE]);
+
+// 从屏幕边缘开始的触点，第 i 位对应编号为 i + 1 的触点。抬起的那一帧仍然包含它
+unsigned touch_edges(const struct touch_tracker *tracker);
+
+#ifdef __cplusplus
+}
+#endif

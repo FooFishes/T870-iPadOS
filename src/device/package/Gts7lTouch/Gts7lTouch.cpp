@@ -1,0 +1,281 @@
+// SM-T870 的触摸屏驱动：从 NT36523 读出手指数据，作为内置触摸屏交给 iPadOS。
+//
+// 向系统发布两个 HID 设备，触摸屏和按键，由系统自带的 IOHIDEventDriver 解释（描述符见 TouchReport.h）。
+// 系统没有给这类内置触摸屏的匹配项，这里补一条。边缘手势需要的标记见 EdgeMarker。
+//
+// 启动参数
+//   gts7l-touch=1        读触摸芯片并发布
+//   gts7l-touch=2        不接触硬件，只发布 HID 设备（QEMU 测试用）
+//   gts7l-touch-demo=N   启动 N 秒后开始自动演示：上划、横划、点按，每 10 秒一个动作
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOCatalogue.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOWorkLoop.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <libkern/OSKextLib.h>
+#include <libkern/c++/OSUnserialize.h>
+#include <pexpert/pexpert.h>
+#include "I2cBus.h"
+#include "OriginalHidDevice.h"
+#include "TouchReport.h"
+
+#define LOG(format, ...) IOLog("Gts7lTouch: " format "\n", ##__VA_ARGS__)
+
+// 厂商和产品编号只用来让下面这条匹配项认出我们的设备
+#define VENDOR 0x04E8
+#define PRODUCT 0x0870
+static const char personalities[] =
+  "<array><dict>"
+  "<key>CFBundleIdentifier</key><string>com.apple.iokit.IOHIDFamily</string>"
+  "<key>IOClass</key><string>IOHIDEventDriver</string>"
+  "<key>IOProviderClass</key><string>IOHIDInterface</string>"
+  "<key>IOProbeScore</key><integer size=\"32\">60000</integer>"
+  "<key>VendorID</key><integer size=\"32\">1256</integer>"
+  "<key>ProductID</key><integer size=\"32\">2160</integer>"
+  "</dict></array>";
+static_assert(VENDOR == 1256 && PRODUCT == 2160, "personalities");
+
+extern "C" uintptr_t gts7l_event_driver_vtable[];   // IOHIDEventDriver 的虚函数表，由构建脚本绑定
+
+// ---- 交给系统的设备 ----
+
+class Gts7lHidPanel : public IOHIDDevice {
+  OSDeclareDefaultStructors(Gts7lHidPanel)
+  bool buttons;
+  IOBufferMemoryDescriptor *report;
+public:
+  static Gts7lHidPanel *publish(IOService *provider, bool buttons);
+  void send(const uint8_t *data, size_t length) {
+    memcpy(report->getBytesNoCopy(), data, length);
+    handleReport(report, 0 /* 输入报告 */, 0);
+  }
+  void free() override { OSSafeReleaseNULL(report); IOHIDDevice::free(); }
+  OSString *newTransportString() const override { return OSString::withCString("I2C"); }
+  OSString *newProductString() const override { return OSString::withCString(buttons ? "Tab S7 Buttons" : "Tab S7 Touch Screen"); }
+  OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(VENDOR, 32); }
+  OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(PRODUCT, 32); }
+  IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
+    *descriptor = buttons ? IOBufferMemoryDescriptor::withBytes(button_descriptor, button_descriptor_size, kIODirectionOut)
+                          : IOBufferMemoryDescriptor::withBytes(touch_descriptor, touch_descriptor_size, kIODirectionOut);
+    return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
+  }
+};
+OSDefineMetaClassAndStructors(Gts7lHidPanel, IOHIDDevice)
+
+Gts7lHidPanel *Gts7lHidPanel::publish(IOService *provider, bool buttons) {
+  auto *panel = OSTypeAlloc(Gts7lHidPanel);
+  if (!panel || !panel->init()) { OSSafeReleaseNULL(panel); return nullptr; }
+  panel->buttons = buttons;
+  panel->report = IOBufferMemoryDescriptor::withCapacity(buttons ? 1 : TOUCH_REPORT_SIZE, kIODirectionOut);
+  panel->setProperty("Built-In", kOSBooleanTrue);
+  if (panel->report && panel->attach(provider)) {
+    if (panel->start(provider)) return panel;
+    panel->detach(provider);
+  }
+  OSSafeReleaseNULL(panel);
+  return nullptr;
+}
+
+// 两个 HID 设备的父节点，给它们一个独立的工作循环
+class Gts7lTouchController : public IOService {
+  OSDeclareDefaultStructors(Gts7lTouchController)
+  IOWorkLoop *loop = nullptr;
+public:
+  bool start(IOService *provider) override {
+    loop = IOWorkLoop::workLoop();
+    return loop && IOService::start(provider);
+  }
+  void free() override { OSSafeReleaseNULL(loop); IOService::free(); }
+  IOWorkLoop *getWorkLoop() const override { return loop; }
+};
+OSDefineMetaClassAndStructors(Gts7lTouchController, IOService)
+
+// ---- 触摸 ----
+
+namespace {
+Gts7lHidPanel *screen, *buttons;
+struct touch_tracker tracker;
+uint64_t reports;
+
+// 只记录第 1、2、4、8…次，日志不会被刷屏
+bool worthLogging(uint64_t count) { return (count & (count - 1)) == 0; }
+
+// 系统靠触点事件里的 FromEdgeTip 标记识别从屏幕边缘划入的手势。苹果的触摸驱动会加上它，IOHIDEventDriver 不会。
+// 这里替换那一个驱动对象的 dispatchEvent，发出事件之前给从边缘开始的触点补上标记。
+// 类布局和虚函数的格号由 build-gts7l-touch.py 对照内核缓存核对
+class EdgeMarker {
+  enum : unsigned { driverSlots = 220, dispatchEvent = 198, eventGetType = 18, eventGetInteger = 23, eventSetInteger = 24, eventChildren = 0x18 };
+  enum : uint32_t { typeDigitizer = 11, fieldIndex = 0xB0005, fieldMask = 0xB0007, fromEdgeTip = 0x800 };
+  using Dispatch = void (*)(IOService *, void *, IOOptionBits);
+  static Dispatch original;
+  static uintptr_t table[driverSlots + 2];
+
+  template <typename Function> static Function method(void *object, unsigned slot) {
+    return reinterpret_cast<Function>((*static_cast<uintptr_t **>(object))[slot]);
+  }
+  static int integer(void *event, uint32_t field) { return method<int (*)(void *, uint32_t, IOOptionBits)>(event, eventGetInteger)(event, field, 0); }
+
+  static void mark(void *event, unsigned edges) {
+    if (method<uint32_t (*)(void *)>(event, eventGetType)(event) != typeDigitizer) return;
+    int index = integer(event, fieldIndex);      // 报告里的触点编号，从 1 起
+    if (index >= 1 && index <= NVT_CONTACTS && (edges >> (index - 1) & 1))
+      method<void (*)(void *, uint32_t, int, IOOptionBits)>(event, eventSetInteger)(event, fieldMask, integer(event, fieldMask) | fromEdgeTip, 0);
+  }
+
+  // 与 deliver() 在同一个线程、同一次调用里执行
+  static void dispatch(IOService *driver, void *event, IOOptionBits options) {
+    unsigned edges = touch_edges(&tracker);
+    auto *children = OSDynamicCast(OSArray, *reinterpret_cast<OSObject **>(static_cast<uint8_t *>(event) + eventChildren));
+    for (unsigned i = 0; edges && children && i < children->getCount(); i++) mark(children->getObject(i), edges);
+    if (edges && !logged && children) { logged = true; LOG("edge touch, %u fingers in the event, first mask %x", children->getCount(), children->getCount() ? integer(children->getObject(0), fieldMask) : 0); }
+    original(driver, event, options);
+  }
+  static bool logged;
+
+public:
+  static bool install(IOService *driver);
+};
+EdgeMarker::Dispatch EdgeMarker::original;
+uintptr_t EdgeMarker::table[];
+bool EdgeMarker::logged;
+
+bool EdgeMarker::install(IOService *driver) {
+  auto &current = *reinterpret_cast<uintptr_t **>(driver);
+  if (current != reinterpret_cast<uintptr_t *>(gts7l_event_driver_vtable)) return false;
+  memcpy(table, current - 2, sizeof(table));
+  original = reinterpret_cast<Dispatch>(table[2 + dispatchEvent]);
+  table[2 + dispatchEvent] = reinterpret_cast<uintptr_t>(dispatch);
+  barrier();
+  current = table + 2;
+  return true;
+}
+
+void deliver(const struct nvt_contact *contacts, int count) {
+  uint8_t report[TOUCH_REPORT_SIZE];
+  if (!touch_encode(&tracker, contacts, count, report)) return;
+  screen->send(report, sizeof(report));
+  if (worthLogging(++reports))
+    LOG("report %llu: %d fingers, first at %u,%u", reports, count, count ? contacts[0].x : 0, count ? contacts[0].y : 0);
+}
+
+void demonstrate() {
+  static const struct { uint16_t x0, y0, x1, y1; } moves[] = {{800, 2552, 800, 900}, {1400, 1400, 200, 1400}, {800, 1400, 800, 1400}};
+  static unsigned next;
+  auto move = moves[next++ % 3];
+  constexpr int steps = 16;
+  for (int i = 0; i <= steps; i++) {
+    struct nvt_contact c = {0, 5, static_cast<uint16_t>(move.x0 + (move.x1 - move.x0) * i / steps), static_cast<uint16_t>(move.y0 + (move.y1 - move.y0) * i / steps)};
+    deliver(&c, 1);
+    IOSleep(12);
+  }
+  deliver(nullptr, 0);
+}
+
+class Nt36523 {
+  I2cBus bus;
+  struct nvt_info info = {};
+  bool selectReports() {
+    const uint8_t page[] = {0xFF, NVT_REPORT_PAGE >> 16, NVT_REPORT_PAGE >> 8 & 0xFF};
+    return bus.transfer(NVT_ADDRESS, page, sizeof(page), nullptr, 0);
+  }
+  bool readAt(uint8_t offset, uint8_t *data, unsigned length) { return bus.transfer(NVT_ADDRESS, &offset, 1, data, length); }
+
+public:
+  bool start() {
+    if (!bus.start()) return false;
+    uint8_t state[2] = {}, data[NVT_INFO_SIZE];
+    for (int attempt = 0; attempt < 60; attempt++) {
+      bool answered = selectReports() && readAt(NVT_STATE_OFFSET, state, sizeof(state));
+      if (attempt == 0 || attempt == 30) LOG("chip %s, state %02x, bus status %08x", answered ? "answers" : "does not answer", state[0], bus.lastError);
+      if (answered && state[0] >= NVT_STATE_READY && state[0] <= 0xAF && readAt(NVT_INFO_OFFSET, data, sizeof(data)) && nvt_parse_info(data, &info)) {
+        LOG("NT36523 firmware %02x, state %02x, %ux%u sensors, %ux%u", info.version, state[0], info.columns, info.rows, info.width, info.height);
+        return info.width == TOUCH_WIDTH && info.height == TOUCH_HEIGHT;
+      }
+      if (attempt == 5) {
+        const uint8_t reset[] = {0x00, 0x69};
+        LOG("reset %s", bus.transfer(NVT_RESET_ADDRESS, reset, sizeof(reset), nullptr, 0) ? "sent" : "failed");
+        IOSleep(35);
+      }
+      IOSleep(10);
+    }
+    return false;
+  }
+
+  // 有新数据时返回 true。手指数量为 -1 表示这一帧无效
+  bool poll(struct nvt_contact contacts[NVT_CONTACTS], int *count) {
+    static uint64_t failures;
+    uint8_t data[NVT_REPORT_SIZE];
+    if (!bus.takeInterrupt()) return false;
+    if (!readAt(0, data, sizeof(data))) {
+      if (worthLogging(++failures)) LOG("read failed %llu times, bus status %08x", failures, bus.lastError);
+      selectReports();
+      return false;
+    }
+    *count = nvt_parse_report(data, &info, contacts);
+    return true;
+  }
+};
+
+// 接管设备的驱动。匹配在别的线程里进行，还没有完成时返回空
+IOService *driverOf(IOService *device) {
+  OSIterator *children = device->getChildIterator(gIOServicePlane);
+  IOService *driver = nullptr;
+  while (OSObject *entry = children ? children->getNextObject() : nullptr)
+    if (auto *interface = OSDynamicCast(IOService, entry)) driver = interface->getClient();
+  OSSafeReleaseNULL(children);
+  return driver;
+}
+
+bool publish() {
+  OSReturn status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
+  if (status != kOSReturnSuccess) { LOG("IOHIDFamily unavailable (%x)", status); return false; }
+  OSObject *object = OSUnserializeXML(personalities);
+  OSArray *list = OSDynamicCast(OSArray, object);
+  bool added = list && gIOCatalogue->addDrivers(list);
+  OSSafeReleaseNULL(object);
+  IOService *platform = IOService::getPlatform();
+  auto *controller = OSTypeAlloc(Gts7lTouchController);
+  if (!added || !controller || !controller->init() || !controller->attach(platform) || !controller->start(platform)) { LOG("cannot start"); return false; }
+  screen = Gts7lHidPanel::publish(controller, false);
+  buttons = Gts7lHidPanel::publish(controller, true);
+  LOG("touch screen %s, buttons %s", screen ? "published" : "FAILED", buttons ? "published" : "FAILED");
+  return screen && buttons;
+}
+
+void run(void *parameter, wait_result_t) {
+  static Nt36523 chip;
+  uint32_t demo = 0;
+  bool hardware = parameter != nullptr;
+  PE_parse_boot_argn("gts7l-touch-demo", &demo, sizeof(demo));
+  if (hardware && !chip.start()) { LOG("touch screen unavailable"); hardware = false; if (!demo) return; }
+  if (!publish()) return;
+
+  // 等系统的驱动接管触摸屏
+  IOService *driver = nullptr;
+  for (int i = 0; i < 500 && !(driver = driverOf(screen)); i++) IOSleep(20);
+  if (!driver) { LOG("no driver took the touch screen"); return; }
+  LOG("driver %s%s, edge gestures %s", driver->getMetaClass()->getClassName(), driver->getProperty("DisplayIntegrated") == kOSBooleanTrue ? ", main screen" : "",
+      EdgeMarker::install(driver) ? "on" : "unavailable");
+
+  int count = 0;
+  for (;;) {
+    struct nvt_contact contacts[NVT_CONTACTS];
+    if (hardware && chip.poll(contacts, &count) && count >= 0) deliver(contacts, count);
+    IOSleep(count > 0 ? 3 : 8);
+    clock_sec_t seconds;
+    clock_usec_t fraction;
+    clock_get_system_microtime(&seconds, &fraction);
+    if (demo && seconds >= demo) { demo = static_cast<uint32_t>(seconds) + 10; demonstrate(); }
+  }
+}
+}  // namespace
+
+// 由 Gts7lPlatform 在 bsd_init 里调用
+extern "C" void gts7l_touch_start(void) {
+  uint32_t mode = 0;
+  thread_t thread;
+  if (!PE_parse_boot_argn("gts7l-touch", &mode, sizeof(mode)) || !mode) return;
+  if (kernel_thread_start(run, reinterpret_cast<void *>(static_cast<uintptr_t>(mode == 1)), &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
