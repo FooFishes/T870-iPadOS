@@ -24,6 +24,21 @@ wait_recovery() {
   return 1
 }
 
+# 重启到系统，并确认平板真的离开了 TWRP。TWRP 刚启动时这条命令可能不起作用，所以要重试
+leave_recovery() {
+  local try i now
+  for try in 1 2 3 4; do
+    pad shell 'twrp reboot system' > /dev/null 2>&1 || true
+    for i in 1 2 3 4 5; do
+      sleep 2
+      now=$(boot_id)
+      [ "$now" = "$1" ] || { sleep 2; [ "$(boot_id)" = "$1" ] || return 0; }
+    done
+    echo "$(date +%T) 平板还在 TWRP，再次重启（第 $((try + 1)) 次）"
+  done
+  return 1
+}
+
 # 在平板上执行：$1 镜像 $2 字节数 $3 镜像的 SHA-256。by-name 是符号链接，确认它指向的分区再写
 write_boot() {
   local out
@@ -66,7 +81,8 @@ run() {
   local size sha before after
   size=$(stat -c %s "$1") sha=$(sha256sum "$1" | cut -d' ' -f1)
   [ "$(sha256sum $BACKUP | cut -d' ' -f1)" = $BACKUP_SHA ] || { echo "本机的 boot 备份不对"; exit 1; }
-  if [ "$(state)" != recovery ]; then
+  # TWRP 刚启动时 adb 会断开一次，先等一会儿再判断，免得把它又重启一遍
+  if ! wait_recovery 20; then
     pad reboot recovery
     sleep 15
     wait_recovery 90 || { echo "没有进入 TWRP"; exit 1; }
@@ -80,18 +96,18 @@ run() {
   fi
   before=$(boot_id)
   [ ${#before} = 36 ] || { echo "读不到平板的开机编号"; restore; exit 1; }
-  pad shell 'twrp reboot system' || true
+  leave_recovery "$before" || { echo "平板没有重启"; restore; exit 1; }
   echo "$(date +%T) 已重启，等平板自己回到 TWRP"
-  sleep 20
   local start=$SECONDS
+  sleep 20
   after=
   while wait_recovery $((${WAIT:-240} - SECONDS + start)); do
     after=$(boot_id)
     [ ${#after} = 36 ] && [ "$after" != "$before" ] && break
     sleep 3
   done
-  [ ${#after} = 36 ] && [ "$after" != "$before" ] || { echo "$((SECONDS - start + 20)) 秒内没有回到 TWRP，请用按键进入后执行 collect"; exit 2; }
-  echo "$(date +%T) 已回到 TWRP，共 $((SECONDS - start + 20)) 秒"
+  [ ${#after} = 36 ] && [ "$after" != "$before" ] || { echo "$((SECONDS - start)) 秒内没有回到 TWRP，请用按键进入后执行 collect"; exit 2; }
+  echo "$(date +%T) 已回到 TWRP，共 $((SECONDS - start)) 秒"
   collect "$2"
 }
 
