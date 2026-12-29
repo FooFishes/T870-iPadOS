@@ -1,0 +1,25 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Gts7lPlatformPeiLib
+  FILE_GUID      = 0D8F6F1E-0F5C-4E2D-8B6B-6B2C0E5B8702
+  MODULE_TYPE    = SEC
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS  = PlatformPeiLib
+
+[Sources]
+  PlatformPei.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdePkg/MdePkg.dec
+  gts7lwifiPkg/gts7lwifi.dec
+
+[LibraryClasses]
+  DebugLib
+  HobLib
+  PcdLib
+  PlatformSecLib
+
+[FixedPcd]
+  gArmTokenSpaceGuid.PcdFvBaseAddress
+  gArmTokenSpaceGuid.PcdFvSize

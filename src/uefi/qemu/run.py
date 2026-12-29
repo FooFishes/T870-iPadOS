@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""在 QEMU 里启动 boot 镜像，上机之前检查固件到内核交接的流程。
+
+用法：run.py <boot.img> <输出目录> [--seconds 40] [--kernel kernel.macho]
+
+内存地址与 SM-T870 相同，设备树和 ramdisk 放在 ABL 实际使用的位置。
+结束时保存屏幕画面（screen.png）、ramoops 日志（console.log）和内核窗口的内存（xnu.raw）。
+给出 --kernel 时，把内核里的异常地址换成函数名，并找出 panic 信息。
+能验证：SEC、内存表、DXE、ramdisk、菜单、DarwinBoot。不能验证：真机的屏幕、GIC、看门狗和 ABL 本身。
+boot 镜像里的固件要用 QEMU_TEST=1 编译。
+"""
+import argparse
+import bisect
+import json
+import re
+import socket
+import struct
+import subprocess
+import time
+import zlib
+from pathlib import Path
+
+KERNEL, RAM_TOP = 0xA0080000, 0xB0000000
+SCREEN, WIDTH, HEIGHT = 0x9C000000, 1600, 2560
+CONSOLE, CONSOLE_SIZE = 0x9FA40000, 0x40000
+XNU, XNU_SIZE = 0xC0000000, 0x38000000
+
+
+def split(image):
+    b = image.read_bytes()
+    kernel, _, ramdisk, _, _, _, _, page = struct.unpack_from("<8I", b, 8)
+    blob = b[page : page + kernel]
+    d = zlib.decompressobj(31)
+    shim = d.decompress(blob)
+    start = page + -(-kernel // page) * page
+    return shim, d.unused_data, b[start : start + ramdisk]
+
+
+def write_png(path, raw):
+    rows = bytearray()
+    for y in range(HEIGHT):
+        line = raw[y * WIDTH * 4 : (y + 1) * WIDTH * 4]
+        rgb = bytearray(WIDTH * 3)
+        rgb[0::3], rgb[1::3], rgb[2::3] = line[2::4], line[1::4], line[0::4]
+        rows += b"\0" + rgb
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", WIDTH, HEIGHT, 8, 2, 0, 0, 0))
+                     + chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + chunk(b"IEND", b""))
+
+
+class Monitor:
+    def __init__(self, path):
+        self.s = socket.socket(socket.AF_UNIX)
+        for _ in range(50):
+            try:
+                self.s.connect(str(path))
+                break
+            except OSError:
+                time.sleep(0.1)
+        self.f = self.s.makefile("rw")
+        self.f.readline()
+        self.call("qmp_capabilities")
+
+    def call(self, name, **arguments):
+        self.f.write(json.dumps({"execute": name, "arguments": arguments}) + "\n")
+        self.f.flush()
+        while True:
+            r = json.loads(self.f.readline())
+            if "return" in r or "error" in r:
+                return r
+
+
+def backtrace(monitor, frame):
+    """沿帧指针向上走，返回各层的返回地址。"""
+    result = []
+    while frame and len(result) < 32:
+        text = monitor.call("human-monitor-command", **{"command-line": f"x /2gx {frame:#x}"})["return"]
+        values = re.findall(r"0x([0-9a-f]{16})", text)
+        if len(values) < 2:
+            break
+        frame, address = (int(v, 16) for v in values[-2:])
+        # 返回地址可能带指针认证签名，内核地址的高位恒为 1
+        result.append(address | 0xFFFFFF8000000000)
+    return result
+
+
+def kernel_log(monitor, out):
+    """取出内核的消息缓冲区（bsd/sys/msgbuf.h 的 struct msgbuf）。"""
+    memory = (out / "xnu.raw").read_bytes()
+    for m in re.finditer(struct.pack("<I", 0x063061), memory):
+        if m.start() % 8 or m.start() + 24 > len(memory):
+            continue
+        _, size, write, _, text = struct.unpack_from("<iiiiQ", memory, m.start())
+        if 0x1000 <= size <= 0x1000000 and 0 <= write < size and text >> 39 == 0x1FFFFFF:
+            monitor.call("memsave", val=text, size=size, filename=str(out / "kernel.raw"))
+            raw = (out / "kernel.raw").read_bytes()
+            log = (raw[write:] + raw[:write]).replace(b"\0", b"")
+            (out / "kernel.log").write_bytes(log)
+            print(f"内核日志 {len(log)} 字节 -> {out / 'kernel.log'}")
+            return
+    print("没有找到内核日志")
+
+
+def kernel_symbols(kernel):
+    names = subprocess.run(["llvm-nm", "-n", kernel], capture_output=True, text=True, check=True).stdout
+    return [(int(f[0], 16), f[2]) for f in map(str.split, names.splitlines()) if len(f) == 3 and f[0].startswith("ffff")]
+
+
+def read_registers(monitor):
+    return monitor.call("human-monitor-command", **{"command-line": "info registers"})["return"]
+
+
+def explain_kernel(symbols, out, registers, frames):
+    """列出内核最后几次异常所在的函数，以及内存里的 panic 文本。"""
+    starts = [a for a, _ in symbols]
+
+    def name(address):
+        i = bisect.bisect_right(starts, address) - 1
+        return f"{address:#x} {symbols[i][1]}+{address - starts[i]:#x}" if i >= 0 else hex(address)
+
+    # 从核反复异常时这个文件有几百 MB，只看末尾
+    with open(out / "qemu.log", "rb") as f:
+        f.seek(max(0, (out / "qemu.log").stat().st_size - 2_000_000))
+        log = f.read().decode(errors="replace")
+    faults = re.findall(r"Taking exception \d+ \[([^\]]+)\].*?ESR (\S+)(?:\n\.\.\.with FAR (\S+))?.*?ELR (0xf\w+)", log, re.S)
+    faults = [f for f in faults if f[0] != "IRQ"]
+    print(f"内核异常 {len(faults)} 次，最后几次：")
+    for kind, esr, far, elr in faults[-4:]:
+        print(f"  {kind} ESR {esr} FAR {far or '-'} 位于 {name(int(elr, 16))}")
+    for register in ("PC", "X30"):
+        print(f"  {register} {name(int(re.search(register + '=([0-9a-f]+)', registers)[1], 16))}")
+    print("调用栈：")
+    for address in frames:
+        print(f"  {name(address)}")
+    memory = (out / "xnu.raw").read_bytes()
+    found = {memory[m.start() : m.start() + 1500].split(b"\0")[0] for m in re.finditer(rb"panic\(cpu \d", memory)}
+    for text in found:
+        print("--- panic\n" + text.decode(errors="replace"))
+    (out / "xnu.raw").unlink()
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("image", type=Path)
+    p.add_argument("output", type=Path)
+    p.add_argument("--seconds", type=int, default=40)
+    p.add_argument("--kernel", type=Path)
+    a = p.parse_args()
+    symbols = kernel_symbols(a.kernel) if a.kernel else []
+    trap = next(((v, symbols[i + 1][0]) for i, (v, n) in enumerate(symbols) if n == "_handle_debugger_trap"), (0, 0))
+    out = a.output.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+
+    shim, tree, ramdisk = split(a.image)
+    top = RAM_TOP - 0x1000
+    initrd = (top - len(ramdisk)) & ~0xFFF
+    device_tree = (initrd - 0x201000) & ~0xFFF
+    dtb = out / "abl.dtb"
+    dtb.write_bytes(tree)
+    subprocess.run(["fdtput", "-c", dtb, "/chosen"], check=False, stderr=subprocess.DEVNULL)
+    for name, value in (("linux,initrd-start", initrd), ("linux,initrd-end", initrd + len(ramdisk))):
+        subprocess.run(["fdtput", "-t", "x", dtb, "/chosen", name, hex(value >> 32), hex(value & 0xFFFFFFFF)], check=True)
+    (out / "kernel.bin").write_bytes(shim)
+    (out / "ramdisk.bin").write_bytes(ramdisk)
+    subprocess.run(["clang", "--target=aarch64-none-elf", "-march=armv8.2-a", "-nostdlib", "-fuse-ld=lld", "-Wl,-Ttext=0x40100000", "-Wl,-e,_start",
+                    f"-DKERNEL={KERNEL:#x}", f"-DDEVICE_TREE={device_tree:#x}", Path(__file__).with_name("abl.S"), "-o", out / "abl.elf"], check=True)
+    print(f"设备树 {device_tree:#x}，ramdisk {initrd:#x}，{len(ramdisk)} 字节")
+
+    sock = out / "qmp.sock"
+    sock.unlink(missing_ok=True)
+    load = lambda f, addr: ["-device", f"loader,file={out / f},addr={addr:#x},force-raw=on"]
+    qemu = subprocess.Popen(["qemu-system-aarch64", "-M", "virt,gic-version=3,virtualization=on", "-cpu", "cortex-a76", "-smp", "8", "-m", "8G",
+                             "-nic", "none", "-display", "none", "-serial", "none", "-monitor", "none", "-no-reboot", "-qmp", f"unix:{sock},server=on,wait=off",
+                             "-d", "int,guest_errors,unimp", "-D", str(out / "qemu.log"),
+                             *load("kernel.bin", KERNEL), *load("abl.dtb", device_tree), *load("ramdisk.bin", initrd),
+                             "-device", f"loader,file={out / 'abl.elf'},cpu-num=0"])
+    try:
+        monitor = Monitor(sock)
+        stopped = 0
+        for _ in range(a.seconds * 2):
+            if qemu.poll() is not None:
+                raise SystemExit("QEMU 提前退出（固件重启或关机）")
+            time.sleep(0.5)
+            # 内核 panic 后一直停在 handle_debugger_trap，连续两次看到就不必再等
+            pc = int(re.search(r"PC=([0-9a-f]+)", read_registers(monitor))[1], 16)
+            stopped = stopped + 1 if trap[0] <= pc < trap[1] else 0
+            if stopped == 2:
+                break
+        monitor.call("stop")
+        registers = read_registers(monitor)
+        frames = backtrace(monitor, int(re.search(r"X29=([0-9a-f]+)", registers)[1], 16))
+        for name, addr, size in (("screen.raw", SCREEN, WIDTH * HEIGHT * 4), ("console.raw", CONSOLE, CONSOLE_SIZE), ("xnu.raw", XNU, XNU_SIZE)):
+            monitor.call("pmemsave", val=addr, size=size, filename=str(out / name))
+        kernel_log(monitor, out)
+    finally:
+        qemu.kill()
+        qemu.wait()
+
+    write_png(out / "screen.png", (out / "screen.raw").read_bytes())
+    raw = (out / "console.raw").read_bytes()
+    signature, start, size = struct.unpack_from("<III", raw)
+    if signature != 0x43474244:
+        raise SystemExit("ramoops 里没有日志")
+    data = raw[12:]
+    log = data[:size] if size < len(data) else data[start:] + data[:start]
+    (out / "console.log").write_bytes(log)
+    print(f"日志 {len(log)} 字节 -> {out / 'console.log'}")
+    if a.kernel:
+        explain_kernel(symbols, out, registers, frames)
+
+
+if __name__ == "__main__":
+    main()

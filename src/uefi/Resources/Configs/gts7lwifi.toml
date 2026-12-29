@@ -1,0 +1,15 @@
+# 由 Mu-Silicium 和 UniXNU 读取。固件区位于本机保留区之外：
+# hdm 结束于 0x9fb01000，bootloader 载入内核的位置从 0xa0080000 开始
+[boot_shim]
+requires_kernel_header = true
+
+[uefi_fd]
+base = 0x9FC00000
+size = 0x300000
+
+[boot_image_kernel]
+kernel_compression = "gzip"
+append_dtb         = true
+
+[boot_image]
+header_version = 1

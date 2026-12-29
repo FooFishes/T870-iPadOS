@@ -1,0 +1,8 @@
+[Defines]
+  DEC_SPECIFICATION = 0x00010005
+  PACKAGE_NAME      = gts7lwifiPkg
+  PACKAGE_GUID      = 6A0C5B0E-3A0B-4C39-9D43-6B6B0D7A1870
+  PACKAGE_VERSION   = 0.1
+
+[Includes]
+  Include

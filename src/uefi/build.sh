@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# 在 WSL 里编译自己的 UEFI，并打包 boot 镜像。只做编译，不接触平板。
+#   build.sh setup   取 Mu-Silicium 和 EDK2 子模块，打补丁
+#   build.sh boot    编译固件，打包 payload 和真机用的 boot 镜像
+#   build.sh qemu    编译 QEMU 测试版并运行，SECONDS_TO_RUN 为运行秒数
+# 环境变量：CORE 是 src/kernel/build.sh 编译好内核的 UniXNU 目录，UEFI 是 Mu-Silicium 目录，
+#           VENV 是装有 edk2-pytool 的 Python 环境，OUT_DIR 存放结果
+# 系统软件包：nasm acpica-tools uuid-dev mtools device-tree-compiler clang lld llvm；QEMU 测试另需 qemu-system-arm
+set -euo pipefail
+
+IPADOS=${IPADOS:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
+CORE=${CORE:-$HOME/unixnu-t870/UniXNU}
+UEFI=${UEFI:-$HOME/unixnu-t870/Mu-Silicium}
+VENV=${VENV:-$HOME/unixnu-t870/uefi-venv}
+OUT_DIR=${OUT_DIR:-$(dirname "$UEFI")/boot}
+JOBS=${JOBS:-24}
+UEFI_REV=e97f9b0
+DTB=$IPADOS/t870/firmware/boot/base.dtb
+SEED=$IPADOS/t870/firmware/boot/chip-seed
+BUILD=$CORE/out/gts7lwifi/ipados-17.7.11-21H461/gts7lwifi
+export NO_COLOR=1 CLANG_BIN=${CLANG_BIN:-/usr/bin} PATH=$VENV/bin:$PATH
+
+setup() {
+  if [ ! -d "$UEFI" ]; then
+    git clone -q --filter=blob:none https://github.com/Project-Silicium/Mu-Silicium "$UEFI"
+    git -C "$UEFI" checkout -q "$UEFI_REV"
+  fi
+  git -C "$UEFI" submodule update --init --depth 1 -q Common/Mu Common/Mu_OEM_Sample Mu_Basecore Silicium-ACPI
+  git -C "$UEFI/Mu_Basecore" submodule update --init --depth 1 -q \
+    BaseTools/Source/C/BrotliCompress/brotli MdeModulePkg/Library/BrotliCustomDecompressLib/brotli \
+    MdePkg/Library/BaseFdtLib/libfdt MdePkg/Library/MipiSysTLib/mipisyst
+  local p
+  for p in "$IPADOS"/src/uefi/patches/*.patch; do
+    git -C "$UEFI" apply --reverse --check "$p" 2>/dev/null || git -C "$UEFI" apply "$p"
+  done
+  [ -d "$VENV" ] || { python3 -m venv "$VENV" && "$VENV/bin/pip" install -q -r "$UEFI/pip-requirements.txt"; }
+}
+
+firmware() {
+  # UniXNU 从 Mu-Silicium 目录里读取配置和平台包
+  mkdir -p "$UEFI/Platforms/Samsung/gts7lwifiPkg"
+  rsync -a --delete "$IPADOS/src/uefi/Platforms/Samsung/gts7lwifiPkg/" "$UEFI/Platforms/Samsung/gts7lwifiPkg/"
+  cp "$IPADOS/src/uefi/Resources/Configs/gts7lwifi.toml" "$UEFI/Resources/Configs/"
+  cd "$CORE"
+  ./unixnu defconfig gts7lwifi_defconfig > /dev/null
+  UNIXNU_FIRMWARE_DEFINES=$1 ./unixnu build firmware --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" -j "$JOBS" > "$OUT_DIR/firmware.txt" 2>&1 || {
+    grep -E ': error|error [0-9A-F]{4}' "$BUILD/logs/firmware.log" | head -20
+    exit 1
+  }
+}
+
+pack() {
+  [ -s "$DTB" ] || { echo "先运行 src/uefi/select-dtb.py 生成 $DTB"; exit 1; }
+  # 系统需要一个设备唯一编号；用随机数，不用真实的芯片编号
+  [ -s "$SEED" ] || head -c 4 /dev/urandom | od -An -tx1 | tr -d ' ' > "$SEED"
+  ./unixnu build payload --unique-chip-id "$(cat "$SEED")" --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" > "$OUT_DIR/payload.txt" 2>&1
+  ./unixnu bootimg --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" --dtb "$DTB" 2>&1 | tail -1
+  cp "$BUILD/boot/boot.img" "$OUT_DIR/$1"
+  sha256sum "$OUT_DIR/$1"
+}
+
+# QEMU 的中断控制器地址和 CPU 编号与真机不同，用一份只改了这两处的设备层副本
+qemu_device() {
+  rm -rf "$OUT_DIR/device"
+  cp -r "$IPADOS/src/device" "$OUT_DIR/device"
+  {
+    echo '&gic { reg = <0 0x8000000 0 0x10000>, <0 0x80a0000 0 0x100000>; };'
+    echo '/ { cpus {'
+    for i in 1 2 3 4 5 6 7; do echo "cpu@${i}00 { reg = <0 $i>; };"; done
+    echo '}; };'
+  } >> "$OUT_DIR/device/dts/gts7lwifi.dts"
+  export UNIXNU_DEVICE=$OUT_DIR/device
+}
+
+mkdir -p "$OUT_DIR"
+case ${1:-} in
+  setup) setup ;;
+  boot) firmware QEMU_TEST=0; pack boot.img ;;
+  qemu)
+    qemu_device; firmware QEMU_TEST=1; pack boot-qemu.img
+    python3 "$IPADOS/src/uefi/qemu/run.py" "$OUT_DIR/boot-qemu.img" "$OUT_DIR/qemu" --seconds "${SECONDS_TO_RUN:-25}" --kernel "$BUILD/kernel/kernel.macho"
+    ;;
+  *) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac
