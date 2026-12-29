@@ -267,7 +267,10 @@ def main():
         return target
 
     component = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
-    objects = [compile_object(component), compile_object(PACKAGE / 'Gts7lDisplay.cpp')]
+    objects = [compile_object(component), compile_object(PACKAGE / 'Gts7lDisplay.cpp'), compile_object(PACKAGE / 'Backlight.cpp')]
+    link = OUT / 'PanelLink.o'
+    ufs.compile_core(PACKAGE / 'PanelLink.c', link)
+    objects.append(link)
 
     bindings = bind_vtable(ufs, objects[0].read_bytes(), cache, entries)
     bindings |= {f'__ZN{CLASS}C2EPK11OSMetaClass': CONSTRUCTOR, f'__ZN{CLASS}D2Ev': DESTRUCTOR,
@@ -311,7 +314,7 @@ def main():
     archive.unlink(missing_ok=True)
     subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects, OUT / 'bindings.o'], check=True)
     digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()  # noqa: E731
-    sources = [component, PACKAGE / 'Gts7lDisplay.cpp', *sorted(component.parent.glob('*.h'))]
+    sources = [component, *sorted(PACKAGE.glob('*.c*')), *sorted(component.parent.glob('*.h'))]
     (OUT / 'build-report.json').write_text(json.dumps(dict(
         archive_sha256=digest(archive), source_sha256={str(path.relative_to(ROOT)): digest(path) for path in sources},
         absent=sorted(absent)), indent=2) + '\n')

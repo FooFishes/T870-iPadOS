@@ -37,4 +37,14 @@ inline bool isCompatible(IOService *provider, const char *wanted) {
     if (!memcmp(text + at, wanted, size)) return true;
   return false;
 }
+
+// 模拟器和其他芯片没有这些寄存器，访问会使内核停止。与存储驱动一样，以设备树里 UFS 控制器的型号为准
+inline bool isThisChip() {
+  OSDictionary *matching = IOService::nameMatching("ufshc");
+  IOService *node = matching ? IOService::waitForMatchingService(matching, 2 * NSEC_PER_SEC) : nullptr;
+  OSSafeReleaseNULL(matching);
+  bool ok = node && isCompatible(node, "qcom,sm8250-ufshc");
+  OSSafeReleaseNULL(node);
+  return ok;
+}
 }  // namespace

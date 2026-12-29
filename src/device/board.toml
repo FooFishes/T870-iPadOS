@@ -48,7 +48,7 @@ include_dirs = ["soc:dts"]
 # 不能加 -v：屏幕会停在文字模式，backboardd 不显示画面。日志照样写进 ramoops
 # armcpu-edge=1：核心全部启动后按大小核分配线程，否则界面线程也留在小核上
 # armcpu-spi-ipi=0：核心之间用 GIC 的 SGI 发信号。上游默认的 SPI 1004 起是 SM8550 的做法，这里的核心收不到
-kernel_args = ["serial=3", "debug=0x10014e", "ramoops=0x9fa40000", "armcpu-spi-ipi=0", "armcpu-edge=1", "gts7l-display=1", "gts7l-syscfg=1", "aks=1", "aks-sls=3", "ps-hold=0xc264000", "autoreset=60", "gts7l-pmgr=1", "gts7l-ufs=1"]
+kernel_args = ["serial=3", "debug=0x10014e", "ramoops=0x9fa40000", "armcpu-spi-ipi=0", "armcpu-edge=1", "gts7l-display=1", "gts7l-backlight=3", "gts7l-syscfg=1", "aks=1", "aks-sls=3", "ps-hold=0xc264000", "autoreset=60", "gts7l-pmgr=1", "gts7l-ufs=1"]
 # 系统文件在内存里的小改动，文件本身不变：<文件>,<偏移>,<原字节>,<新字节>，原字节不符时不改。
 # 数组会整体替换继承值：前四项与上游 profiles/os/ipados-17.7.11-21H461 相同。
 # 第五项是 CoreImage 的 CIGLIsUsable，改为返回 0。没有 Metal 时 CoreImage 以为可以用 OpenGL，一用就崩溃；

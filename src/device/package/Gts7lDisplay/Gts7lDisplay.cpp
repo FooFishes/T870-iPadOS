@@ -4,6 +4,7 @@
 //
 // 启动参数
 //   gts7l-display=1   把引导程序点亮的帧缓冲作为显示器交给系统
+//   gts7l-backlight   亮度调节，见 Backlight.cpp
 //   aks=1             发布 AppleKeyStore
 //   aks-sls=<n>       报告的锁屏状态，3 表示没有设置密码
 #include <IOKit/IODeviceMemory.h>
@@ -22,6 +23,7 @@ IOService *native_legacy_display_allocate(void);
 IOService *native_keyevents_allocate(void);
 bool native_aks_state_enabled(void);
 void ramoops_release_screen(void);  // ramoops-console.patch
+void gts7l_backlight_start(void);   // Backlight.cpp
 int proc_selfpid(void);
 void proc_selfname(char *buffer, int size);
 }
@@ -116,6 +118,7 @@ void native_legacy_display_probe(void) {}
 void native_legacy_display_late_probe(void) {
   if (native_aks_state_enabled()) launch(native_keyevents_allocate(), IOService::getResourceService(), "key store");
   if (enabled("gts7l-display")) startDisplay();
+  gts7l_backlight_start();
 }
 
 // ---- GopFramebuffer 要求的函数 ----

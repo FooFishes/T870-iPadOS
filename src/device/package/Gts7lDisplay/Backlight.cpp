@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: MIT
+// 背光。面板的亮度由面板芯片控制，命令经 DSI 控制器发送（PanelLink.c）。
+// 系统通过一个名为 AppleARMBacklight 的服务调节亮度，这里提供这个服务。
+//
+// 启动参数
+//   gts7l-backlight=1   只读取并记录两个 DSI 控制器的状态
+//   gts7l-backlight=2   另外改变几次亮度，每次都从面板读回来核对。只用于测试
+//   gts7l-backlight=3   把亮度调节交给系统。模拟器里没有面板，只记录系统的请求
+#include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOService.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <libkern/OSKextLib.h>
+#include <pexpert/pexpert.h>
+#include "../Common/Registers.h"
+#include "PanelLink.h"
+
+#define LOG(format, ...) IOLog("Gts7lBacklight: " format "\n", ##__VA_ARGS__)
+
+namespace {
+constexpr uint64_t controllers[2] = {0xae94000, 0xae96000};
+constexpr unsigned windowBytes = 0x400;
+constexpr unsigned stepMs = 16;                // 渐变时每一步的间隔
+constexpr unsigned failureLimit = 5;           // 连续失败这么多次就不再发送
+constexpr uint64_t longestFade = 5000000;      // 微秒
+
+Registers windows[2];
+dsi_io links[2];
+const OSMetaClass *identity;                   // 系统自带的 AppleARMBacklight 类
+
+uint64_t microseconds() {
+  uint64_t now, ns;
+  clock_get_uptime(&now);
+  absolutetime_to_nanoseconds(now, &ns);
+  return ns / 1000;
+}
+
+uint32_t readRegister(void *window, uint32_t offset) { return static_cast<Registers *>(window)->read(offset); }
+void writeRegister(void *window, uint32_t offset, uint32_t value) { static_cast<Registers *>(window)->write(offset, value); }
+void delay(void *, unsigned us) { if (us >= 1000) IOSleep(us / 1000); else IODelay(us); }
+
+const char *describe(dsi_result result) {
+  static const char *const text[] = {"ok", "wrong controller version", "no picture", "wrong picture size", "busy", "not sent", "link error", "no answer"};
+  return text[result];
+}
+
+// 映射两个控制器，记录状态。任何一个不符合预期就不使用
+bool openLinks() {
+  bool ok = true;
+  for (unsigned i = 0; i < 2; i++) {
+    if (!windows[i].adopt(mapPhysical(controllers[i], windowBytes, 0))) { LOG("link %u: cannot map", i); return false; }
+    links[i] = {&windows[i], readRegister, writeRegister, delay};
+    const Registers &r = windows[i];
+    LOG("link %u: version %08x control %08x status %08x fifo %08x, video %08x active %08x %08x total %08x, cphy %08x", i, r.read(DSI_VERSION), r.read(DSI_CTRL),
+        r.read(DSI_STATUS), r.read(DSI_FIFO_STATUS), r.read(DSI_VIDEO_CTRL), r.read(DSI_ACTIVE_H), r.read(DSI_ACTIVE_V), r.read(DSI_TOTAL), r.read(DSI_CPHY_MODE));
+    LOG("link %u: command %08x length %x schedule %08x trigger %08x pattern %08x, interrupts %08x clock %08x %08x lanes %08x, errors %08x %08x %08x", i,
+        r.read(DSI_DMA_CTRL), r.read(DSI_DMA_LENGTH), r.read(DSI_DMA_SCHEDULE), r.read(DSI_TRIGGER_CTRL), r.read(DSI_PATTERN_CTRL), r.read(DSI_INTERRUPTS),
+        r.read(DSI_CLOCK_CTRL), r.read(DSI_CLOCK_STATUS), r.read(DSI_LANE_STATUS), r.read(DSI_ACK_ERROR), r.read(DSI_TIMEOUT), r.read(DSI_PHY_ERROR));
+    dsi_result result = dsi_check(&links[i]);
+    if (result != DSI_OK) { LOG("link %u: not usable, %s", i, describe(result)); ok = false; }
+  }
+  return ok;
+}
+
+// 面板的左右两半各有一个芯片，都要设置
+dsi_result sendLevel(uint32_t level, bool verbose) {
+  dsi_result worst = DSI_OK;
+  for (unsigned i = 0; i < 2; i++) {
+    dsi_report report;
+    dsi_result result = dsi_set_brightness(&links[i], level, &report);
+    if (result != DSI_OK) worst = result;
+    if (result != DSI_OK || verbose)
+      LOG("link %u: level %u %s, %u us, interrupts %08x, new errors fifo %x timeout %x ack %x phy %x", i, level, describe(result), report.waited,
+          report.interrupts, report.fifo, report.timeout, report.ack, report.phy);
+  }
+  return worst;
+}
+
+// 读回亮度，只问第一个芯片
+bool readLevel(uint32_t *level) {
+  dsi_report report;
+  dsi_result result = dsi_get_brightness(&links[0], level, &report);
+  LOG("panel answered %08x: %s, level %u, %u us, interrupts %08x, new errors fifo %x timeout %x ack %x phy %x", report.answer, describe(result),
+      result == DSI_OK ? *level : 0, report.waited, report.interrupts, report.fifo, report.timeout, report.ack, report.phy);
+  return result == DSI_OK;
+}
+
+void test() {
+  static const uint32_t levels[] = {BACKLIGHT_MAX, 20, BACKLIGHT_MAX, 20, BACKLIGHT_DEFAULT};
+  uint32_t seen = 0;
+  unsigned sent = 0, matched = 0;
+  readLevel(&seen);
+  for (uint32_t level : levels) {
+    if (sendLevel(level, true) != DSI_OK) continue;
+    sent++;
+    if (readLevel(&seen) && seen == level) matched++;
+    IOSleep(700);
+  }
+  LOG("test: %u of %zu levels sent, %u read back the same", sent, sizeof(levels) / sizeof(*levels), matched);
+  for (unsigned i = 0; i < 2; i++) LOG("link %u: afterwards %s, control %08x status %08x fifo %08x", i, describe(dsi_check(&links[i])),
+                                       windows[i].read(DSI_CTRL), windows[i].read(DSI_STATUS), windows[i].read(DSI_FIFO_STATUS));
+}
+}  // namespace
+
+// ---- 交给系统的服务 ----
+
+class Gts7lBacklight : public IOService {
+  OSDeclareDefaultStructors(Gts7lBacklight)
+  IOLock *lock;
+  bool simulated, changed;
+  uint32_t current, from, target;              // current 为 0 表示还不知道
+  uint64_t begun, period, requests, sent;
+  unsigned failures;
+
+  static void run(void *self, wait_result_t) { static_cast<Gts7lBacklight *>(self)->work(); }
+  void work();
+  void publishLevel(uint32_t level);
+  bool worthLogging() const { return requests <= 24 || !(requests & (requests - 1)); }
+
+public:
+  bool startWith(IOService *provider, bool withoutPanel);
+  IOReturn setProperties(OSObject *properties) override;
+};
+OSDefineMetaClassAndStructors(Gts7lBacklight, IOService)
+
+// 系统按类名 AppleARMBacklight 查找背光服务，所以对外使用那个类的身份。不能有自己的成员
+class Gts7lPublishedBacklight final : public Gts7lBacklight {
+public:
+  const OSMetaClass *getMetaClass() const override { return identity; }
+};
+static_assert(sizeof(Gts7lPublishedBacklight) == sizeof(Gts7lBacklight), "no members");
+
+// iPadOS 17 从 IODisplayParameters 读取亮度的范围和当前值
+void Gts7lBacklight::publishLevel(uint32_t level) {
+  const struct { const char *name; uint32_t value; } entries[] = {{"min", BACKLIGHT_MIN}, {"max", BACKLIGHT_MAX}, {"value", level}};
+  OSDictionary *brightness = OSDictionary::withCapacity(3), *all = OSDictionary::withCapacity(1);
+  if (brightness && all) {
+    for (const auto &entry : entries) {
+      OSNumber *number = OSNumber::withNumber(entry.value, 32);
+      if (number) brightness->setObject(entry.name, number);
+      OSSafeReleaseNULL(number);
+    }
+    all->setObject("brightness", brightness);
+    setProperty("IODisplayParameters", all);
+  }
+  OSSafeReleaseNULL(brightness);
+  OSSafeReleaseNULL(all);
+}
+
+bool Gts7lBacklight::startWith(IOService *provider, bool withoutPanel) {
+  if (!(lock = IOLockAlloc())) return false;
+  simulated = withoutPanel;
+  setName("backlight");
+  setProperty("backlight-control", kOSBooleanTrue);
+  setProperty("NativeSandboxGrantProcess", "backboardd,corebrightnessd");   // 这两个系统进程可以设置属性
+  // 引导程序已经设过亮度（本机是 255），从它开始渐变
+  if (!simulated && (!readLevel(&current) || current < BACKLIGHT_MIN || current > BACKLIGHT_MAX)) current = 0;
+  publishLevel(current ? current : BACKLIGHT_DEFAULT);
+  thread_t thread;
+  if (!attach(provider) || !start(provider) || kernel_thread_start(run, this, &thread) != KERN_SUCCESS) return false;
+  thread_deallocate(thread);
+  registerService();
+  return true;
+}
+
+// 发送由单独的线程完成，系统的调用不用等面板
+void Gts7lBacklight::work() {
+  IOLockLock(lock);
+  for (;;) {
+    while (!changed) IOLockSleep(lock, &changed, THREAD_UNINT);
+    uint32_t goal = target, level = current ? backlight_fade(from, goal, microseconds() - begun, period) : goal;
+    if (level == goal) changed = false;
+    bool different = level != current && failures < failureLimit;
+    IOLockUnlock(lock);
+    dsi_result result = different && !simulated ? sendLevel(level, sent < 4) : DSI_OK;
+    if (different && !simulated) failures = result == DSI_OK ? 0 : failures + 1;
+    if (failures == failureLimit) { LOG("the panel does not accept commands, giving up"); failures++; }
+    if (different && result == DSI_OK) sent++;
+    if (level == goal && result == DSI_OK) publishLevel(level); else IOSleep(stepMs);
+    IOLockLock(lock);
+    if (different && result == DSI_OK) current = level;
+    if (result != DSI_OK && failures < failureLimit) changed = true;   // 再试一次
+  }
+}
+
+IOReturn Gts7lBacklight::setProperties(OSObject *properties) {
+  auto *request = OSDynamicCast(OSDictionary, properties);
+  if (!request) return kIOReturnBadArgument;
+  auto *wanted = OSDynamicCast(OSNumber, request->getObject("brightness"));
+  auto *fade = OSDynamicCast(OSNumber, request->getObject("FadePeriod"));
+  IOLockLock(lock);
+  requests++;
+  bool show = worthLogging();
+  if (wanted) {
+    int64_t value = static_cast<int32_t>(wanted->unsigned32BitValue());
+    // 渐变时间是 16.16 格式的秒数
+    uint64_t length = fade ? (static_cast<uint64_t>(fade->unsigned32BitValue()) * 1000000) >> 16 : 0;
+    if (show) LOG("request %llu: brightness %lld, fade %llu ms, now %u, %llu sent", requests, value, length / 1000, current, sent);
+    from = current;
+    target = backlight_level(value);
+    begun = microseconds();
+    period = min(length, longestFade);
+    changed = true;
+    IOLockWakeup(lock, &changed, true);
+  } else if (show) {
+    // 其他属性（例如 brightness-nits）在 iPadOS 17 上只是附带的信息，不产生效果
+    OSCollectionIterator *keys = OSCollectionIterator::withCollection(request);
+    while (OSObject *key = keys ? keys->getNextObject() : nullptr)
+      if (auto *name = OSDynamicCast(OSString, key)) {
+        auto *number = OSDynamicCast(OSNumber, request->getObject(name));
+        LOG("request %llu: %s %lld ignored", requests, name->getCStringNoCopy(), number ? static_cast<int64_t>(number->unsigned64BitValue()) : -1ll);
+      }
+    OSSafeReleaseNULL(keys);
+  }
+  IOLockUnlock(lock);
+  return kIOReturnSuccess;
+}
+
+namespace {
+unsigned level;
+
+void publish(bool withoutPanel) {
+  OSReturn status = OSKextLoadKextWithIdentifier("com.apple.driver.AppleARMPlatform");
+  const OSSymbol *name = OSSymbol::withCString("AppleARMBacklight");
+  identity = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+  OSSafeReleaseNULL(name);
+  if (!identity) { LOG("the system has no AppleARMBacklight class (%x)", status); return; }
+  auto *service = new Gts7lPublishedBacklight;
+  if (!service || !service->init() || !service->startWith(IOService::getPlatform(), withoutPanel)) { LOG("cannot publish"); return; }
+  LOG("published as %s, id %llx, levels %u to %u%s", service->getMetaClass()->getClassName(), service->getRegistryEntryID(), BACKLIGHT_MIN, BACKLIGHT_MAX,
+      withoutPanel ? ", no panel" : "");
+}
+
+void worker(void *, wait_result_t) {
+  bool panel = isThisChip();
+  if (!panel) LOG("not an SM8250");
+  bool usable = panel && openLinks();
+  if (usable && level == 2) test();
+  if (level >= 3 && (usable || !panel)) publish(!panel);
+  LOG("finished");
+  thread_terminate(current_thread());
+}
+}  // namespace
+
+// 由 Gts7lDisplay.cpp 在系统进程启动之前调用
+extern "C" void gts7l_backlight_start(void) {
+  thread_t thread;
+  if (!PE_parse_boot_argn("gts7l-backlight", &level, sizeof(level)) || !level) return;
+  if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}

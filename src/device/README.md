@@ -10,7 +10,7 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `patches/xnu/` | 补丁清单 `series`；`upstream-deps.series` 补上上游漏列的一个依赖 |
 | `package/Gts7lPlatform` | 电源管理节点、定时重启、核心间信号测试，以及下面的诊断功能 |
 | `package/Gts7lUfs` | UFS 存储驱动；只有 `ipados-data` 分区可写，系统卷逐块校验 |
-| `package/Gts7lDisplay` | 把引导程序点亮的帧缓冲交给上游组件 `GopFramebuffer`，iPadOS 的画面由 CPU 复制到屏幕 |
+| `package/Gts7lDisplay` | 把引导程序点亮的帧缓冲交给上游组件 `GopFramebuffer`，iPadOS 的画面由 CPU 复制到屏幕。背光也在这里：经 DSI 控制器给面板发亮度命令，并向系统提供亮度服务 |
 | `package/Gts7lTouch` | 触摸屏驱动：经 I2C 读取 NT36523 的触点，作为标准触摸屏交给系统；边缘手势的标记也在这里补上 |
 | `package/Gts7lGpu` | Adreno 650 驱动：供电、GMU、GPU 的 SMMU、命令处理器、中断。内存管理、进程隔离和用户接口用上游的 `drivers/Adreno740`，命令环和 SMMU 上下文是自己写的。硬件之外的计算是纯 C，在 `tests/` 里有电脑上的测试 |
 | `package/Common` | 各驱动共用的寄存器访问函数 |
@@ -28,6 +28,7 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `gts7l-top=N` | 每 N 秒报告占用 CPU 最多的进程 |
 | `gts7l-cpufreq=N` | 1 记录 CPU 频率表和实测频率；2 另外切到最高频 |
 | `gts7l-touch=N` | 1 启用触摸屏；2 不碰硬件，只向系统登记设备，供模拟器测试 |
+| `gts7l-backlight=N` | 1 只记录显示总线的状态；2 改变几次亮度并从面板读回核对；3 把亮度调节交给系统（默认），模拟器里没有面板，只记录系统的请求；0 关闭 |
 | `gts7l-gpu=N` | GPU 启动到第几步：1 读命令数据库，3 供电，4 GMU 时钟，5 GMU 固件，6 图形核心供电，7 命令处理器，8 退出安全模式并写内存，9 接上中断并登记 GPU 服务，10 登记 iPadOS 的 Metal 能找到的加速器；0 关闭 |
 | `gts7l-gpu-speed=N` | GPU 频率档位，1 到 7 对应 305、400、441.6、490、525、587、670 MHz，默认 7 |
 | `gts7l-gpu-gate=0` | 不使用时钟门控。默认开启，空闲的单元自动停掉时钟 |
