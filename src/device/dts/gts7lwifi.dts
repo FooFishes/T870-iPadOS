@@ -20,3 +20,14 @@
 &ufs {
     status = "okay";
 };
+
+// 小核（A55）与大核（A77）。内核按它建立两个核心簇并计算线程池的并发数；
+// 不写时两类核心的数量都是 0，系统的线程池一个线程也不派，所有进程都会停在等待上
+&cpu0 { unixnu,cluster-type = "E"; };
+&cpu1 { unixnu,cluster-type = "E"; };
+&cpu2 { unixnu,cluster-type = "E"; };
+&cpu3 { unixnu,cluster-type = "E"; };
+&cpu4 { unixnu,cluster-type = "P"; };
+&cpu5 { unixnu,cluster-type = "P"; };
+&cpu6 { unixnu,cluster-type = "P"; };
+&cpu7 { unixnu,cluster-type = "P"; };
