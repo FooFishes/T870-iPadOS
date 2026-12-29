@@ -50,6 +50,11 @@ wrapper "$tools/llvm-as" <<W
 [ \$# = 3 ] && [ "\$1" = -o ] || { echo "没有预料到的参数：\$*" >&2; exit 2; }
 exec cp "$PWD/send/air/\$(basename "\$3" .ll).air" "\$2"
 W
+# 上游脚本先要求有 cargo，才去看有没有现成的桥接库。桥接库已经在 WSL 里编译好，真的运行到它就是出错了
+wrapper "$tools/cargo" <<'W'
+#!/bin/bash
+echo "桥接库与源码不一致，不应当在 MacBook 上编译：$*" >&2; exit 1
+W
 # 上游固定 -j6，换成本机的线程数。这个目录在上游脚本的 PATH 里排第一
 wrapper .cache/mesa-tools/bin/ninja <<W
 #!/bin/bash
@@ -63,6 +68,20 @@ git -C .cache/mesa-work reset -q --hard
 python -c 'import json; print("\n".join(json.load(open("scripts/data/adreno-compiler-inputs.json"))["patches"]))' > "$WORK/patches"
 while read -r patch; do git -C .cache/mesa-work apply "$PWD/$patch" < /dev/null; done < "$WORK/patches"
 wait "$bison" || { tail -20 "$WORK/bison.log"; exit 1; }
+
+step "检查插件源码"
+# 编译 Turnip 要几分钟，先用几秒确认插件的源码齐全、没有编译错误
+python scripts/gen-turnip-smoke-shaders.py > /dev/null
+syntax() {
+  xcrun --sdk iphoneos clang++ -target arm64-apple-ios17.0 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations -DNATIVE_METAL_BUILD_ID='""' -std=c++17 \
+    -I drivers/Adreno740 -I kits/AdrenoPM4 -I .cache/mesa-work/include -I build/turnip-smoke -ferror-limit=0 -fsyntax-only "$@"
+}
+checks=()
+for source in NativeAdrenoMetalPlugin.mm NativeBridgeMetalFrontend.mm NativeOsLogExport.mm; do syntax -fobjc-arc "drivers/AdrenoMetal/$source" & checks+=($!); done
+syntax drivers/AdrenoMetal/NativeAdrenoProbeDaemon.cpp & checks+=($!)
+failed=
+for check in "${checks[@]}"; do wait "$check" || failed=1; done
+[ -z "$failed" ] || exit 1
 
 step "Turnip"
 python scripts/build-turnip-darwin.py --target ios || { tail -40 .cache/mesa-tu-ios-build.log; exit 1; }

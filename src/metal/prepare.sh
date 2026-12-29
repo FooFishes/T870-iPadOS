@@ -93,15 +93,16 @@ list() {
 
 # 整理一份只含编译插件所需内容的 UniXNU。AdrenoMetal 要带 git 记录，上游脚本用它的提交号标识桥接库
 stage() {
-  local stamp sub
-  stamp=$(git -C "$CORE" rev-parse HEAD; for sub in drivers/AdrenoMetal drivers/Adreno740 kits/AdrenoPM4; do git -C "$CORE/$sub" rev-parse HEAD; done)
+  local stamp sub shared=(drivers/GopFramebuffer/NativeGOPWire.h drivers/GopFramebuffer/NativeHalfCodes.h)   # 插件引用的显示驱动头文件
+  stamp=$(printf "%s\n" "${shared[@]}"; git -C "$CORE" rev-parse HEAD; for sub in drivers/AdrenoMetal drivers/Adreno740 kits/AdrenoPM4; do git -C "$CORE/$sub" rev-parse HEAD; done)
   [ "$stamp" != "$(cat "$TREE/stamp" 2> /dev/null)" ] || return 0
   for sub in drivers/AdrenoMetal drivers/Adreno740 kits/AdrenoPM4; do
     [ -z "$(git -C "$CORE/$sub" status --porcelain)" ] || { echo "$CORE/$sub 有未提交的修改"; exit 1; }
     [ "$(git -C "$CORE" rev-parse "HEAD:$sub")" = "$(git -C "$CORE/$sub" rev-parse HEAD)" ] || { echo "$sub 不是 UniXNU 记录的版本"; exit 1; }
   done
   rm -rf "${TREE:?}/stamp" "${TREE:?}/scripts" "${TREE:?}/patches" "${TREE:?}/drivers" "${TREE:?}/kits"
-  mkdir -p "$TREE"/{.cache,build,drivers/Adreno740,kits/AdrenoPM4}
+  mkdir -p "$TREE"/{.cache,build,drivers/Adreno740,drivers/GopFramebuffer,kits/AdrenoPM4}
+  for sub in "${shared[@]}"; do cp "$CORE/$sub" "$TREE/$sub"; done
   git -C "$CORE" archive HEAD scripts patches/mesa | tar -xf - -C "$TREE"
   git -C "$CORE/drivers/Adreno740" archive HEAD | tar -xf - -C "$TREE/drivers/Adreno740"
   git -C "$CORE/kits/AdrenoPM4" archive HEAD | tar -xf - -C "$TREE/kits/AdrenoPM4"
