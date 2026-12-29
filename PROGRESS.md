@@ -25,7 +25,7 @@
 
 ## 2. 构建环境与输入
 
-- [ ] 在 WSL2 中安装 UniXNU 的 Linux 工具链
+- [x] 在 WSL2 中安装 UniXNU 的 Linux 工具链
 - [x] 下载 IPSW 并校验 SHA‑256
 - [x] 从本机平板提取 GPU、Wi‑Fi、蓝牙、ADSP、SLPI 固件并比对
 - [x] 导出本机平板运行中的设备树
@@ -72,3 +72,4 @@
 - **2026-12-29**：`super`、`prism` 备份完成，与平板一致，并已复制到 D 盘校验。除 `userdata`、`cache` 外的分区都有备份。
 - **2026-12-29**：TWRP 3.7.1 可正常进入，adb 直接是 root；有 `sgdisk`、`make_f2fs`、`mke2fs`、`simg2img`，没有 `parted`、`screencap`；GPT 校验无问题；重启后能读到上次的 ramoops 日志。在 TWRP 里执行 `adb reboot` 后又回到了 TWRP（原因未查明），改用 `twrp reboot system` 后离开。
 - **2026-12-29**：新增本机实时日志页，平板相关命令和输出留存在 `t870/logs/`。
+- **2026-12-29**：iPadOS 17.7.11 IPSW 已下载并校验；UniXNU 工具链已装到 WSL 的 `/opt/unixnu-linux`，带 XNU 补丁的 Clang、ld64、mig、iig 验证可用。源码在 WSL 的 `~/unixnu/UniXNU`。
