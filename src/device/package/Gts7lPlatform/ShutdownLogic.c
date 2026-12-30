@@ -28,3 +28,8 @@ enum shutdown_settled shutdown_settle(struct shutdown_settle *s, uint64_t now, u
 }
 
 bool shutdown_restarts(bool known, int howto) { return known && !(howto & HALT); }
+
+enum shutdown_volumes shutdown_volumes(unsigned before, unsigned total, unsigned writable) {
+  if (writable) return SHUTDOWN_MOUNTED;
+  return before && total ? SHUTDOWN_UNMOUNTED : SHUTDOWN_UNKNOWN;
+}

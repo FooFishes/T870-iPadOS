@@ -4,6 +4,7 @@
 // 开头用另一种字样，读的人就知道哪一条更新。没有记录的地方开头是 “no record”。末尾用换行填满。
 #ifndef GTS7L_LAST_RECORD_H
 #define GTS7L_LAST_RECORD_H
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -21,6 +22,17 @@ size_t last_newest(const uint8_t *area, size_t size);
 void last_keep(uint8_t *area, size_t size);
 // 去掉末尾填充的换行之后的长度，留一个换行
 size_t last_length(const uint8_t *bytes, size_t size);
+
+// 谁可以写这个区域。旧记录存成文件以后要清空它，这时可能正好在重启。最后的记录一旦接手，清空就不能再开始；
+// 清空已经开始时，最后的记录等它做完（很快，只有一次写入），再写在它后面
+enum last_state { LAST_OFF, LAST_READY, LAST_CLEARING, LAST_TAKEN };
+struct last_gate { uint32_t state; };
+void last_ready(struct last_gate *g);
+bool last_clear_begin(struct last_gate *g);
+void last_clear_end(struct last_gate *g);
+// 返回 LAST_TAKEN 表示归调用者了，只会成功一次；LAST_CLEARING 表示要再等一等；LAST_OFF 表示不能写。
+// force 为 true 时不再等：panic 时做清空的那个核心可能已经停住
+enum last_state last_take(struct last_gate *g, bool force);
 
 #ifdef __cplusplus
 }

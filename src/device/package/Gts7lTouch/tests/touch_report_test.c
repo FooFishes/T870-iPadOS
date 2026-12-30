@@ -172,6 +172,18 @@ int main(void) {
     m.held[BUTTONS_KEYS] = 0;
     CHECK(buttons_report(&m, &sent) && sent == 0); buttons_delivered(&m, sent); CHECK(!buttons_report(&m, &sent));
   }
+  // 按下已经送到，松开一直没有被收下：隔一段时间再试，间隔越来越长但有上限，收下以后从头算起
+  {
+    struct button_mixer m = {.held = {[BUTTONS_KEYS] = BUTTON_POWER}};
+    uint8_t sent;
+    CHECK(buttons_report(&m, &sent)); buttons_delivered(&m, sent);
+    m.held[BUTTONS_KEYS] = 0;
+    unsigned waited = 0, tries = 0, pause = 0;
+    for (; waited < 60000; tries++) { CHECK(buttons_report(&m, &sent) && sent == 0); pause = buttons_refused(&m); waited += pause; }
+    CHECK(pause == 800 && tries > 70 && tries < 90);
+    CHECK(buttons_report(&m, &sent)); buttons_delivered(&m, sent); CHECK(!buttons_report(&m, &sent));
+    m.held[BUTTONS_KEYS] = BUTTON_POWER; CHECK(buttons_report(&m, &sent) && buttons_refused(&m) == 50);
+  }
   // 两个来源按住同一个键，都松开才算松开
   {
     struct button_mixer m = {.held = {[BUTTONS_KEYS] = BUTTON_POWER, [BUTTONS_SCRIPT] = BUTTON_POWER}};
