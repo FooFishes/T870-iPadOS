@@ -205,6 +205,7 @@ uint32_t queueHead, queueTail;
 bool restart;                                                      // 刚断开，丢掉以前没拼完、没交出去的包，见 bt_relay_restart
 bool broken;                                                       // 芯片或串口出错而且还没有恢复：不接受连接和数据
 bool wanted;                                                       // 这期间有人想用，可以再试一次
+uint32_t queuePeak, queueWaits, queueLongest;                      // 队列里最多有多少字节；系统因为队列满而等待的次数，最长一次有多少毫秒
 constexpr unsigned queueBytes = 32768;                             // 2 的整数次方
 uint8_t queue[queueBytes];                                         // 系统写入、还没有处理的字节
 
@@ -249,6 +250,7 @@ errno_t receiveClient(kern_ctl_ref, uint32_t unit, void *, mbuf_t packet, int) {
   size_t length = 0;
   for (mbuf_t part = packet; part; part = mbuf_next(part)) length += mbuf_len(part);
   errno_t error = ENOBUFS;
+  const uint64_t began = milliseconds();
   for (int i = 0; i < 1000 && length <= queueBytes && error == ENOBUFS; i++) {
     if (i) IOSleep(1);
     IOLockLock(lock);
@@ -262,7 +264,10 @@ errno_t receiveClient(kern_ctl_ref, uint32_t unit, void *, mbuf_t packet, int) {
         queueHead += static_cast<uint32_t>(bytes); at += bytes;
       }
       error = 0;
+      if (queueHead - queueTail > queuePeak) queuePeak = queueHead - queueTail;
     }
+    if (!i) queueWaits += error == ENOBUFS;
+    else if (milliseconds() - began > queueLongest) queueLongest = static_cast<uint32_t>(milliseconds() - began);
     IOLockUnlock(lock);
   }
   mbuf_freem(packet);
@@ -349,13 +354,15 @@ void repair() {
     if (fresh) { restart = false; outgoing.have = 0; }
     relay.connected = client;
     const bool again = broken && wanted;
+    const uint32_t peak = queuePeak, waits = queueWaits, longest = queueLongest;
     IOLockUnlock(lock);
     if (fresh) bt_relay_restart(&relay);
     if (!broken ? port.failed() || relay.silent : again && milliseconds() >= nextRepair) repair();
     const uint64_t now = milliseconds();
     const uint32_t wait = bt_relay_step(&relay, &relayPort, now);
     if (now >= nextReport) {
-      if (nextReport) LOG("%u rounds in a minute, %u devices, the system was slow to read %u times, longest %u ms", rounds, relay.links, relay.stalls, relay.longest);
+      if (nextReport) LOG("%u rounds in a minute, %u devices, the system was slow to read %u times, longest %u ms; its queue held up to %u bytes and was full %u times, longest %u ms",
+                          rounds, relay.links, relay.stalls, relay.longest, peak, waits, longest);
       nextReport = now + period;
       rounds = 0;
     }

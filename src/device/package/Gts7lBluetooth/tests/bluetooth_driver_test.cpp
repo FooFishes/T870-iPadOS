@@ -270,7 +270,7 @@ void abandoned() {
   CHECK(chip.commands <= before + 3);                               // 正在发送的一条，最多还有刚取出的一条，和一条复位
 }
 
-// 队列满的时候写入的线程在等。这时连接断开、又有新的连接，旧的内容不能进入新的队列
+// 队列满的时候写入的线程在等。这时连接断开、又有新的连接，旧的内容不能进入新的队列；日志里有最长等了多久
 void full() {
   boot();
   CHECK(!join(1));
@@ -286,6 +286,12 @@ void full() {
   CHECK(!join(2) && !put(2, command(BT_READ_VERSION)));
   after(1500);
   CHECK(late == ENOTCONN && clients.back().packets.size() == 1 && answers(clients.back(), BT_READ_VERSION) == 1);
+  after(61000);
+  const auto line = std::find_if(lines.rbegin(), lines.rend(), [](const auto &l) { return l.find("rounds in a minute") != std::string::npos; });
+  unsigned peak = 0, waits = 0, longest = 0;
+  CHECK(line != lines.rend() && line->find("its queue") != std::string::npos);
+  CHECK(sscanf(line->c_str() + line->find("its queue"), "its queue held up to %u bytes and was full %u times, longest %u ms", &peak, &waits, &longest) == 3);
+  CHECK(peak > 24000 && peak <= 32768 && waits >= 2 && longest >= 100 && longest <= 1000);
 }
 
 // 重新连接时芯片不回答复位：重启芯片。新的连接还没有开始用，不必知道
