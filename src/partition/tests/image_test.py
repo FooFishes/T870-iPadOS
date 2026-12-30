@@ -40,7 +40,7 @@ def make(folder, data_blocks=6000):
     (folder / 'root.img').write_bytes(first + second)
     (folder / 'data.img').write_bytes(data)
     with open(folder / 'root.img', 'rb') as f, open(folder / 'disk.img', 'wb') as disk, redirect_stdout(io.StringIO()):
-        maker.make(f, [{'name': 'OS', 'offset': 0, 'size': len(first)}, {'name': 'SystemOS', 'offset': len(first), 'size': len(second)}], disk)
+        maker.make(f, fixtures.windows(('OS', first), ('SystemOS', second)), disk)
     with redirect_stdout(io.StringIO()):
         maker.add_data(str(folder / 'disk.img'), str(folder / 'data.img'))
     return bytes(data)
