@@ -15,6 +15,8 @@
 #include <IOKit/IOUserClient.h>
 #include <libkern/OSKextLib.h>
 #include <pexpert/pexpert.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include "ScreenState.h"
 
 #define LOG(format, ...) IOLog("Gts7lDisplay: " format "\n", ##__VA_ARGS__)
@@ -262,7 +264,10 @@ void native_legacy_surface_rejected(uint64_t width, uint64_t height, uint32_t fo
 
 static bool followFrame(bool ok) {
   const ScreenState::Result result = screen.finished(ok);
-  if (result.changed) gts7l_backlight_power(result.on);
+  if (result.changed) {
+    gts7l_backlight_power(result.on);
+    thread_wakeup(static_cast<event_t>(&screen));
+  }
   return result.byProcessor;
 }
 
@@ -290,6 +295,12 @@ void native_legacy_frame_observed(unsigned kind, uint64_t, uint64_t, uint64_t, u
 }
 
 bool gts7l_display_blank(void) { return screen.blankScreen; }
+// 等到屏幕亮起或者熄灭，不再是 dark 那样，最多等这么多毫秒。只能在自己的线程里调用
+void gts7l_display_wait(bool dark, uint32_t milliseconds) {
+  assert_wait_timeout(static_cast<event_t>(&screen), THREAD_UNINT, milliseconds, NSEC_PER_MSEC);
+  if (screen.blankScreen != dark) thread_wakeup(static_cast<event_t>(&screen));    // 登记之后再看一次，刚好在之前变的也不会错过
+  thread_block(THREAD_CONTINUE_NULL);
+}
 void native_legacy_swap_stage(unsigned) {}
 void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
 // 由 CPU 复制的画面，随后会有一次 native_legacy_transfer_observed

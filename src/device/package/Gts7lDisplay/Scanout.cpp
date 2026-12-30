@@ -85,7 +85,7 @@ handoff::Turn turn;
 handoff::Windows windows;
 IODeviceMemory *both;               // 两帧，交给插件
 panel_timing::FlipStats rhythm;
-volatile uint64_t flips, waits, waitTicks, longestWait, waitLooks, stuck, tooLate, missed, outdated, refused;
+volatile uint64_t flips, waits, waitTicks, longestWait, waitLooks, stuck, tooLate, missed, outdated, refused, unusable;
 volatile uint32_t stops;
 
 // 面板的刷新，由 watchPanel 看着
@@ -235,9 +235,9 @@ bool backendPresent(void *, const native_dpu::LayerDesc *layer, uint32_t count, 
   show(usable ? layer->iova : firstFrame, usable ? layer->stride : firstRow);
   IOLockUnlock(lock);
   if (!usable) {
-    static uint32_t times;
-    if (times++; !(times & (times - 1)))
-      LOG("unexpected layer: %u, format %08x stride %u at %08x (%u times)", count, count && layer ? layer->format : 0, count && layer ? layer->stride : 0,
+    const uint64_t times = __atomic_add_fetch(&unusable, 1, __ATOMIC_RELAXED);
+    if (!(times & (times - 1)))
+      LOG("unexpected layer: %u, format %08x stride %u at %08x (%llu times)", count, count && layer ? layer->format : 0, count && layer ? layer->stride : 0,
           count && layer ? layer->iova : 0, times);
     return true;
   }
@@ -461,9 +461,9 @@ void gts7l_scanout_report(void) {
   uint32_t address = 0;
   for (uint32_t i = 0; i < pipeCount && !address; i++) if (addresses[i]) address = dpu.read(pipes[i].base + kPipeAddress);
   LOG("%llu flips, %llu waits of %llu us, longest %llu us, %llu looks; %llu never took effect, %llu late refresh calls, %llu missed, %u stops, "
-      "%llu outdated, %llu refused; address %08x",
+      "%llu outdated, %llu refused, %llu not usable and replaced by the boot picture; address %08x",
       f - seenFlips, w - seenWaits, w > seenWaits ? microseconds(t - seenTicks) / (w - seenWaits) : 0, microseconds(longest), looks - seenLooks, stuck, tooLate,
-      missed, stops, outdated, refused, address);
+      missed, stops, outdated, refused, unusable, address);
   // 屏幕上真正的节奏。面板 120 赫兹时，稳定的 60 帧内容应当都在“2”里。queued 是上一帧还没有生效时又来的，replaced 是其中没有上过屏幕的
   static panel_timing::FlipStats old;
   static uint32_t seenWaited, seenReplaced;
