@@ -24,6 +24,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSUnserialize.h>
 #include <pexpert/pexpert.h>
@@ -50,7 +51,6 @@ static_assert(VENDOR == 1256 && PRODUCT == 2160, "personalities");
 
 extern "C" void gts7l_screenshot(uint32_t number);   // Gts7lDisplay
 extern "C" bool gts7l_display_blank(void);           // 同上，屏幕是否已熄灭
-extern "C" void gts7l_buttons(uint8_t pressed);
 extern "C" void gts7l_pen_stroke(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ms);   // Gts7lPen
 extern "C" void gts7l_pen_button(uint32_t x, uint32_t y);
 extern "C" void gts7l_pen_hover(bool on);
@@ -189,14 +189,47 @@ bool install(IOService *driver, gts7l_event_hook &hook) {
   return true;
 }
 
-// 本机扮演的 iPad 有主屏幕按钮，系统没有“轻点唤醒”。熄屏时双击，等于按一下主屏幕按钮
+// ---- 按键 ----
+// 实体按键、双击唤醒和测试脚本在不同的线程里，都经过 press 合成一份状态再发送
+
+struct button_mixer mixer;
+bool mixing;
+
+struct Mixing {
+  Mixing() { while (__atomic_test_and_set(&mixing, __ATOMIC_ACQUIRE)) IOSleep(1); }
+  ~Mixing() { __atomic_clear(&mixing, __ATOMIC_RELEASE); }
+};
+
+// 调用时持有 Mixing
+void reportButtons() {
+  uint8_t report;
+  if (buttons && buttons_report(&mixer, &report)) buttons->send(&report, sizeof(report));
+}
+
+void press(enum button_source source, uint8_t pressed) {
+  constexpr uint8_t both = BUTTON_VOLUME_UP | BUTTON_VOLUME_DOWN;
+  Mixing alone;
+  const uint8_t before = buttons_held(&mixer);
+  mixer.held[source] = pressed;
+  if ((buttons_held(&mixer) & both) == both && (before & both) != both) gts7l_motion_turn();
+  reportButtons();
+}
+
+void releaseHome(thread_call_param_t, thread_call_param_t) { press(BUTTONS_DOUBLE_TAP, 0); }
+
+// 本机扮演的 iPad 有主屏幕按钮，系统没有“轻点唤醒”。熄屏时双击，等于按一下主屏幕按钮。由定时器松开，这期间照常读触摸
 void wakeOnDoubleTap(const struct nvt_contact *contacts, int count) {
+  static thread_call_t release;
   if (!touch_double_tap(&taps, contacts, count, milliseconds()) || !gts7l_display_blank() || gts7l_cover_closed()) return;
   LOG("double tap, waking up");
-  gts7l_buttons(1);
-  IOSleep(60);
-  gts7l_buttons(0);
+  if (!release) release = thread_call_allocate(releaseHome, nullptr);
+  uint64_t deadline;
+  press(BUTTONS_DOUBLE_TAP, BUTTON_HOME);
+  clock_interval_to_deadline(60, kMillisecondScale, &deadline);
+  thread_call_enter_delayed(release, deadline);
 }
+
+// ---- 触点 ----
 
 void deliver(const struct nvt_contact *contacts, int count) {
   if (count > 0) gts7l_performance_touch();
@@ -244,13 +277,8 @@ void demonstrate() {
 
 }  // namespace
 
-extern "C" void gts7l_buttons(uint8_t pressed) {
-  constexpr uint8_t both = BUTTON_VOLUME_UP | BUTTON_VOLUME_DOWN;
-  static uint8_t before;
-  if ((pressed & both) == both && (before & both) != both) gts7l_motion_turn();
-  before = pressed;
-  if (buttons) buttons->send(&pressed, 1);
-}
+// 实体按键的状态，由 Gts7lPower 调用。按键设备还没有发布时先记着
+extern "C" void gts7l_buttons(uint8_t pressed) { press(BUTTONS_KEYS, pressed); }
 
 namespace {
 // 参数 gts7l-script 的内容，边走边读
@@ -300,7 +328,7 @@ public:
     if (drawing) at++;
     if (drawing || *at == ':') do at++; while (count < 5 && number(&v[count]) && ++count && *at == '.');
     LOG("script at %u s, screenshot %u: key %u, %u numbers %u %u %u %u", now, shots + 1, key, count, v[0], v[1], v[2], v[3]);
-    if (key) { gts7l_buttons(static_cast<uint8_t>(key)); IOSleep(hold < 20000 ? hold : 20000); gts7l_buttons(0); }
+    if (key) { press(BUTTONS_SCRIPT, static_cast<uint8_t>(key)); IOSleep(hold < 20000 ? hold : 20000); press(BUTTONS_SCRIPT, 0); }
     const bool inside = v[0] < TOUCH_WIDTH && v[2] < TOUCH_WIDTH && v[1] < TOUCH_HEIGHT && v[3] < TOUCH_HEIGHT;
     if (drawing && count >= 4 && inside) { gts7l_pen_stroke(v[0], v[1], v[2], v[3], count == 5 ? v[4] : 400); count = 0; }
     if (drawing && count == 2 && inside) { gts7l_pen_button(v[0], v[1]); count = 0; }
@@ -400,13 +428,15 @@ IOService *waitForDriver(IOService *device) {
   return driver;
 }
 
-bool publish() {
+// 按键不依赖触摸屏，在自己的线程里发布
+void publishButtons(void *, wait_result_t) {
   IOService *controller = hidController();
-  if (!controller) return false;
-  screen = Gts7lHidPanel::publish(controller, screenKind);
-  buttons = Gts7lHidPanel::publish(controller, buttonsKind);
-  LOG("touch screen %s, buttons %s", screen ? "published" : "FAILED", buttons ? "published" : "FAILED");
-  return screen && buttons;
+  Gts7lHidPanel *panel = controller ? Gts7lHidPanel::publish(controller, buttonsKind) : nullptr;
+  IOService *driver = panel ? waitForDriver(panel) : nullptr;
+  LOG("buttons %s", driver ? "published" : panel ? "published, but no driver took them" : "FAILED");
+  Mixing alone;
+  buttons = panel;
+  reportButtons();                                 // 在这之前按住的
 }
 
 void run(void *parameter, wait_result_t) {
@@ -416,7 +446,10 @@ void run(void *parameter, wait_result_t) {
   bool hardware = parameter != nullptr;
   PE_parse_boot_argn("gts7l-touch-demo", &demo, sizeof(demo));
   if (hardware && !chip.start()) { LOG("touch screen unavailable"); hardware = false; if (!demo) return; }
-  if (!publish()) return;
+  IOService *controller = hidController();
+  screen = controller ? Gts7lHidPanel::publish(controller, screenKind) : nullptr;
+  LOG("touch screen %s", screen ? "published" : "FAILED");
+  if (!screen) return;
 
   // 等系统的驱动接管触摸屏
   IOService *driver = waitForDriver(screen);
@@ -456,10 +489,19 @@ extern "C" IOService *gts7l_hid_publish(const gts7l_hid_kind *kind, OSDictionary
 }
 extern "C" void gts7l_hid_send(IOService *device, const uint8_t *report, size_t length) { static_cast<Gts7lHidPanel *>(device)->send(report, length); }
 
+// 发布按键设备，只做一次。触摸驱动和按键驱动（Gts7lPower）谁先启动谁调用
+extern "C" void gts7l_buttons_start(void) {
+  static bool started;
+  thread_t thread;
+  if (__atomic_test_and_set(&started, __ATOMIC_ACQ_REL)) return;
+  if (kernel_thread_start(publishButtons, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
+
 // 由 Gts7lPlatform 在 bsd_init 里调用
 extern "C" void gts7l_touch_start(void) {
   uint32_t mode = 0;
   thread_t thread;
   if (!PE_parse_boot_argn("gts7l-touch", &mode, sizeof(mode)) || !mode) return;
+  gts7l_buttons_start();
   if (kernel_thread_start(run, reinterpret_cast<void *>(static_cast<uintptr_t>(mode == 1)), &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }

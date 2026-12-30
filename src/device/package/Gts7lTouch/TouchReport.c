@@ -121,3 +121,16 @@ bool touch_double_tap(struct double_tap *t, const struct nvt_contact *contacts, 
   t->once = tap && !done;
   return done;
 }
+
+uint8_t buttons_held(const struct button_mixer *m) {
+  uint8_t all = 0;
+  for (unsigned i = 0; i < BUTTON_SOURCES; i++) all |= m->held[i];
+  return all;
+}
+
+bool buttons_report(struct button_mixer *m, uint8_t *report) {
+  *report = buttons_held(m);
+  const bool changed = *report != m->reported;
+  m->reported = *report;
+  return changed;
+}

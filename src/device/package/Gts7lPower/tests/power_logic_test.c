@@ -81,6 +81,14 @@ int main(void) {
   CHECK(!buttons_changed(&f, 2, &stable) && stable == 2);                          // 抖动
   CHECK(!buttons_changed(&f, 6, &stable) && buttons_changed(&f, 6, &stable) && stable == 6);
 
+  // 偶尔读不到时保持原样，连续半秒读不到当作松开，读到以后恢复
+  for (int i = 0; i < BUTTON_MISSES - 1; i++) CHECK(!buttons_missed(&f, &stable) && stable == 6);
+  CHECK(!buttons_changed(&f, 6, &stable) && stable == 6);
+  for (int i = 0; i < BUTTON_MISSES - 1; i++) CHECK(!buttons_missed(&f, &stable));
+  CHECK(buttons_missed(&f, &stable) && stable == 0);
+  for (int i = 0; i < 1000; i++) CHECK(!buttons_missed(&f, &stable) && stable == 0);
+  CHECK(!buttons_changed(&f, 2, &stable) && buttons_changed(&f, 2, &stable) && stable == 2);
+
   // 时钟：一次都没有读到时不能拿初始值当读数
   {
     static const uint32_t steady[] = {700, 700}, moving[] = {700, 701, 701, 702, 703, 703}, never[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};

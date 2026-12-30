@@ -40,8 +40,11 @@ void battery_track(struct battery_tracker *tracker, struct battery_state *state,
 // ---- 按键 ----
 
 // 按键去抖：连续两次读到相同的值才算数。有变化时返回 true，*stable 是新的状态
-struct button_filter { uint8_t last, stable; };
+enum { BUTTON_MISSES = 25 };
+struct button_filter { uint8_t last, stable, misses; };
 bool buttons_changed(struct button_filter *filter, uint8_t sample, uint8_t *stable);
+// 这一次没有读到。连续半秒读不到时不知道按键是不是还按着，当作松开，免得一直按住电源键
+bool buttons_missed(struct button_filter *filter, uint8_t *stable);
 
 // ---- 时钟 ----
 

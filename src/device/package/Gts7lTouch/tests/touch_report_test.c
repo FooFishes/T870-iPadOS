@@ -146,6 +146,30 @@ int main(void) {
     CHECK(touch_encode(&t3, &again, 1, r) && r[0] == 7 && touch_edges(&t3) == 0);
   }
 
+  // 按住音量加，熄屏时双击唤醒，再松开双击产生的主屏幕键：4、5、4，物理松手才是 0
+  for (uint8_t key = BUTTON_POWER; key <= BUTTON_VOLUME_DOWN; key *= 2) {
+    struct button_mixer m = {0};
+    uint8_t sent;
+    m.held[BUTTONS_KEYS] = key;
+    CHECK(buttons_report(&m, &sent) && sent == key && !buttons_report(&m, &sent));
+    m.held[BUTTONS_DOUBLE_TAP] = BUTTON_HOME;
+    CHECK(buttons_report(&m, &sent) && sent == (key | BUTTON_HOME));
+    m.held[BUTTONS_DOUBLE_TAP] = 0;
+    CHECK(buttons_report(&m, &sent) && sent == key && buttons_held(&m) == key);
+    m.held[BUTTONS_KEYS] = 0;
+    CHECK(buttons_report(&m, &sent) && sent == 0 && !buttons_report(&m, &sent));
+  }
+  // 两个来源按住同一个键，都松开才算松开
+  {
+    struct button_mixer m = {.held = {[BUTTONS_KEYS] = BUTTON_POWER, [BUTTONS_SCRIPT] = BUTTON_POWER}};
+    uint8_t sent;
+    CHECK(buttons_report(&m, &sent) && sent == BUTTON_POWER);
+    m.held[BUTTONS_SCRIPT] = 0;
+    CHECK(!buttons_report(&m, &sent));
+    m.held[BUTTONS_KEYS] = 0;
+    CHECK(buttons_report(&m, &sent) && sent == 0);
+  }
+
   struct double_tap d = {0};
   CHECK(!touch_double_tap(&d, c, 2, 1000) && !touch_double_tap(&d, c, 0, 1050) && !touch_double_tap(&d, c, 1, 1200) && !touch_double_tap(&d, c, 0, 1250));
   printf("%s：%d 项检查，%d 项失败\n", failures ? "FAIL" : "PASS", checks, failures);

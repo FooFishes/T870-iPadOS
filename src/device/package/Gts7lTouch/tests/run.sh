@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 在电脑上检查触摸数据的规则
+# 在电脑上检查触摸数据和按键的规则
 set -euo pipefail
 cd "$(dirname "$0")"
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT

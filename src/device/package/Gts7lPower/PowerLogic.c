@@ -31,9 +31,18 @@ void battery_track(struct battery_tracker *t, struct battery_state *state, bool 
 bool buttons_changed(struct button_filter *filter, uint8_t sample, uint8_t *stable) {
   bool settled = sample == filter->last && sample != filter->stable;
   filter->last = sample;
+  filter->misses = 0;
   if (settled) filter->stable = sample;
   *stable = filter->stable;
   return settled;
+}
+
+bool buttons_missed(struct button_filter *filter, uint8_t *stable) {
+  if (filter->misses < BUTTON_MISSES) filter->misses++;
+  const bool gone = filter->misses == BUTTON_MISSES && filter->stable;
+  if (gone) filter->last = filter->stable = 0;
+  *stable = filter->stable;
+  return gone;
 }
 
 // ---- 时钟 ----

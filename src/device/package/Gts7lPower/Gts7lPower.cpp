@@ -33,7 +33,8 @@ extern "C" {
 
 #define LOG(format, ...) IOLog("Gts7lPower: " format "\n", ##__VA_ARGS__)
 
-extern "C" void gts7l_buttons(uint8_t pressed);     // Gts7lTouch，各位与 TouchReport.h 的 BUTTON_* 相同
+extern "C" void gts7l_buttons_start(void);          // Gts7lTouch
+extern "C" void gts7l_buttons(uint8_t pressed);     // 同上，各位与 TouchReport.h 的 BUTTON_* 相同
 extern "C" int gts7l_cpufreq_reduce(int rows);      // Gts7lPlatform，返回最多能降几档
 extern "C" void clock_set_calendar_microtime(clock_sec_t seconds, clock_usec_t microseconds);
 
@@ -244,12 +245,15 @@ void watchButtons(void *parameter, wait_result_t) {
   powerOffStart(spmi, power);
   if (power < 0 || pins < 0) return;
   for (; !powerOffStopping(); IOSleep(20)) {
-    uint32_t state, up;
+    uint32_t state = 0, up = 0;
     uint8_t pressed;
-    if (!spmi->read(power, 0x10, 1, &state) || !spmi->read(pins, 0x08, 1, &up)) continue;
+    const bool good = spmi->read(power, 0x10, 1, &state) && spmi->read(pins, 0x08, 1, &up);
     // PON 的实时状态：0 位电源键，1 位音量下；引脚低电平表示按下
     const uint8_t sample = static_cast<uint8_t>((state & 1 ? 2 : 0) | (state & 2 ? 8 : 0) | (up & 1 ? 0 : 4));
-    if (buttons_changed(&filter, sample, &pressed)) { LOG("buttons %x", pressed); gts7l_buttons(pressed); }
+    if (good ? buttons_changed(&filter, sample, &pressed) : buttons_missed(&filter, &pressed)) {
+      LOG("buttons %x%s", pressed, good ? "" : ", cannot read them any more");
+      gts7l_buttons(pressed);
+    }
   }
 }
 
@@ -348,6 +352,7 @@ void run(void *parameter, wait_result_t) {
   launch(watchHeat);
   launch(watchBattery);
   if (!spmi.start()) return LOG("no access to the power chip");
+  gts7l_buttons_start();
   launch(watchButtons, &spmi);
 }
 }  // namespace
