@@ -37,6 +37,11 @@ struct shutdown_settle { uint64_t began, moved, mark; };
 void shutdown_settle_begin(struct shutdown_settle *s, uint64_t now, uint64_t commands);
 enum shutdown_settled shutdown_settle(struct shutdown_settle *s, uint64_t now, uint64_t commands, uint32_t waiting, bool synced, bool storage);
 
+// 可写的卷是否都已卸载。before 是开始卸载以前数到的可写卷，total 和 writable 是最后一步数到的全部的卷和其中可写的。
+// 数据卷一直挂着，系统卷卸载不掉，所以前后两次都应当数到东西；数不到说明遍历没有起作用，不能当作已经卸载
+enum shutdown_volumes { SHUTDOWN_UNKNOWN, SHUTDOWN_MOUNTED, SHUTDOWN_UNMOUNTED };
+enum shutdown_volumes shutdown_volumes(unsigned before, unsigned total, unsigned writable);
+
 // 重启还是关机。howto 是 reboot 系统调用的参数，还没有走到那一步时 known 为 false。
 // 不知道时按关机处理：想关机时却自己重新启动，比想重启时要多按一次电源键更糟
 bool shutdown_restarts(bool known, int howto);
