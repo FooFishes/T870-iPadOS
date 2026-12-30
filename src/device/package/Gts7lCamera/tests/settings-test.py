@@ -33,6 +33,17 @@ def change(put, data, value=1, room=None, key=KEY):
     return buffer.raw[:size]
 
 
+def entries(data):
+    """最外层字典有几项，重复的键也算。plistlib 读出来的字典看不出重复。"""
+    offset_size, id_size = data[-26], data[-25]
+    top, table = int.from_bytes(data[-16:-8], 'big'), int.from_bytes(data[-8:], 'big')
+    at = int.from_bytes(data[table + top * offset_size:table + (top + 1) * offset_size], 'big')
+    if data[at] & 15 < 15:
+        return data[at] & 15
+    size = 1 << (data[at + 1] & 15)
+    return int.from_bytes(data[at + 2:at + 2 + size], 'big')
+
+
 def main():
     with tempfile.TemporaryDirectory() as folder:
         put = build(folder)
@@ -50,8 +61,26 @@ def main():
                 assert plistlib.loads(both) == old | {KEY: 1, SECOND: 1}
                 assert change(put, both) == both == change(put, both, key=SECOND)
                 assert not change(put, data, room=len(data)) or before == {KEY: 1}
-        full = plistlib.dumps({f'k{i}': 1 for i in range(253)}, fmt=plistlib.FMT_BINARY)      # 编号只有一个字节，装不下新的两个
-        assert plistlib.loads(change(put, full) or full) in (plistlib.loads(full), plistlib.loads(full) | {KEY: 1})
+        # 编号只有一个字节时最多 256 个对象。装不下新的两个时，所有的数组和字典都要改用两个字节的编号
+        for count in range(124, 131):
+            for extra in ({}, {'list': [1, 'a', [2, {'b': [3]}]], 'more': {'c': {'d': 'e'}, '名称': b'data'}}):
+                old = {f'k{i}': 1000 + i for i in range(count)} | extra
+                for before in ({}, {KEY: 0}):
+                    new = change(put, plistlib.dumps(old | before, fmt=plistlib.FMT_BINARY))
+                    assert new and plistlib.loads(new) == old | {KEY: 1}, (count, bool(extra), before)
+                    assert change(put, new) == new
+        # 键也可以存成 UTF-16。认不出时会多出一个同名的键，系统用哪一个就不一定了
+        data = plistlib.dumps({KEY[:-1] + '名': 0, 'a': 1}, fmt=plistlib.FMT_BINARY)
+        wide = data.replace((KEY[:-1] + '名').encode('utf-16-be'), KEY.encode('utf-16-be'))
+        assert wide != data and plistlib.loads(wide) == {KEY: 0, 'a': 1}
+        new = change(put, wide)
+        assert plistlib.loads(new) == {KEY: 1, 'a': 1} and entries(new) == 2
+        # 已经有两个同名的键时，两个都要改
+        other = KEY[:-1] + 'x'
+        twice = change(put, wide, 0, key=other).replace(other.encode(), KEY.encode())
+        new = change(put, twice)
+        assert entries(new) == 3
+        assert plistlib.loads(new.replace(KEY.encode('utf-16-be'), other.encode('utf-16-be'))) == {KEY: 1, other: 1, 'a': 1}
         for bad in (b'', b'bplist00', plistlib.dumps(base), plistlib.dumps([1, 2], fmt=plistlib.FMT_BINARY), plistlib.dumps('x', fmt=plistlib.FMT_BINARY)):
             assert change(put, bad) == b''
         random.seed(1)

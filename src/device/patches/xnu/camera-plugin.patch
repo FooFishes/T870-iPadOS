@@ -1,16 +1,44 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8088,6 +8088,42 @@
+@@ -8088,6 +8088,70 @@
  	printf("gts7l: %s in %s: %s (%d)\n", what, point, error ? "failed" : "shown", error);
  }
  
++struct gts7l_move_context { proc_t p; user_addr_t scratch; };
++
++/* Renames a file, or removes it when there is no new name. Only the system calls can do that, and they take their
++ * paths from user memory. A path has at most 255 characters (package/Gts7lCamera/Replace.h). */
++static int
++gts7l_move(void *context, const char *from, const char *to)
++{
++	const struct gts7l_move_context *c = context;
++	struct rename_args rename_request = { .from = c->scratch, .to = c->scratch + 0x100 };
++	struct unlink_args unlink_request = { .path = c->scratch };
++	int32_t result = 0;
++	int error;
++
++	if (strlen(from) >= 0x100 || (to && strlen(to) >= 0x100)) {
++		return ENAMETOOLONG;
++	}
++	error = copyout(from, c->scratch, strlen(from) + 1);
++	if (!error && to) {
++		error = copyout(to, c->scratch + 0x100, strlen(to) + 1);
++	}
++	if (error) {
++		return error;
++	}
++	return to ? rename(c->p, &rename_request, &result) : unlink(c->p, &unlink_request, &result);
++}
++
 +/* The camera plug-in and the list of its formats (package/Gts7lCamera) travel in the boot image. They are written to the
-+ * data volume and shown in the system folders where CMCapture looks for them. Without gts7l-camera there is nothing to show. */
++ * data volume and shown in the system folders where CMCapture looks for them, but only when all of them are there and
++ * correct: until then, gts7l_camera_folder gives no point. Without gts7l-camera there is nothing to show. */
 +static void
 +gts7l_show_camera(proc_t p, user_addr_t scratch)
 +{
 +	extern const char *gts7l_camera_folder(unsigned number, const char **point) __attribute__((weak_import));
-+	extern void gts7l_camera_write(void) __attribute__((weak_import));
++	extern void gts7l_camera_write(int (*move)(void *context, const char *from, const char *to), void *context) __attribute__((weak_import));
++	struct gts7l_move_context context = { .p = p, .scratch = scratch };
 +	const char *folder, *point = NULL;
 +	unsigned count = 0;
 +
@@ -32,7 +60,7 @@
 +	if (!count) {
 +		return;
 +	}
-+	gts7l_camera_write();
++	gts7l_camera_write(gts7l_move, &context);
 +	for (unsigned i = 0; (folder = gts7l_camera_folder(i, &point)) != NULL; i++) {
 +		if (point) {
 +			gts7l_show(p, scratch, true, "camera", folder, point);
@@ -43,7 +71,7 @@
  /* Mounts the APFS volume of the ipados-data partition on /private/var. The device comes from package/Gts7lUfs, which
   * publishes that partition as its only writable disk. Without the partition, or when the mount fails, launchd still
   * starts and /private/var stays the read-only directory of the system volume; the log says which. */
-@@ -8141,6 +8177,7 @@
+@@ -8141,6 +8205,7 @@
  	if (!error) {
  		/* Metal looks for the plugin of a GPU in /System/Library/Extensions. */
  		gts7l_show(p, scratch, true, "plugins", "/private/var/ngpu/addons", "/System/Library/Extensions");
