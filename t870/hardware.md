@@ -44,6 +44,19 @@
 
 总线号是 Linux 编号，不等于 QUP SE 编号。Wi‑Fi / 蓝牙为 QCA6390（由固件目录判断）。
 
+## 蓝牙（QCA6390，来源：平板自己的设备树）
+
+| 项目 | 数值 |
+| --- | --- |
+| 串口 | QUP SE6，寄存器 `0x998000`，中断 SPI 607（`0x25f`），4 线，带硬件流控 |
+| 引脚 | GPIO 16 CTS，17 RTS，18 TX，19 RX，功能名 `qup6` |
+| 蓝牙开关 | GPIO 76（`bt-reset`），拉低为关 |
+| 供电指示 | GPIO 124（`bt-sw-ctrl`） |
+| Wi‑Fi 开关 | GPIO 20（`wl-reset`），供电和蓝牙共用 |
+| 固件 | `htbtfw20.tlv`、`htnv20.bin` |
+
+iPadOS 的 `bluetoothd` 依次尝试 `/dev/cu.bluetooth` 和 `/dev/uart.bluetooth`，速率和封装方式取自设备树节点 `bluetooth` 的 `transport-speed`、`transport-encoding`。
+
 ## 内存
 
 设备树 `/memory` 的三段：
