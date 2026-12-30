@@ -3,6 +3,7 @@
 
 固件来自平板自己的分区备份 t870/firmware/{slpi,adsp}，传感器配置来自 vendor 分区的 etc/sensors，放在 t870/firmware/dsp。
 都不在仓库里；缺少时照样编译，驱动会在需要它们之前停下。
+环境变量 GTS7L_DSP_FIRMWARE 指定放进哪些：slpi、adsp、files，用逗号隔开。默认都不放，因为 boot 镜像会大约 15 MB；第 3 级起需要。
 """
 import importlib.util
 import os
@@ -70,7 +71,9 @@ def settings():
 
 def embed():
     lines = ['.section __DATA,__const']
-    for name, data in (('slpi', image('slpi')), ('adsp', image('adsp')), ('files', settings())):
+    wanted = os.environ.get('GTS7L_DSP_FIRMWARE', '').split(',')
+    for name, read in (('slpi', lambda: image('slpi')), ('adsp', lambda: image('adsp')), ('files', settings)):
+        data = read() if name in wanted else b''
         print(f'{name}：{len(data) or "没有，驱动会在需要它之前停下"}')
         path = OUT / f'{name}.bin'
         path.write_bytes(data)
