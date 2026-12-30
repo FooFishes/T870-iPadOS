@@ -294,6 +294,15 @@ static void test_closing(void) {
   unsigned sent = 0;
   while (sent < 14 && write_blocks(200 + 64 * sent, 64, 7) == UFS_OK) sent++;
   CHECK(sent == 7 && m.clock - start < 7000000 && ufs_port_usable(&port) && m.rings[0] == 7 && write_blocks(200, 1, 8) == UFS_NOT_SENT);
+  // 设备忙，等着重发时期限到了：不再发出，盘上的内容不变
+  fresh();
+  m.answer_busy = 1;
+  ufs_port_stop_accepting(&port, m.clock + 5000);
+  CHECK(write_blocks(200, 1, 7) == UFS_BUSY_RETRY && m.rings[0] == 1 && !disk[200][0] && ufs_port_usable(&port));
+  fresh();
+  m.answer_busy = 3;                              // 期限还早时照常重发
+  ufs_port_stop_accepting(&port, m.clock + 500000);
+  CHECK(write_blocks(200, 1, 7) == UFS_OK && m.rings[0] == 4 && disk[200][0] == 7);
 }
 
 // 几个线程一起读写，另一个线程中途收尾

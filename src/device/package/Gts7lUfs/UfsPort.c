@@ -130,10 +130,11 @@ static enum ufs_status send(struct ufs_port *p, struct ufs_slot *slot, const str
     const bool busy = status == UFS_BUSY_RETRY;
     if (!busy && status != UFS_UNIT_ATTENTION && !(status == UFS_CHECK_CONDITION && r->sense_key == ABORTED_COMMAND)) return status;
     if (!busy && ++attempt > ATTEMPTS) return status;
+    if (busy) p->ops->wait(p->context, 10000);
+    // 等过之后才看时间，否则这 10 毫秒里期限到了，仍会再发一次
     const uint64_t now = p->ops->now(p->context);
     if (now >= limit || past_deadline(p, slot, now)) return status; // 有明确的答复，只是没有做，内存仍然可用
     if (!slot->index) p->count.retries++;
-    if (busy) p->ops->wait(p->context, 10000);
   }
 }
 
