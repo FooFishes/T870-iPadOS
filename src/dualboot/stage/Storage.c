@@ -1,0 +1,176 @@
+// 上次的选择。存在 ipados-hashes 分区的最后一块：分区有 18432 块，校验数据只占前 18033 块。
+//
+// 沿用引导器留下的 UFS 链路，和 iPadOS 里的 Gts7lUfs 驱动做法相同，请求也由同一份 UfsCore.c 构造和检查。
+// 状态有任何不对就不访问；用完把请求队列的寄存器改回原值，后面的系统看到的控制器没有变化。
+// 只有一处写入：先读到有效的记录（里面写着它自己的块号），才会改写这一块；窗口只有这一块大。
+// SPDX-License-Identifier: MIT
+#include "../../device/package/Gts7lUfs/UfsCore.h"
+#include "Hardware.h"
+#include "Record.h"
+#include "Stage.h"
+
+// SM8250 的 GCC 和 apps SMMU，偏移来自 Linux 的 gcc-sm8250.c 和 sm8250.dtsi
+#define GCC_UFS 0x00177000
+#define SMMU 0x15000000
+#define TIMEOUT_MS 2000
+
+static _Alignas(4096) uint8_t command[UFS_PAGE_SIZE];
+static _Alignas(4096) uint8_t data[4 * 4096];
+static struct ufs_window window;   // 只有找到有效记录后才打开，大小一块
+static struct { uint32_t enable, low, high, run; } before;
+static uint64_t blocks, place;
+static bool ready, dead;
+
+static uint32_t host(unsigned offset) { return read32(UFS_HOST + offset); }
+static void set_host(unsigned offset, uint32_t value) { write32(UFS_HOST + offset, value); }
+
+#ifndef QEMU_TEST
+// 两个 stream 都要不经转换地通过 SMMU。这里只看不改
+static bool stream_open(uint16_t stream) {
+  static uint32_t smr[128], s2cr[128];
+  const uint32_t scr0 = read32(SMMU), id1 = read32(SMMU + 0x24);
+  uint32_t count = read32(SMMU + 0x20) & 0xff;
+  if (count > 128) count = 128;
+  for (uint32_t i = 0; i < count; i++) { smr[i] = read32(SMMU + 0x800 + 4 * i); s2cr[i] = read32(SMMU + 0xc00 + 4 * i); }
+  int entry;
+  const enum ufs_stream way = ufs_smmu_stream(scr0, smr, s2cr, count, stream, &entry);
+  uint32_t control = 0;
+  if (way == UFS_STREAM_TRANSLATED) control = read32(SMMU + ufs_smmu_bank_offset(id1, s2cr[entry] & 0xff));
+  LOG("storage: stream %x way %u entry %x sctlr %x", stream, (uint32_t)way, (uint32_t)entry, control);
+  return way == UFS_STREAM_BYPASS || (way == UFS_STREAM_TRANSLATED && !(control & 1));
+}
+#endif
+
+static bool adopt(void) {
+  struct ufs_snapshot s = {0};
+#ifndef QEMU_TEST
+  s.has_gcc = true;
+  s.gdsc = read32(GCC_UFS + 0x04);
+  s.axi = read32(GCC_UFS + 0x10);
+  s.ahb = read32(GCC_UFS + 0x18);
+  LOG("storage: gdsc %x ahb %x axi %x", s.gdsc, s.ahb, s.axi);
+  if (ufs_check_clocks(&s) != UFS_ADOPT_OK) return false;
+#endif
+  s.cap = host(UFS_REG_CAP);
+  s.version = host(UFS_REG_VER);
+  s.hce = host(UFS_REG_HCE);
+  s.hcs = host(UFS_REG_HCS);
+  s.doorbell = host(UFS_REG_UTRLDBR);
+  s.task_doorbell = host(UFS_REG_UTMRLDBR);
+  const enum ufs_verdict verdict = ufs_check_host(&s);
+  LOG("storage: cap %x version %x hce %x hcs %x doorbell %x verdict %u", s.cap, s.version, s.hce, s.hcs, s.doorbell, (uint32_t)verdict);
+  if (verdict != UFS_ADOPT_OK) return false;
+#ifndef QEMU_TEST
+  if (!stream_open(0x0e0) || !stream_open(0x4e0)) return false;
+#endif
+  return true;
+}
+
+static void set_queue(uint32_t low, uint32_t high, uint32_t run) {
+  set_host(UFS_REG_UTRLRSR, 0);
+  set_host(UFS_REG_UTRLBA, low);
+  set_host(UFS_REG_UTRLBAU, high);
+  set_host(UFS_REG_UTRLRSR, run);
+}
+
+static enum ufs_status run(const struct ufs_command *c) {
+  enum ufs_status status = UFS_HOST_ERROR;
+  struct ufs_result result;
+  for (int attempt = 0; attempt < 4; attempt++) {
+    const uint64_t page = (uint64_t)command;
+    if (dead || !ufs_prepare(command, page, c, 0, (uint64_t)data, &window) || !ufs_guard(command, page, &window)) return UFS_HOST_ERROR;
+    set_host(UFS_REG_IS, host(UFS_REG_IS));
+    set_host(UFS_REG_UTRLDBR, 1);
+    const uint32_t start = milliseconds();
+    while ((host(UFS_REG_UTRLDBR) & 1) && !(host(UFS_REG_IS) & UFS_IS_FATAL) && milliseconds() - start < TIMEOUT_MS) { }
+    if (host(UFS_REG_UTRLDBR) & 1) {
+      // 控制器以后可能还会写这里的缓冲区，而这段内存马上要交给系统，所以把控制器整个停掉。
+      // 安卓会重新初始化它；iPadOS 依靠引导器留下的链路，这次就不能启动了
+      LOG("storage: no answer, is %x hcs %x, controller stopped", host(UFS_REG_IS), host(UFS_REG_HCS));
+      set_host(UFS_REG_UTRLRSR, 0);
+      set_host(UFS_REG_HCE, 0);
+      delay_us(10000);
+      dead = true;
+      return UFS_PENDING;
+    }
+    barrier();
+    status = ufs_decode(command, &result);
+    if (status == UFS_BUSY_RETRY) delay_us(10000);
+    else if (status != UFS_UNIT_ATTENTION) break;
+  }
+  if (status != UFS_OK) LOG("storage: command %x status %u ocs %u scsi %u", c->cdb[0], (uint32_t)status, result.ocs, result.scsi_status);
+  return status;
+}
+
+static bool read_blocks(uint64_t lba, uint32_t count) {
+  struct ufs_command c;
+  return ufs_cmd_read(&c, lba, count, 4096, blocks) && run(&c) == UFS_OK;
+}
+
+static bool find_place(void) {
+  struct ufs_command c;
+  struct ufs_capacity capacity;
+  struct ufs_gpt gpt;
+  struct ufs_partition part;
+  ufs_cmd_read_capacity(&c);
+  if (run(&c) != UFS_OK || !ufs_parse_capacity(data, 32, &capacity) || capacity.block_size != 4096) return false;
+  blocks = capacity.blocks;
+  if (!read_blocks(1, 1) || !ufs_gpt_header(data, 4096, blocks, &gpt) || gpt.table_blocks > sizeof data / 4096) return false;
+  if (!read_blocks(gpt.table_lba, gpt.table_blocks) || !ufs_gpt_table_valid(&gpt, data, sizeof data)) return false;
+  for (uint32_t i = 0; i < gpt.entry_count; i++) {
+    if (ufs_gpt_partition(&gpt, data, i, &part) != 1) continue;
+    bool same = true;
+    static const char name[] = "ipados-hashes";
+    for (unsigned k = 0; same && k < sizeof name; k++) same = part.name[k] == name[k];
+    if (same) { place = part.last; return place <= UINT32_MAX; }
+  }
+  return false;
+}
+
+static void begin(void) {
+  before.enable = host(UFS_REG_IE);
+  before.low = host(UFS_REG_UTRLBA);
+  before.high = host(UFS_REG_UTRLBAU);
+  before.run = host(UFS_REG_UTRLRSR);
+  set_host(UFS_REG_IE, 0);   // 只用轮询
+  set_queue((uint32_t)(uint64_t)command, (uint32_t)((uint64_t)command >> 32), 1);
+}
+
+static void end(void) {
+  if (dead) return;
+  set_queue(before.low, before.high, before.run);
+  set_host(UFS_REG_IE, before.enable);
+}
+
+enum choice storage_load(void) {
+  if (!adopt()) return CHOICE_NONE;
+  begin();
+  uint32_t choice = 0;
+  if (!find_place()) LOG("storage: no ipados-hashes partition");
+  else if (read_blocks(place, 1)) {
+    choice = record_read(data, (uint32_t)place);
+    LOG("storage: block %u says %u", (uint32_t)place, choice);
+  }
+  ready = choice != 0;
+  end();
+  return (enum choice)choice;
+}
+
+bool storage_save(enum choice choice) {
+  if (!ready || dead || (choice != CHOICE_ANDROID && choice != CHOICE_IPADOS)) return false;
+  struct ufs_command c;
+  begin();
+  bool done = false;
+  // 再读一次，确认要改写的确实是我们的记录
+  if (read_blocks(place, 1) && record_read(data, (uint32_t)place)) {
+    record_write(data, (uint32_t)place, choice);
+    window = (struct ufs_window){.first = place, .blocks = 1, .block_size = 4096, .lun = 0};
+    done = ufs_cmd_write(&c, place, 1, 4096, blocks) && run(&c) == UFS_OK;
+    window = (struct ufs_window){0};
+    ufs_cmd_synchronize_cache(&c);
+    done = done && run(&c) == UFS_OK && read_blocks(place, 1) && record_read(data, (uint32_t)place) == (uint32_t)choice;
+  }
+  end();
+  LOG("storage: saving %u %s", (uint32_t)choice, done ? "done" : "FAILED");
+  return done;
+}
