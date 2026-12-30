@@ -56,6 +56,7 @@ extern "C" void gts7l_pen_button(uint32_t x, uint32_t y);
 extern "C" void gts7l_pen_hover(bool on);
 extern "C" void gts7l_cover(bool closed);
 extern "C" void gts7l_motion_turn(void);             // Gts7lMotion，没有加速度计时转 90 度
+extern "C" void gts7l_performance_touch(void);     // Gts7lPlatform，提前升频
 extern "C" uintptr_t gts7l_event_driver_vtable[];   // IOHIDEventDriver 的虚函数表，由构建脚本绑定
 
 // ---- 交给系统的设备 ----
@@ -194,6 +195,7 @@ void wakeOnDoubleTap(const struct nvt_contact *contacts, int count) {
 }
 
 void deliver(const struct nvt_contact *contacts, int count) {
+  if (count > 0) gts7l_performance_touch();
   uint8_t report[TOUCH_REPORT_SIZE];
   struct nvt_contact fingers[NVT_CONTACTS];
   count = palm_reject(&palms, contacts, count, gts7l_pen_near(), fingers);
