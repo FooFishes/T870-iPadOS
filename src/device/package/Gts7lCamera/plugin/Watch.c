@@ -2,22 +2,15 @@
 // 平板上只能从日志判断应用为什么没有画面，这些行指出是哪个源文件的哪一行、什么错误码
 #include "Watch.h"
 #include "Link.h"
+#include "Metal.h"
+#include "Objc.h"
 #include "Values.h"
 
-typedef const void *object;
-typedef const void *selector;
-void objc_msgSend(void);
-selector sel_registerName(const char *);
-object objc_getClass(const char *);
 typedef void *(*exception_filter)(void *exception);
 exception_filter objc_setExceptionPreprocessor(exception_filter);
-const void *class_getInstanceMethod(object class, selector name);
-void *method_setImplementation(const void *method, void *code);
 typedef void (^log_hook)(uint8_t type, void *message);
 log_hook os_log_set_hook(uint8_t least, log_hook hook);     // libsystem_trace 的接口，没有公开
 char *os_log_copy_message_string(void *message);
-
-static object send(object target, const char *name) { return target ? ((object (*)(object, selector))objc_msgSend)(target, sel_registerName(name)) : NULL; }
 
 static bool contains(const char *text, const char *word) {
   for (; *text; text++) {
@@ -77,7 +70,11 @@ void watch_start(void) {
     os_log_set_hook(0, ^(uint8_t type, void *message) { forward(type, message); });
     object class = objc_getClass("BWMultiStreamCameraSourceNode");
     const void *method = class ? class_getInstanceMethod(class, sel_registerName("allocateOrReuseBufferPoolsFromSourceNode:")) : NULL;
-    if (method) allocate_pools = (uintptr_t (*)(object, selector, object))method_setImplementation(method, (void *)show_outputs);
+    if (method) {
+      allocate_pools = (uintptr_t (*)(object, selector, object))method_getImplementation(method);
+      method_setImplementation(method, (void *)show_outputs);
+    }
+    metal_start();
     link_log("watching CMCapture%s", method ? "" : ", its camera node was not found");
   }
   pthread_mutex_unlock(&lock);
