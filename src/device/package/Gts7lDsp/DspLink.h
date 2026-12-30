@@ -39,6 +39,7 @@ struct Lane {
   IOLock *lock;                       // 保护下面几个，只在排进和取出时短暂持有
   struct message_queue queue;
   uint64_t busy, slowest;             // 正在交的这一条什么时候开始的，0 表示没有；最久的一次用了多久
+  uint32_t unstored;                  // 没有内存、没能排进来的。小块内存的申请在内核里会一直等，正常不会发生
   int awake;
   using Deliver = void (*)(void *to, uint8_t *content, size_t bytes, const Delivery &d);
   bool start(const char *title);

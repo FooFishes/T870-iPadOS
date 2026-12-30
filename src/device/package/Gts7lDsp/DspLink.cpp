@@ -190,7 +190,7 @@ bool Lane::start(const char *title) {
 }
 void Lane::put(enum message_kind kind, unsigned source, Deliver deliver, void *to, const void *head, size_t headBytes, const void *data, size_t bytes) {
   Item *item = newItem(kind, source, head, headBytes, data, bytes);
-  if (!item) return;
+  if (!item) { __atomic_fetch_add(&unstored, 1, __ATOMIC_RELAXED); return; }
   item->deliver = deliver;
   item->to = to;
   IOLockLock(lock);
@@ -250,7 +250,7 @@ Traffic Link::traffic() {
     IOLockLock(lane.lock);
     const uint64_t now = mach_absolute_time(), current = lane.busy ? now - lane.busy : 0, slow = max(lane.slowest, current);
     const struct message_queue &q = lane.queue;
-    t.bytes += q.bytes; t.count += q.count; t.lost += q.lost; t.merged += q.merged;
+    t.bytes += q.bytes; t.count += q.count; t.lost += q.lost + __atomic_load_n(&lane.unstored, __ATOMIC_RELAXED); t.merged += q.merged;
     t.most = max(t.most, q.most);
     oldest = max(oldest, message_oldest(&q, now));
     waited = max(waited, q.longest);
