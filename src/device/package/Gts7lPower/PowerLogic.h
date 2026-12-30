@@ -48,7 +48,7 @@ bool battery_must_stop(struct battery_guard *guard, int percent, uint32_t second
 
 // 关机停住时还能不能再等。read 是 state 在多少秒之前读到的，负数表示从来没有读到；太久以前的不能当作现在的
 enum battery_supply { SUPPLY_UNKNOWN, SUPPLY_FINE, SUPPLY_ENDING };
-enum { SUPPLY_LOW = 2, SUPPLY_OLD = 30 };                          // 百分之几以下算快没电；多少秒以前的读数不再算数，正常每 10 秒读一次
+enum { SUPPLY_LOW = 2, SUPPLY_OLD = 30 };                          // 百分之几以下算快没电；多少秒以前的读数不能再证明有电，正常每 10 秒读一次
 enum battery_supply battery_supply(const struct battery_state *state, bool powered, int read);
 
 // 模拟器用的电量：从 21% 开始每步减 1，到 12% 时接上电源升 3%，再拔掉，一直用到 0

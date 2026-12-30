@@ -112,7 +112,8 @@ int main(void) {
     const struct battery_state low = {.percent = 2, .milliamps = -500}, held = {.percent = 1, .milliamps = 0}, full = {.percent = 3, .milliamps = -2000};
     CHECK(battery_supply(&low, false, 0) == SUPPLY_ENDING && battery_supply(&low, false, SUPPLY_OLD) == SUPPLY_ENDING && battery_supply(&full, false, 5) == SUPPLY_FINE);
     CHECK(battery_supply(&low, true, 5) == SUPPLY_ENDING && battery_supply(&held, true, 5) == SUPPLY_FINE && battery_supply(&held, false, 5) == SUPPLY_ENDING);
-    CHECK(battery_supply(&low, false, -1) == SUPPLY_UNKNOWN && battery_supply(&full, true, SUPPLY_OLD + 1) == SUPPLY_UNKNOWN);      // 读不到时不能用旧的数值
+    CHECK(battery_supply(&low, false, -1) == SUPPLY_UNKNOWN && battery_supply(&full, true, SUPPLY_OLD + 1) == SUPPLY_UNKNOWN);
+    CHECK(battery_supply(&low, false, SUPPLY_OLD + 1) == SUPPLY_ENDING && battery_supply(&held, true, SUPPLY_OLD + 1) == SUPPLY_ENDING);     // 但那时快没电，现在就更少      // 读不到时不能用旧的数值
   }
   // 模拟器用的放电过程：每步变 1%，中间接电三步，最后停在 0
   {
