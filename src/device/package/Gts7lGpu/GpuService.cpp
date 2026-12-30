@@ -22,6 +22,21 @@ void native_adreno_gpu_interrupt(uint32_t status);
 void native_adreno_set_restart(NativeAdrenoRestart restart, void *cookie);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
 extern volatile uint64_t native_adreno_fence_wake[8];
+
+// Adreno740 记录的插件进度，布局取自固定版本的 NativeAdrenoPublish.cpp。只用来写日志
+struct NativeAdrenoMetalDiag {
+  uint32_t opens, busy, bad, closes, reports, property_reads, foreign_opens, foreign_type, name_reads, calls, last_selector, last_status, ext[5], tunnel_calls,
+      probes, sel_bits[8], mb_maps, mb_calls, marks_total, marks[16], chk[3], type_pass[2], attach_status, inflight, inflight_since_calls, forced_unmaps;
+  char opener[3][17], reader[3][17], name_reader[17], starter[3][17], report[64], report2[64];
+  uint32_t grants;
+};
+extern NativeAdrenoMetalDiag native_adreno_metal_diag;
+struct NativeAdrenoClientRecord { char name[20]; uint32_t opens, refused, closes, slot, peak_mib, last_refusal; };
+extern NativeAdrenoClientRecord native_adreno_client_log[8];
+struct NativeAdrenoClientText { char name[20], text[64]; };
+extern NativeAdrenoClientText native_adreno_client_text[8];
+extern volatile uint32_t native_adreno_mount_fail[4];
+extern volatile uint32_t native_adreno_io_coherent;
 extern volatile uint32_t native_adreno_cp_aperture[4], native_adreno_cp_check[6], native_adreno_table_switches[8];
 }
 
@@ -184,7 +199,44 @@ void gpu_service_log(const char *when) {
       at.smmu->read(bank + 0x60), at.smmu->read(bank + 0x68));
 }
 
+// 各进程的插件走到了哪一步：只在有变化时写日志。0x6800 进入，6801 找到 Turnip，6802 设备已建好，6803 交给系统，68f1 没有 Turnip，68f2 没有设备
+static void reportClients() {
+  static uint32_t marks, opens[8], refused[8], closes[8], foreign;
+  static char report[2][64], text[8][64];
+  const NativeAdrenoMetalDiag &diag = native_adreno_metal_diag;
+  uint32_t total = diag.marks_total;
+  if (total != marks) {
+    char line[16 * 5 + 1] = "";
+    uint32_t first = total - marks > 16 ? total - 16 : marks;
+    for (uint32_t i = first, at = 0; i != total; i++, at += 5) snprintf(line + at, sizeof line - at, " %04x", diag.marks[i & 15] & 0xffff);
+    LOG("plugin marks %u to %u:%s, last started by %.16s", first, total, line, diag.starter[0]);
+    marks = total;
+  }
+  const char *const lines[2] = {diag.report, diag.report2};
+  for (unsigned i = 0; i < 2; i++) {
+    if (!strncmp(report[i], lines[i], sizeof report[i])) continue;
+    strlcpy(report[i], lines[i], sizeof report[i]);
+    LOG("plugin report %u: %s", i + 1, report[i]);
+  }
+  for (unsigned i = 0; i < 8; i++) {
+    const NativeAdrenoClientRecord &client = native_adreno_client_log[i];
+    if (client.opens != opens[i] || client.refused != refused[i] || client.closes != closes[i]) {
+      opens[i] = client.opens; refused[i] = client.refused; closes[i] = client.closes;
+      LOG("client %.19s: opened %u closed %u refused %u (%x), %u MiB", client.name, opens[i], closes[i], refused[i], client.last_refusal, client.peak_mib);
+    }
+    if (strncmp(text[i], native_adreno_client_text[i].text, sizeof text[i])) {
+      strlcpy(text[i], native_adreno_client_text[i].text, sizeof text[i]);
+      LOG("client %.19s says: %s", native_adreno_client_text[i].name, text[i]);
+    }
+  }
+  if (diag.foreign_opens != foreign) {
+    foreign = diag.foreign_opens;
+    LOG("other opens %u, type %x; mount failure %x %x", foreign, diag.foreign_type, native_adreno_mount_fail[0], native_adreno_mount_fail[1]);
+  }
+}
+
 void gpu_service_tick() {
+  reportClients();
   static uint32_t reported;
   uint32_t errors = interruptErrors;
   if (errors == reported) return;
@@ -278,6 +330,81 @@ bool gpu_service_leave_secure_mode() {
   return false;
 }
 
+// 一致性自检。设备树没有给 GPU 的 SMMU 写 dma-coherent，那说的是页表的读取；数据访问是否一致由页表里的属性决定，
+// Linux 的 a650 条目把它列为支持（ADRENO_QUIRK_HAS_CACHED_COHERENT）。这里在本机上实测，不靠推断。
+// coherent 为假时用不经过缓存的映射做对照：那种映射应当读到旧数据，否则说明测试分辨不出差别
+struct Coherence { unsigned lines, readNew, readOld, writeSeen, written; };
+static bool measureCoherence(bool coherent, Coherence *result) {
+  constexpr unsigned Lines = 64, Step = lineBytes / 4, Rounds = 16, Batch = 32, PageWords = 1024;
+  NativeAdrenoVm *vm = NativeAdrenoGpuContextVm();
+  NativeAdrenoMemory memory;
+  const uint64_t iova = 0x40000000;   // 远离片上缓存占用的低地址和内核的其他内存，测完就取消
+  uint64_t handle = 0;
+  *result = {};
+  IOReturn status = vm ? memory.allocate(2 * 4 * PageWords, outputBits, true, 0x10000) : kIOReturnNotReady;
+  if (!status) status = vm->map(&memory, 0, iova, ArmSmmu4KRead | ArmSmmu4KWrite, coherent, coherent ? 3 : 2, &handle);
+  if (status) { LOG("coherence test: memory error %x", status); memory.release(); return false; }
+  volatile uint32_t *from = static_cast<volatile uint32_t *>(memory.mapping()), *to = from + PageWords;
+  const uint64_t fromIova = iova, toIova = iova + 4 * PageWords;
+  // 让 GPU 对每一行执行一条命令：copy 时从 from 复制到 to，否则直接写入 to
+  auto execute = [&](bool copy, uint32_t value) {
+    for (unsigned first = 0; first < Lines; first += Batch) {
+      uint32_t space[256], fence = 0, seen = 0;
+      gpu_ring commands = {space, 0, sizeof space, 0, 0, 0};
+      for (unsigned i = first; i < first + Batch; i++) {
+        uint64_t source = fromIova + i * lineBytes, target = toIova + i * lineBytes;
+        const uint32_t move[5] = {0, static_cast<uint32_t>(target), static_cast<uint32_t>(target >> 32), static_cast<uint32_t>(source), static_cast<uint32_t>(source >> 32)};
+        const uint32_t store[3] = {move[1], move[2], value + i};
+        if (!(copy ? gpu_ring_packet(&commands, 0, GPU_OP_MEM_TO_MEM, move, 5) : gpu_ring_packet(&commands, 0, GPU_OP_MEM_WRITE, store, 3))) return false;
+      }
+      if (!gpu_ring_packet(&commands, 0, GPU_OP_WAIT_MEM_WRITES, nullptr, 0) || ring.submit(space, commands.next, &fence) ||
+          ring.wait(fence, &ringClock, 100000, &seen) != NativeAdrenoRingFenceComplete) return false;
+    }
+    return true;
+  };
+  bool ran = true;
+  for (unsigned round = 0; ran && round < Rounds; round++) {
+    const uint32_t old = 0x01000000 + round * 0x1000, fresh = 0x02000000 + round * 0x1000, stored = 0x03000000 + round * 0x1000;
+    // GPU 读：内存里是旧值，新值只写进 CPU 缓存
+    for (unsigned i = 0; i < Lines; i++) { from[i * Step] = old + i; to[i * Step] = 0; }
+    dropLines(nullptr, from, 2 * 4 * PageWords);
+    for (unsigned i = 0; i < Lines; i++) from[i * Step] = fresh + i;
+    barrier();
+    ran = execute(true, 0);
+    dropLines(nullptr, to, 4 * PageWords);
+    for (unsigned i = 0; ran && i < Lines; i++) {
+      uint32_t value = to[i * Step];
+      result->lines++;
+      result->readNew += value == fresh + i;
+      result->readOld += value == old + i;
+    }
+    // GPU 写：CPU 缓存里先有旧值，写完之后不清缓存直接读
+    for (unsigned i = 0; i < Lines; i++) to[i * Step] = old + i;
+    cleanLines(nullptr, to, 4 * PageWords);
+    for (unsigned i = 0; i < Lines; i++) (void)to[i * Step];
+    ran = ran && execute(false, stored);
+    for (unsigned i = 0; ran && i < Lines; i++) result->writeSeen += to[i * Step] == stored + i;
+    dropLines(nullptr, to, 4 * PageWords);
+    for (unsigned i = 0; ran && i < Lines; i++) result->written += to[i * Step] == stored + i;
+  }
+  IOReturn removed = vm->unmap(handle);
+  if (!removed) memory.release();
+  LOG("coherence test, %s mapping: %s, %u lines, GPU read %u new %u old, CPU saw %u of %u writes, unmap %x", coherent ? "coherent" : "plain", ran ? "ran" : "FAILED",
+      result->lines, result->readNew, result->readOld, result->writeSeen, result->written, removed);
+  return ran && !removed;
+}
+
+void gpu_service_test_coherence() {
+  uint32_t wanted = 1;
+  PE_parse_boot_argn("gts7l-gpu-coherent", &wanted, sizeof wanted);
+  Coherence plain, cached;
+  if (!wanted || !measureCoherence(false, &plain) || !measureCoherence(true, &cached)) return;
+  bool works = cached.lines && cached.readNew == cached.lines && cached.writeSeen == cached.lines && cached.written == cached.lines;
+  native_adreno_io_coherent = works;
+  LOG("coherent memory %s, the plain mapping %s", works ? "on" : "off",
+      plain.readNew == plain.lines && plain.writeSeen == plain.lines ? "looked the same" : "differed as expected");
+}
+
 bool gpu_service_test_restart() {
   // 等一个永远不会出现的值（CP_WAIT_REG_MEM：相等时继续，读内存）
   const uint64_t target = GpuScratchIova + 0x40;
@@ -341,9 +468,15 @@ bool gpu_service_publish_metal() {
     return false;
   }
   IOService *provider = native_adreno_published_service(), *accelerator = provider ? native_adreno_accelerator_allocate() : nullptr;
-  OSDictionary *properties = OSDictionary::withCapacity(2);
+  OSDictionary *properties = OSDictionary::withCapacity(3);
   bool ok = accelerator && properties;
-  const char *const values[][2] = {{"MetalPluginName", "NativeAdrenoMetal"}, {"MetalPluginClassName", "NativeAdrenoMetalDevice"}};
+  // 原版沙盒规则里没有这个驱动，只有名单里的进程能打开 GPU（内核补丁 zzw-native-adreno-sandbox-grant.patch，名称比较前 16 个字符）。
+  // 这里是绘制界面要用到的进程；mediaserverd 暂不列入。启动参数 gts7l-gpu-clients 可以换成别的名单
+  static char clients[256] = "backboardd,SpringBoard,WidgetRenderer_Default,PhotosPosterProvider,CollectionsPoster,PosterBoard,iconservicesagent,Preferences,"
+                             "MobileSlideShow,com.apple.WebKit.GPU,MobileSafari";
+  PE_parse_boot_argn("gts7l-gpu-clients", clients, sizeof clients);
+  const char *const values[][2] = {{"MetalPluginName", "NativeAdrenoMetal"}, {"MetalPluginClassName", "NativeAdrenoMetalDevice"},
+                                   {"NativeSandboxGrantProcess", clients}};
   for (auto &v : values) {
     OSString *text = ok ? OSString::withCString(v[1]) : nullptr;
     ok = text && properties->setObject(v[0], text);

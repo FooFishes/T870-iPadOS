@@ -398,13 +398,15 @@ unsigned level;
 void watch(uint32_t id1) {
   const Registers &core = windows[A650GpuWinGmu];
   for (unsigned i = 1; gmuRunning; i++) {
-    IOSleep(i < 10 ? 1000 : 5000);
-    if (!gmuRunning) return;
+    for (unsigned second = i < 10 ? 1 : 5; second; second--) {
+      IOSleep(1000);
+      if (!gmuRunning) return;
+      if (coreRunning) gpu_service_tick();
+    }
     uint32_t fault = core.read(GmuInterrupts);
     LOG("alive %u: GMU interrupts %08x power state %x, cx %08x, core %08x interrupts %08x", i, fault, core.read(GmuPowerState),
         windows[A650GpuWinGpucc].read(A650_CC_CX_GDSCR), coreRunning ? coreRead(GPU_RBBM_STATUS) : 0,
         coreRunning ? coreRead(GPU_RBBM_INT_0_STATUS) : 0);
-    if (coreRunning) gpu_service_tick();
     if (fault & 0x29) { logFault(gmuSpace, id1); return; }
   }
 }
@@ -443,6 +445,7 @@ void startGraphics(uint32_t id0, uint32_t id1) {
   uint32_t hang = 0;
   if (PE_parse_boot_argn("gts7l-gpu-hang", &hang, sizeof(hang)) && hang && !gpu_service_test_restart()) return;
   gpu_service_start_interrupts();   // 收不到中断时公共组件会改用定时查看，不影响继续
+  gpu_service_test_coherence();
   if (!gpu_service_publish() || level < 10) return;
   LOG("step 9: Metal");
   gpu_service_publish_metal();

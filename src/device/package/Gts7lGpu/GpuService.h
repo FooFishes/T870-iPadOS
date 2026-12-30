@@ -16,6 +16,8 @@ bool gpu_service_start_core();
 bool gpu_service_leave_secure_mode();
 // 接上图形核心的中断并用一次空提交验证。要在发布之前做：发布之后提交编号归公共组件管理
 bool gpu_service_start_interrupts();
+// 实测 GPU 的数据访问是否与 CPU 缓存保持一致，两个方向都通过才打开公共组件的一致内存。要在发布之前做
+void gpu_service_test_coherence();
 // 定时调用，打印中断里记下的错误
 void gpu_service_tick();
 // 停下图形核心的总线，返回没有回应的步骤

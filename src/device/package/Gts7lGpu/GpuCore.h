@@ -31,7 +31,8 @@ enum {
 };
 
 /* 命令的操作码（adreno_pm4.xml） */
-enum { GPU_OP_NOP = 0x10, GPU_OP_WAIT_FOR_IDLE = 0x26, GPU_OP_WAIT_REG_MEM = 0x3c, GPU_OP_MEM_WRITE = 0x3d, GPU_OP_EVENT_WRITE = 0x46, GPU_OP_ME_INIT = 0x48, GPU_OP_SET_SECURE_MODE = 0x66 };
+enum { GPU_OP_NOP = 0x10, GPU_OP_WAIT_MEM_WRITES = 0x12, GPU_OP_WAIT_FOR_IDLE = 0x26, GPU_OP_WAIT_REG_MEM = 0x3c, GPU_OP_MEM_WRITE = 0x3d, GPU_OP_EVENT_WRITE = 0x46, GPU_OP_ME_INIT = 0x48, GPU_OP_SET_SECURE_MODE = 0x66,
+       GPU_OP_MEM_TO_MEM = 0x73 };
 /* CACHE_FLUSH_TS 事件：冲刷缓存之后写入命令里给的编号，作为“做完了”的标志。
    不能加上第 30 位（TIMESTAMP）：那样 GPU 写的是 64 位时间戳，不是编号 */
 #define GPU_EVENT_CACHE_FLUSH_TS 4u
