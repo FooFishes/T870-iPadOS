@@ -3,12 +3,13 @@
 
   plan.py <目录> [--data-gib 100]
 目录里需要 primary.before（开头 6 块）、backup.before（末尾 5 块）、super.before（userdata 开头 2 块）。
-生成 primary.after、backup.after 和 plan.env（on-pad.sh 使用）。
+生成 primary.after、backup.after 和 plan.env（on-pad.sh 使用）。检查全部通过才写文件，失败时原来的方案不变。
 
 userdata 从末尾缩小，腾出的位置依次放 ipados-os、ipados-systemos、ipados-hashes、ipados-data。
 除了 userdata 的结尾和四个新增的项，分区表的其他内容必须一字节不差。
 """
 import argparse
+import os
 import struct
 import sys
 import uuid
@@ -44,6 +45,17 @@ def span(entry):
     return struct.unpack_from('<QQ', entry, 32)
 
 
+def check_spans(entries, first, last):
+    """每个分区单独核对：起点不大于终点，而且在分区表允许的范围里。再按起点排序，确认互不重叠。"""
+    spans = sorted((*span(e), name(e)) for e in entries if e[:16] != bytes(16))
+    for a, b, label in spans:
+        if not first <= a <= b <= last:
+            sys.exit(f'{label} 的范围不对：{a}-{b}，应当在 {first}-{last} 里')
+    for one, two in zip(spans, spans[1:]):
+        if one[1] >= two[0]:
+            sys.exit(f'{one[2]} 和 {two[2]} 重叠')
+
+
 def rebuild(f, entries):
     table = b''.join(entries)
     f = [*f[:3], 0, *f[4:13], zlib.crc32(table)]
@@ -61,10 +73,31 @@ def superblock(data):
     return struct.unpack_from('<Q', one, 36)[0]
 
 
+def replace(directory, files):
+    """先把几个文件都写好、读回核对，再换掉旧的。"""
+    for label, data in files.items():
+        part = directory / f'{label}.new'
+        part.write_bytes(data)
+        if part.read_bytes() != data:
+            sys.exit(f'{part} 写入后读回不一致')
+    for label in files:
+        os.replace(directory / f'{label}.new', directory / label)
+
+
+def capacity(text):
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f'{text} 不是正整数')
+    return value
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('directory', type=Path)
-    p.add_argument('--data-gib', type=int, default=100)
+    p.add_argument('--data-gib', type=capacity, default=100)
     a = p.parse_args()
     read = lambda n, size: data if len(data := (a.directory / n).read_bytes()) == size else sys.exit(f'{n} 的大小不对')
     primary, backup = read('primary.before', 6 * BLOCK), read('backup.before', 5 * BLOCK)
@@ -73,6 +106,9 @@ def main():
     g, others = parse(backup[4 * BLOCK:], backup[:4 * BLOCK], last, 1)
     if entries != others or f[7:10] != g[7:10] or f[10] != 2 or g[10] != last - 4:
         sys.exit('两份分区表不一致')
+    if not 6 <= f[7] <= f[8] <= last - 5:
+        sys.exit('分区表的可用范围和分区表自己重叠')
+    check_spans(entries, f[7], f[8])
     used = [i for i, e in enumerate(entries) if e[:16] != bytes(16)]
     names = [name(entries[i]) for i in used]
     if names.count('userdata') != 1 or any(n.startswith('ipados-') for n in names):
@@ -80,19 +116,22 @@ def main():
     index = names.index('userdata')
     index = used[index]
     first, end = span(entries[index])
-    if any(span(entries[i])[1] >= first for i in used if i != index) or end > f[8]:
+    if any(span(entries[i])[1] >= first for i in used if i != index):
         sys.exit('userdata 不是最后一个分区')
 
     wanted = [*SYSTEM, ('ipados-data', APFS, a.data_gib << 18)]
     start = (f[8] + 1 - sum(up(n) for _, _, n in wanted)) // SEGMENT * SEGMENT
     limit = start - first
     filesystem = superblock(read('super.before', 2 * BLOCK))
-    if not SEGMENT < limit < filesystem <= end - first + 1:
+    if limit <= SEGMENT:
+        sys.exit(f'放不下：iPadOS 的分区要占 {sum(up(n) for _, _, n in wanted)} 块，userdata 一共只有 {end - first + 1} 块')
+    if not limit < filesystem <= end - first + 1:
         sys.exit('userdata 不需要缩小，或者大小不对')
     # 内核按整段去掉末尾，不足一段的零头保留在新的大小里
     request = (limit - filesystem % SEGMENT) // SEGMENT * SEGMENT
     expected = filesystem - (filesystem - request) // SEGMENT * SEGMENT
-    assert expected <= limit
+    if not 0 < request <= expected <= limit:
+        sys.exit('算出的文件系统大小不对')
 
     after = list(entries)
     after[index] = after[index][:40] + struct.pack('<Q', start - 1) + after[index][48:]
@@ -104,31 +143,35 @@ def main():
                        + label.encode('utf-16-le').ljust(72, b'\0'))
         lines.append((slot + 1, label, at, up(blocks)))
         at += up(blocks)
-    assert at - 1 <= f[8]
     head, table = rebuild(f, after)
-    (a.directory / 'primary.after').write_bytes(primary[:BLOCK] + head + table)
+    new_primary = primary[:BLOCK] + head + table
     head, table = rebuild(g, after)
-    (a.directory / 'backup.after').write_bytes(table + head)
+    new_backup = table + head
 
-    # 用独立的方式核对结果：重新解析，确认没有重叠，而且只有预期的字节变了
-    new = [(a.directory / n).read_bytes() for n in ('primary.after', 'backup.after')]
-    _, one = parse(new[0][BLOCK:2 * BLOCK], new[0][2 * BLOCK:], 1, last)
-    _, two = parse(new[1][4 * BLOCK:], new[1][:4 * BLOCK], last, 1)
-    spans = sorted(span(e) for e in one if e[:16] != bytes(16))
-    if one != two or any(x[1] >= y[0] for x, y in zip(spans, spans[1:])) or spans[-1][1] > f[8]:
+    # 用独立的方式核对结果：重新解析，确认每个分区的范围都对，而且只有预期的字节变了
+    _, one = parse(new_primary[BLOCK:2 * BLOCK], new_primary[2 * BLOCK:], 1, last)
+    _, two = parse(new_backup[4 * BLOCK:], new_backup[:4 * BLOCK], last, 1)
+    if one != two or len(new_primary) != len(primary) or len(new_backup) != len(backup):
         sys.exit('生成的分区表不对')
+    check_spans(one, f[7], f[8])
+    for label, _, blocks in wanted:
+        a0, b0 = next(span(e) for e in one if name(e) == label)
+        if a0 % SEGMENT or b0 - a0 + 1 != up(blocks) or a0 <= span(one[index])[1]:
+            sys.exit(f'{label} 的位置或大小不对')
     changed = [i for i in range(len(entries)) if one[i] != entries[i]]
     if changed != sorted([index, *free[:len(wanted)]]) or one[index][:40] != entries[index][:40] or one[index][48:] != entries[index][48:]:
         sys.exit('改动了不该改的分区')
+
+    environment = ''.join(f'{k}={v}\n' for k, v in dict(
+        DISK_BYTES=(last + 1) * BLOCK, BACKUP_AT=last - 4, USER_AT=first, USER_BYTES=(end - first + 1) * BLOCK, LIMIT=limit,
+        FILESYSTEM=filesystem, REQUEST=request, EXPECTED=expected).items())
+    replace(a.directory, {'primary.after': new_primary, 'backup.after': new_backup, 'plan.env': environment.encode()})
 
     gib = lambda n: f'{n * BLOCK / 2**30:7.1f} GiB'
     print(f'  {index + 1:2} userdata         {first:9}-{start - 1:9} {gib(limit)}（原来 {gib(end - first + 1).strip()}）')
     for slot, label, at, blocks in lines:
         print(f'  {slot:2} {label:16} {at:9}-{at + blocks - 1:9} {gib(blocks)}')
     print(f'  其余 {len(used) - 1} 个分区不变')
-    (a.directory / 'plan.env').write_text(''.join(f'{k}={v}\n' for k, v in dict(
-        DISK_BYTES=(last + 1) * BLOCK, BACKUP_AT=last - 4, USER_BYTES=(end - first + 1) * BLOCK, LIMIT=limit,
-        FILESYSTEM=filesystem, REQUEST=request, EXPECTED=expected).items()), newline='\n')
 
 
 if __name__ == '__main__':
