@@ -108,7 +108,7 @@ static const char *const rails[2] = {"lmx.lvl", "lcx.lvl"};   // 存储器的电
 constexpr uint32_t wantedLevel = 384;                         // 设备树要求的最高档
 // 传感器的供电要由应用处理器打开，SLPI 固件的请求表里没有“打开”。
 // ldoc8：设备树接到 qcom,ssc。ldoa10：光线传感器 VEML3235，三星的 kona-sec-gts7l-grip-r00.dtsi 注明 LIGHT SENSOR VDD，
-// 2.9 V 并且一直开着，平板自带的设备树数值相同；只在 gts7l-dsp-light=1 时打开。
+// 2.9 V 并且一直开着，平板自带的设备树数值相同。打开后真机上找到了它（v133）；gts7l-dsp-light=0 时不打开。
 // ldoc10：固件里的 sensor_vdd，高通参考板的接法。本机的设备树里没有使用者，不知道接着什么，所以只读不写
 static const struct { const char *name; uint32_t millivolts; } sensorRails[] = {{"ldoc8", 1800}, {"ldoa10", 2900}, {"ldoc10", 0}};
 
@@ -197,8 +197,9 @@ bool requestPower(const Facts &facts) {
   }
   if (!facts.sensorSupply) return true;
   // 光线传感器没有电也不影响其他传感器，失败时继续
-  uint32_t light = 0;
-  if (PE_parse_boot_argn("gts7l-dsp-light", &light, sizeof light) && light == 1) openSensorRail(sensorRails[1].name, sensorRails[1].millivolts);
+  uint32_t light = 1;
+  PE_parse_boot_argn("gts7l-dsp-light", &light, sizeof light);
+  if (light) openSensorRail(sensorRails[1].name, sensorRails[1].millivolts);
   return openSensorRail(sensorRails[0].name, sensorRails[0].millivolts);
 }
 void releasePower(const Facts &facts) {
