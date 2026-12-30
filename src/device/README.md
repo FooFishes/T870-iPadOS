@@ -12,6 +12,7 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `package/Gts7lUfs` | UFS 存储驱动；只有 `ipados-data` 分区可写，系统卷逐块校验 |
 | `package/Gts7lDisplay` | 把引导程序点亮的帧缓冲交给上游组件 `GopFramebuffer`，iPadOS 的画面由 CPU 复制到屏幕。背光也在这里：经 DSI 控制器给面板发亮度命令，并向系统提供亮度服务 |
 | `package/Gts7lTouch` | 触摸屏驱动：经 I2C 读取 NT36523 的触点，作为标准触摸屏交给系统；边缘手势的标记也在这里补上 |
+| `package/Gts7lPower` | 时钟、电量、温度和侧面按键：经 SPMI 读电源芯片，经 I2C 读 MAX77705 |
 | `package/Gts7lGpu` | Adreno 650 驱动：供电、GMU、GPU 的 SMMU、命令处理器、中断。内存管理、进程隔离和用户接口用上游的 `drivers/Adreno740`，命令环和 SMMU 上下文是自己写的。硬件之外的计算是纯 C，在 `tests/` 里有电脑上的测试 |
 | `package/Common` | 各驱动共用的寄存器访问函数 |
 | `scripts/` | 编译上面各部分，并对照内核缓存核对苹果驱动的布局 |
@@ -23,6 +24,9 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | 参数 | 作用 |
 |---|---|
 | `autoreset=N` | N 秒后重启并回到 TWRP |
+| `gts7l-last=1` | 重启前（包括内核崩溃）把最后的日志写进数据分区的 `gts7l-last.txt`。平板重启会断电，内存里的日志留不下来 |
+| `gts7l-power=1` | 启用时钟、电量、温度和侧面按键 |
+| `gts7l-health=1` | 定时把温度、电量和频率记进 `gts7l-health.txt` |
 | `gts7l-trace=N` | 记录进程号不大于 N 的进程的系统调用 |
 | `gts7l-stuck=名称/名称` | 报告这些程序里停住超过 10、30、90、270 秒的线程和调用栈，用 `src/system/stuck.py` 换成函数名 |
 | `gts7l-paths=程序名:文字` | 记录这个程序对路径含这段文字的文件做的调用、结果和调用栈，调用栈同样用 `stuck.py` 解读 |
