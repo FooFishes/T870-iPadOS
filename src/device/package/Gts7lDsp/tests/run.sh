@@ -38,7 +38,7 @@ sensors() {
   fake DspSensors.cpp sensors_fakes.h Common/SmmuBank.h kern/thread.h kern/clock.h IOKit/IOBufferMemoryDescriptor.h
   for part in Qrtr SensorMessages SensorControl FastRpc DspFiles RemoteCalls; do gcc -std=c11 -O1 -g -fsanitize=address,undefined -c "../$part.c" -o "$OUT/$part.o"; parts+=("$OUT/$part.o"); done
   driver DspSensors.cpp sensors dsp_sensors_test.cpp "${parts[@]}" -fsanitize=address,undefined
-  together "$OUT/sensors" 0 1 2 3 4 5
+  together "$OUT/sensors" 0 1 2 3 4 5 6
 }
 # 同一个程序的几个用例同时运行，每个是单独的进程
 together() {

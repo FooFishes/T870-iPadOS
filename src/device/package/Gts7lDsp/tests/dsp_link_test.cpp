@@ -39,6 +39,7 @@ unsigned glink_poll(struct glink *g) {
   if (more) slpi.interrupted(0);
   return static_cast<unsigned>(now.size());
 }
+int glink_room(struct glink *, int channel, uint32_t) { std::lock_guard<std::mutex> hold(guard); return !closed[channel]; }
 int glink_send_some(struct glink *g, int channel, struct glink_send *s) {
   std::lock_guard<std::mutex> hold(guard);
   if (closed[channel]) return 0;
@@ -200,9 +201,11 @@ static void sendingBlocked() {                     // 网络一时发不出去�
     CHECK(within(20000, [=] { return !gotOf('c').empty() && gotOf('c').back().number == i && replies == i; }));
     slow += (mach_absolute_time() - since) / NSEC_PER_MSEC > 500;
   }
+  CHECK(!slpi.canSend(8));
   CHECK(slow < 20 && !sent(network, QRTR_HELLO) && gotOf('c').size() == 100);
   close(network, false);
   CHECK(within(60000, [] { return sent(network, QRTR_HELLO) == 1 && sent(network, QRTR_RESUME) >= 1 && sent(network, QRTR_DATA); }));
+  CHECK(slpi.canSend(8));
   std::lock_guard<std::mutex> hold(guard);
   CHECK(dsp_get32(&outbox[0].data[4]) == QRTR_HELLO);     // 问候总是第一条
 }

@@ -385,8 +385,9 @@ uint64_t milliseconds(uint64_t absolute) {
 unsigned elapsed() { return static_cast<unsigned>(milliseconds(mach_absolute_time() - servedSince)); }
 
 uint32_t nextTransaction() { return __atomic_add_fetch(&transaction, 1, __ATOMIC_RELAXED) & 0xffff; }
+constexpr size_t requestMost = 256;
 bool ask(Sensor &s, const sensor_id &id, uint32_t message, const uint8_t *payload, size_t bytes, uint32_t number = nextTransaction()) {
-  uint8_t request[256];
+  uint8_t request[requestMost];
   const size_t length = sensor_request(request, sizeof request, number, &id, message, payload, bytes);
   return length && sensorLink->sendTo(sensorService, s.port, request, length);
 }
@@ -524,6 +525,25 @@ void restart() {
   }
 }
 
+// 有问题没有发出去时，每秒看一眼对方是不是又收得下了，是的话马上再问。只看公共内存，不发送。
+// 没有看到过收不下的时候，失败是别的原因，仍按 sensor_search 的间隔等
+bool sendingStopped, sawFull;                  // 只由 look() 使用
+void checkSending(uint64_t now) {
+  if (!sendingStopped) return;
+  if (!sensorLink->canSend(requestMost)) { sawFull = true; return; }
+  if (!sawFull) return;
+  sendingStopped = sawFull = false;
+  for (Sensor &s : sensors) sensor_search_resumed(&s.search, now);
+}
+// 发出查找或者属性请求以后调用
+bool noteSending(Sensor &s, bool sent, uint64_t now) {
+  if (sent) { sensor_search_sent(&s.search, now); return true; }
+  if (sensor_search_unsent(&s.search, now)) LOG("sensors: cannot ask for %s, %u times in a row", s.type, s.search.unsent);
+  sendingStopped = true;
+  checkSending(now);
+  return false;
+}
+
 // 传感器可能很晚才就绪，所以一直找下去，只是越来越少问
 void search(Sensor &s) {
   uint8_t payload[64];
@@ -531,9 +551,11 @@ void search(Sensor &s) {
   const uint64_t now = milliseconds(mach_absolute_time());
   const bool due = sensor_search_due(&s.search, now, &missing);
   if (missing) { LOG("sensors: no %s after a minute, still looking now and then", s.type); logSensorSupply("a minute later"); }
-  if (!due || ask(s, sensor_directory, SENSOR_FIND_REQUEST, payload, sensor_find_payload(payload, sizeof payload, s.type))) return;
-  LOG("sensors: cannot ask for %s", s.type);
-  sensor_search_unsent(&s.search, now);
+  if (due) noteSending(s, ask(s, sensor_directory, SENSOR_FIND_REQUEST, payload, sensor_find_payload(payload, sizeof payload, s.type)), now);
+}
+void describe(Sensor &s) {
+  const uint64_t now = milliseconds(mach_absolute_time());
+  if (!sensor_search_blocked(&s.search, now) && noteSending(s, ask(s, s.id, SENSOR_ATTRIBUTES_REQUEST, nullptr, 0), now)) s.become(Stage::ready);
 }
 
 void look(void *, wait_result_t) {
@@ -554,10 +576,11 @@ void look(void *, wait_result_t) {
       bzero(shown, sizeof shown);
     }
     if (!sensorService.service) { pauseThread(&sensorsAwake, 1000); continue; }
+    checkSending(milliseconds(mach_absolute_time()));
     for (Sensor &s : sensors) {
       if (s.kind < 0 && !detailed) continue;
       if (s.stage() == Stage::looking) search(s);
-      if (s.stage() == Stage::found && ask(s, s.id, SENSOR_ATTRIBUTES_REQUEST, nullptr, 0)) s.become(Stage::ready);
+      if (s.stage() == Stage::found) describe(s);
       if (s.stage() == Stage::ready) adjust(s);
     }
     for (unsigned i = 0; detailed && i < sensorCount; i++) {

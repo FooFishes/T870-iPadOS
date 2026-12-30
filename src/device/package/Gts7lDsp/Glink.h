@@ -52,6 +52,7 @@ unsigned glink_poll(struct glink *g);         // 处理收到的命令，返回�
 // 返回通道编号，失败返回 -1。need 最多 4 组
 int glink_open(struct glink *g, const char *name, const struct glink_need *need, unsigned groups);
 int glink_ready(const struct glink *g, int channel);
+int glink_room(struct glink *g, int channel, uint32_t size);     // 现在就能发出一条这么长的消息。只看，不发送
 
 // 发送一条消息。返回 1 表示发完，0 表示对方暂时收不下，过一会儿用同一个 s 再调用，-1 表示不能发送
 struct glink_send { const uint8_t *data; uint32_t size, sent, intent, started; };

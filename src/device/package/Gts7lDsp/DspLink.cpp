@@ -381,7 +381,7 @@ DspChannel *Link::open(const char *name, const struct glink_need *need, unsigned
   if (!sending) return nullptr;
   IOLockLock(lock);
   const int number = glink_open(glink, name, need, groups);
-  if (number >= 0) channels[number] = {this, number, receive, context, receive ? &lanes[which] : nullptr, sending, false};
+  if (number >= 0) channels[number] = {this, number, receive, context, receive ? &lanes[which] : nullptr, sending, false, 0};
   bool ready = number >= 0 && glink_ready(glink, number);
   IOLockUnlock(lock);
   if (number < 0) { __atomic_store_n(&taken[which], false, __ATOMIC_RELEASE); IOLockFree(sending); LOG("%s: cannot open %s", facts->name, name); return nullptr; }
@@ -409,9 +409,14 @@ bool dsp_send(DspChannel *channel, const void *data, size_t size) {
     IOLockUnlock(link->lock);
     if (!result) IOSleep(1);
   }
+  // 一直发不出去时，第 1、2、4、8……次才写
   if (result <= 0) {
     if (send.sent) __atomic_store_n(&channel->broken, true, __ATOMIC_RELAXED);
-    LOG("%s: %zu bytes for channel %d not sent, %u written", link->facts->name, size, channel->number, send.sent);
+    const uint32_t times = ++channel->unsent;
+    if (!(times & (times - 1))) LOG("%s: %zu bytes for channel %d not sent, %u written, %u failures in a row", link->facts->name, size, channel->number, send.sent, times);
+  } else if (channel->unsent) {
+    LOG("%s: channel %d sends again after %u failures", link->facts->name, channel->number, channel->unsent);
+    channel->unsent = 0;
   }
   IOLockUnlock(channel->sending);
   return result > 0;
@@ -568,6 +573,13 @@ bool Link::findService(uint32_t service, struct qrtr_service *found) {
   if (s) *found = *s;
   IOLockUnlock(networkLock);
   return s != nullptr;
+}
+bool Link::canSend(size_t bytes) {
+  if (failed || !__atomic_load_n(&introduced, __ATOMIC_ACQUIRE) || __atomic_load_n(&networkChannel->broken, __ATOMIC_RELAXED)) return false;
+  IOLockLock(lock);
+  const int room = glink_room(glink, networkChannel->number, static_cast<uint32_t>(QRTR_HEADER + bytes));
+  IOLockUnlock(lock);
+  return room;
 }
 bool Link::sendTo(const struct qrtr_service &service, uint32_t port, const uint8_t *data, size_t bytes) {
   if (!__atomic_load_n(&introduced, __ATOMIC_ACQUIRE)) return false;       // 还在 outgoing 里

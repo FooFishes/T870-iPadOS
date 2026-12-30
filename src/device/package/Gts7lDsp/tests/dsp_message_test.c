@@ -381,10 +381,38 @@ static void searching(void) {
     if (now == 62000) CHECK(asked == 12);
   }
   CHECK(reports == 1 && longest == SENSOR_SEARCH_LAST && asked > 140 && asked < 170);
-  // 没有发出去的很快再试，之后仍按原来的间隔
-  CHECK(!sensor_search_due(&s, last + 1000, &missing));
-  sensor_search_unsent(&s, last + 1000);
-  CHECK(!sensor_search_due(&s, last + 5000, &missing) && sensor_search_due(&s, last + 6000, &missing) && !missing && !sensor_search_due(&s, last + 600000, &missing));
+  // 偶尔一次没有发出去：5 秒以后再试，问到了就从头算起
+  const uint64_t again = last + SENSOR_SEARCH_LAST;
+  CHECK(sensor_search_due(&s, again, &missing) && !missing);
+  CHECK(sensor_search_unsent(&s, again) && sensor_search_blocked(&s, again + 4999) && !sensor_search_due(&s, again + 4999, &missing));
+  CHECK(!sensor_search_blocked(&s, again + 5000) && sensor_search_due(&s, again + 5000, &missing) && !missing);
+  sensor_search_sent(&s, again + 5000);
+  CHECK(!sensor_search_due(&s, again + 9999, &missing) && sensor_search_due(&s, again + 10000, &missing));
+
+  // 一小时都发不出去：越来越少试，日志更少，也不说“找了一分钟还没有”，因为根本没有问到
+  s = (struct sensor_search){0};
+  asked = 0;
+  longest = 0;
+  int written = 0;
+  uint64_t now = 7000;
+  for (; now < 7000 + 3600000; now += 1000) {
+    if (!sensor_search_due(&s, now, &missing)) { CHECK(!missing); continue; }
+    CHECK(!missing);
+    if (asked++ && now - last > longest) longest = now - last;
+    last = now;
+    written += sensor_search_unsent(&s, now);
+  }
+  CHECK(asked >= 10 && asked <= 14 && written == 4 && longest == SENSOR_SEARCH_LAST);
+  // 又能发送了：马上问，再像刚启动时那样每 5 秒一次
+  sensor_search_resumed(&s, now);
+  CHECK(!sensor_search_blocked(&s, now) && sensor_search_due(&s, now, &missing) && !missing);
+  sensor_search_sent(&s, now);
+  CHECK(!sensor_search_due(&s, now + 4000, &missing) && sensor_search_due(&s, now + 5000, &missing));
+  // 没有失败过的不受影响
+  const struct sensor_search same = s;
+  sensor_search_resumed(&s, now + 6000);
+  sensor_search_sent(&s, now + 6000);
+  CHECK(!memcmp(&same, &s, sizeof s));
 }
 
 int main(void) { network(); undelivered(); qmi(); processes(); requests(); rates(); rateControl(); searching(); reports(); attributes(); numbers(); PASS("message"); }

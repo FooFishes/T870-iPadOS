@@ -28,6 +28,7 @@ struct DspChannel {
   dsp::Lane *lane;                    // 收到的消息排在哪条队里
   IOLock *sending;                    // 一条消息可能分几次写，中间不能插入同一通道的另一条
   bool broken;
+  uint32_t unsent;                    // 连着几条没有发出去，由 sending 保护
 };
 
 namespace dsp {
@@ -94,6 +95,7 @@ struct Link {
   // 其余的在 events 队的线程里交，两个线程可能同时在用 context
   bool listen(uint32_t port, Sort sort, Receive receive, void *context);
   bool findService(uint32_t service, struct qrtr_service *found);
+  bool canSend(size_t bytes);         // sendTo 现在能马上发出这么长的内容。只看，不发送
   bool sendTo(const struct qrtr_service &service, uint32_t port, const uint8_t *data, size_t bytes);
 
   void interrupted(unsigned signal);

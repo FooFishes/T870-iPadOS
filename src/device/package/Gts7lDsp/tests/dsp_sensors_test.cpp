@@ -33,6 +33,7 @@ static struct Chip {
   int notYet;                                       // 再拒绝几次连接
   bool hidden[4];                                   // 还没有就绪，查找时说没有
   int searches[4], requests[4];                     // 查找过几次；要求过几次采样率
+  bool full; int tried;                             // 收不下我们的消息；这期间试过几次
   uint32_t rate[4], serial = 1;
 } chip;
 static dsp::Link slpi;
@@ -154,8 +155,10 @@ bool Link::findService(uint32_t service, struct qrtr_service *found) {
   *found = {service, 1, 9, 1, chip.serial};
   return true;
 }
+bool Link::canSend(size_t) { std::lock_guard<std::mutex> hold(chip.m); return !chip.full; }
 bool Link::sendTo(const struct qrtr_service &service, uint32_t port, const uint8_t *data, size_t bytes) {
   std::lock_guard<std::mutex> holdChip(chip.m);
+  if (chip.full) { chip.tried++; return false; }
   if (!chip.up || service.serial != chip.serial) return true;
   struct qmi_message q;
   if (!qmi_read(data, bytes, &q)) abort();
@@ -274,8 +277,17 @@ static void blocked() {                             // HID 堵住：别的传感
   CHECK(flows(0, 10) && flows(1, 10));
 }
 
+static void unsendable() {                          // 发送一直堵着：越来越少试；通了以后几秒之内就有读数
+  chip.full = true;
+  want(0, 20000); want(1, 20000);
+  start();
+  IOSleep(150000);
+  { std::lock_guard<std::mutex> hold(chip.m); CHECK(chip.tried >= 8 && chip.tried <= 24); chip.full = false; }     // 四个传感器一共
+  CHECK(within(8, [] { std::lock_guard<std::mutex> hold(chip.m); return chip.rate[0] && chip.rate[1]; }) && flows(0, 5) && flows(1, 5));
+}
+
 int main(int argc, char **argv) {
-  static void (*const cases[])() = {rates, restarts, unsteady, late, refused, blocked};
+  static void (*const cases[])() = {rates, restarts, unsteady, late, refused, blocked, unsendable};
   const int which = argc > 1 ? atoi(argv[1]) : 0;
   slpi.processState = PROCESS_UP;
   std::thread([] { control.run(); }).detach();
