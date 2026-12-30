@@ -24,6 +24,7 @@ struct Panel {
   std::map<uint64_t, uint64_t> content;          // 每块内存里是第几帧
   uint64_t onScreen;                             // 屏幕上是第几帧
   uint32_t changes;                              // 换过几次画面
+  uint64_t changedAt, gap;                       // 最近一次换画面是第几次刷新，和前一次隔了几次
   bool frozen;
 
   void place() {
@@ -38,6 +39,8 @@ struct Panel {
     scanning = reg(pipes[0].base + kPipeAddress);
     onScreen = content[scanning];
     changes++;
+    gap = now / period - changedAt;
+    changedAt = now / period;
   }
   void advance(uint64_t ns) {
     for (const uint64_t end = now + ns; now < end;) {
@@ -214,6 +217,26 @@ void frozen() {
   check(lcd.onScreen == 9 && !lcd.overwritten, "继续以后照常显示");
 }
 
+// 复核里的情况：不是每次刷新都有人看。记下的间隔必须和屏幕上真正的间隔一样，说不清时不能算成“每次刷新一帧”
+void statistics() {
+  boot(3);
+  srand(3);
+  unsigned counted = 0;
+  for (unsigned i = 0; i < 3000; i++) {
+    uint32_t before[6];
+    memcpy(before, rhythm.gaps, sizeof before);
+    present(window[i & 1]);
+    if (rand() % 3) settleAll(); else { lcd.advance(rand() % 5 * period + ms); settleAll(); }
+    unsigned bucket = 6;
+    for (unsigned b = 0; b < 6; b++) if (rhythm.gaps[b] != before[b]) bucket = b;
+    if (bucket < 6) counted++;
+    if (bucket < 4) check(lcd.gap == bucket + 1, "记下的间隔就是屏幕上的间隔");
+    if (bucket == 4) check(lcd.gap > 4 && lcd.gap <= 12, "记下的间隔就是屏幕上的间隔");
+    lcd.advance(rand() % 3 * period + rand() % 8 * ms);
+  }
+  check(counted > 1000, "大部分帧都量得到");
+}
+
 // 随机混合：复制成功、失败、被拒收，CPU 画，直接显示
 void mixed() {
   boot(3);
@@ -313,6 +336,7 @@ int main() {
   refusals();
   replaced();
   frozen();
+  statistics();
   mixed();
   printf("%u 项检查，%u 项失败\n", checks, failures);
   return failures != 0;

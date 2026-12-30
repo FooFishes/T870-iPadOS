@@ -97,24 +97,34 @@ void pacing() {
 
 void flips() {
   FlipStats s = {};
-  // 稳定的 120 帧：每次刷新换一帧
+  // 稳定的 120 帧：每次刷新换一帧。帧号会绕回
   uint32_t frame = 0xffffffc0;
   for (unsigned i = 0; i < 100; i++, frame++) { s.submitted(frame); s.shown(frame + 1); }
-  expect(s.flips == 100 && s.gaps[0] == 99 && !s.late, "120 帧");
+  expect(s.measured == 100 && s.gaps[0] == 99 && !s.late && !s.unclear, "120 帧");
   s = {};
-  for (unsigned i = 0; i < 100; i++, frame += 2) { s.submitted(frame); s.shown(frame + 1); }
+  for (unsigned i = 0; i < 100; i++, frame += 2) { s.submitted(frame); s.waiting(frame); s.shown(frame + 1); }
   expect(s.gaps[1] == 99 && !s.late, "60 帧内容正常占两次刷新");
-  // 报告里的情况：额外迟到一两次刷新
+  // 报告里的情况：额外迟到一两次刷新，每次刷新都看过，时刻是清楚的
   s = {};
   s.submitted(10); s.shown(11);
-  s.submitted(11); s.shown(13);
-  s.submitted(13); s.shown(16);
-  expect(s.late == 2 && s.gaps[1] == 1 && s.gaps[2] == 1 && !s.gaps[0], "迟到要算出来");
+  s.submitted(11); s.waiting(12); s.shown(13);
+  s.submitted(13); s.waiting(14); s.waiting(15); s.shown(16);
+  expect(s.late == 2 && s.gaps[1] == 1 && s.gaps[2] == 1 && !s.gaps[0] && s.measured == 3, "迟到要算出来");
   s.shown(17);
-  expect(s.flips == 3, "没有提交就没有新的画面");
+  expect(s.measured == 3 && !s.unclear, "没有提交就没有新的画面");
   s.submitted(1000); s.shown(1001);
   s.submitted(1005); s.shown(1006);
   expect(s.gaps[5] == 1 && s.gaps[4] == 1, "静止以后重新开始");
+  // 复核里的情况：很久没有看，不知道是哪一次刷新生效的；同一帧号里又生效了一次。都不能算成“隔一次刷新”
+  s = {};
+  s.submitted(20); s.shown(21);
+  s.submitted(21); s.shown(24);
+  s.submitted(24); s.shown(25);
+  s.submitted(25); s.shown(25);
+  s.submitted(25); s.shown(26);
+  uint32_t total = 0;
+  for (const uint32_t n : s.gaps) total += n;
+  expect(!total && s.unclear == 2 && s.measured == 3 && !s.late, "说不清的不算间隔，也不影响前后两帧");
 }
 }  // namespace
 

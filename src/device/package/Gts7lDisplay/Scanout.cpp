@@ -135,18 +135,19 @@ bool pending() { return dpu.read(path + kPathFlush) & flushBits; }
 
 // 写寄存器，从下一次刷新起生效。以下几个函数都要持有 lock
 void submit(handoff::Frame frame) {
+  rhythm.submitted(dpu.read(panel + kPanelFrames));
   for (uint32_t i = 0; i < pipeCount; i++) {
     if (!addresses[i]) continue;
     dpu.write(pipes[i].base + kPipeAddress, static_cast<uint32_t>(frame.at + (addresses[i] - firstFrame)));
     dpu.write(pipes[i].base + kPipeStride, static_cast<uint32_t>(frame.row));
   }
   dpu.write(path + kPathFlush, flushBits);
-  rhythm.submitted(dpu.read(panel + kPanelFrames));
 }
 
 // 看上一次切换生效没有。生效了就更新记录，提交排队的一帧，并叫醒等空闲内存的线程
 void settle() {
-  if (!screen.submitted.at || pending()) return;
+  if (!screen.submitted.at) return;
+  if (const uint32_t frame = dpu.read(panel + kPanelFrames); pending()) { rhythm.waiting(frame); return; }
   rhythm.shown(dpu.read(panel + kPanelFrames));
   if (const handoff::Frame next = screen.latched(); next.at) submit(next);
   urgent = false;
@@ -426,15 +427,19 @@ void gts7l_scanout_report(void) {
       "%llu outdated, %llu refused; address %08x",
       f - seenFlips, w - seenWaits, w > seenWaits ? microseconds(t - seenTicks) / (w - seenWaits) : 0, microseconds(longest), looks - seenLooks, stuck, tooLate,
       missed, stops, outdated, refused, address);
-  // 屏幕上真正的节奏。面板 120 赫兹时，稳定的 60 帧内容应当都在“2”里
+  // 屏幕上真正的节奏。面板 120 赫兹时，稳定的 60 帧内容应当都在“2”里。queued 是上一帧还没有生效时又来的，replaced 是其中没有上过屏幕的
   static panel_timing::FlipStats old;
+  static uint32_t seenWaited, seenReplaced;
   IOLockLock(lock);
   const panel_timing::FlipStats r = rhythm;
+  const uint32_t waited = screen.waited, replaced = screen.replaced;
   IOLockUnlock(lock);
-  LOG("shown: %u frames, refreshes between them 1: %u, 2: %u, 3: %u, 4: %u, up to 12: %u, more: %u; %u took more than one refresh to appear", r.flips - old.flips,
-      r.gaps[0] - old.gaps[0], r.gaps[1] - old.gaps[1], r.gaps[2] - old.gaps[2], r.gaps[3] - old.gaps[3], r.gaps[4] - old.gaps[4], r.gaps[5] - old.gaps[5],
-      r.late - old.late);
+  LOG("shown: %u frames measured, refreshes between them 1: %u, 2: %u, 3: %u, 4: %u, up to 12: %u, more: %u; %u late; %u more at an unclear time; "
+      "%u queued, %u of them replaced",
+      r.measured - old.measured, r.gaps[0] - old.gaps[0], r.gaps[1] - old.gaps[1], r.gaps[2] - old.gaps[2], r.gaps[3] - old.gaps[3], r.gaps[4] - old.gaps[4],
+      r.gaps[5] - old.gaps[5], r.late - old.late, r.unclear - old.unclear, waited - seenWaited, replaced - seenReplaced);
   old = r;
+  seenWaited = waited, seenReplaced = replaced;
   seenFlips = f, seenWaits = w, seenTicks = t, seenLooks = looks;
   if (!direct) return;
   static uint32_t seen[14];

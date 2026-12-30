@@ -78,23 +78,30 @@ struct Pacer {
 
 // ---- 显示出来的节奏 ----
 
-// 提交换画面不等于已经显示。以显示控制器确认换过去的那次刷新为准，统计相邻两次换画面隔了几次刷新，以及提交后多久才生效
+// 提交换画面不等于已经显示，而控制器只说生效了没有，不说是什么时候。所以只有看到上一次刷新时还没生效、这一次已经生效，
+// 才算测到了生效的时刻；看得太晚，中间隔了几次刷新，就只知道显示过，不拿它推算间隔。帧号都是面板的帧计数
 struct FlipStats {
   static constexpr unsigned buckets = 6;                          // 隔 1、2、3、4 次，5 到 12 次，更久（停顿或静止）
-  uint32_t gaps[buckets], flips, late;                            // late：过了不止一次刷新才生效
-  uint32_t submittedAt, shownAt;
+  uint32_t gaps[buckets];                                         // 相邻两帧隔了几次刷新，两帧都是测到的才算
+  uint32_t measured, unclear;                                     // 测到了生效时刻的帧数；显示过但说不清是哪一次刷新的帧数
+  uint32_t late;                                                  // 测到的帧里，过了不止一次刷新才生效的
+  uint32_t submittedAt, pendingAt, shownAt;
   bool open, any;
 
-  void submitted(uint32_t frame) { submittedAt = frame; open = true; }
-  // 已经生效。frame 是生效后第一次看到的帧号
+  // frame 要在写寄存器之前读
+  void submitted(uint32_t frame) { submittedAt = pendingAt = frame; open = true; }
+  // 看过了，还没有生效。frame 要在看之前读
+  void waiting(uint32_t frame) { pendingAt = frame; }
+  // 已经生效。frame 要在看之后读
   void shown(uint32_t frame) {
     if (!open) return;
     open = false;
-    flips++;
+    if (frame - pendingAt != 1) { unclear++; any = false; return; }
+    measured++;
     if (frame - submittedAt > 1) late++;
     if (any) {
       const uint32_t gap = frame - shownAt;
-      gaps[!gap ? 0 : gap <= 4 ? gap - 1 : gap <= 12 ? 4 : 5]++;
+      gaps[gap <= 4 ? gap - 1 : gap <= 12 ? 4 : 5]++;
     }
     any = true;
     shownAt = frame;

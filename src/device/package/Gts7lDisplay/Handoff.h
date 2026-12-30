@@ -13,7 +13,7 @@ struct Screen {
   uint64_t scanning;                                // 硬件确认过的、屏幕正在读的画面
   Frame submitted;                                  // 已经写进寄存器，还没有生效
   Frame queued;                                     // 等 submitted 生效以后再提交，只留最新的一帧
-  uint32_t replaced;                                // 排队时被更新的画面替换、没有上过屏幕的帧数
+  uint32_t waited, replaced;                        // 排过队的帧数；其中被更新的画面替换、没有上过屏幕的帧数
 
   uint64_t newest() const { return queued.at ? queued.at : submitted.at ? submitted.at : scanning; }
   // 屏幕正在读，或者随时会开始读
@@ -22,6 +22,7 @@ struct Screen {
   // 要求显示一帧。返回 true 时由调用者写寄存器，false 表示排队
   bool show(Frame frame) {
     if (submitted.at) {
+      waited++;
       if (queued.at) replaced++;
       queued = frame;
       return false;

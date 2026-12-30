@@ -78,7 +78,7 @@ void flips() {
   s.scanning = first;
   expect(s.spare(first, second) == 1 && s.newest() == first, "开始时第一块在屏幕上");
   expect(s.show({second, 6400}) && s.used(first) && s.used(second) && s.spare(first, second) < 0, "生效之前两块都在用");
-  expect(!s.show({0x40000000, 6400}) && !s.show({0x42000000, 6400}) && s.replaced == 1, "没有生效就排队，只留最新的");
+  expect(!s.show({0x40000000, 6400}) && !s.show({0x42000000, 6400}) && s.waited == 2 && s.replaced == 1, "没有生效就排队，只留最新的");
   expect(s.used(first) && s.used(second) && s.used(0x42000000) && !s.used(0x40000000) && s.newest() == 0x42000000, "可能在屏幕上的都记着");
   handoff::Frame next = s.latched();
   expect(next.at == 0x42000000 && next.row == 6400 && s.scanning == second && !s.used(first) && s.spare(first, second) == 0, "生效以后接着提交排队的");
