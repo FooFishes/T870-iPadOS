@@ -8,7 +8,7 @@
 // 它先让健康日志停下，再让闪存不再接受请求、做完已经接受的、写回设备缓存，然后才切断电源。
 //
 // 计时从系统宣布关机（kern.willshutdown）开始。过了期限而且没有进展时，由计时线程收尾。
-// 正在卸载的卷不能再同步（vfs_busy 直接返回），所以不能等到期限才写，一开始就写，之后每 5 秒写一次。
+// 正在卸载的卷不能再同步（vfs_busy 直接返回），所以不能等到期限才写，一开始就写，之后每 5 秒写一次，到期限为止。
 //
 // 启动参数
 //   gts7l-shutdown=<秒>     期限。默认 0：不设期限，也不同步，只记录时间
@@ -65,10 +65,11 @@ void holdFile ()
   LOG ("test, keeping a file open so that the data volume cannot be unmounted");
 }
 
-// 单独的线程：同步停住时，计时不受影响
-void keepSyncing (void *, wait_result_t)
+// 单独的线程：同步停住时，计时不受影响。到期限为止：之后要看系统自己还有没有进展，这里的写入不能算
+void keepSyncing (void *limit, wait_result_t)
 {
-  while (!__atomic_load_n (&finishing, __ATOMIC_SEQ_CST)) {
+  const uint64_t  end = began + reinterpret_cast<uintptr_t> (limit) * 1000;
+  while (!__atomic_load_n (&finishing, __ATOMIC_SEQ_CST) && milliseconds () < end) {
     sync_internal ();
     IOSleep (5000);
   }
@@ -97,7 +98,7 @@ void watch (void *, wait_result_t)
   LOG ("shutdown began at %llu ms, limit %u s", began, limit);
   shutdown_watch_begin (&timer, began, limit * 1000, commands + stages);
   thread_t  thread;
-  if (limit && kernel_thread_start (keepSyncing, nullptr, &thread) == KERN_SUCCESS) { thread_deallocate (thread); }
+  if (limit && kernel_thread_start (keepSyncing, reinterpret_cast<void *> (static_cast<uintptr_t> (limit)), &thread) == KERN_SUCCESS) { thread_deallocate (thread); }
 
   for (unsigned round = 0;; round++) {
     const uint64_t  now = milliseconds ();
