@@ -253,6 +253,15 @@ def redirect_calls(ufs, path, absent, guard):
     return changed
 
 
+def completes_in_call(text):
+    """组件收下 GPU 复制完的一帧时，是不是先通知结果再返回，而且就在这次调用里。Scanout.cpp 的 finishSwap 靠这个顺序判断有没有收下。
+    只比较去掉空白以后的原文：组件改了这几句，就要重新看一遍它的顺序。"""
+    start = text.find('IOReturn NativeGOPPresenter::completeSwap(')
+    body = ''.join(text[start:text.find('\n}', start) + 2].split())
+    return (start >= 0 and body.endswith('native_legacy_gpu_complete(done.display,status);returnkIOReturnSuccess;}')
+            and body.count('returnkIOReturnSuccess;') == 1 and ''.join(text.split()).count('returnp->completeSwap(q.sequence,(int)q.status);') == 1)
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     platform, ufs = load('build-gts7l-platform.py'), load('build-gts7l-ufs.py')
@@ -276,6 +285,7 @@ def main():
     # 组件按 DPU 9.2 的位置提交换画面、查询是否生效（CTL 0 在 0x15000）。本机是 DPU 6.0，CTL 0 在 0x1000，按原来的地址读会引起总线错误
     text = original.read_text(encoding='utf-8')
     expect(text.count(',kCtlFlush=0x15018,') == 1, '显示组件里 CTL 寄存器的位置')
+    expect(completes_in_call(presenter.read_text(encoding='utf-8')), 'NativeGOPPresenter.cpp 通知 GPU 复制结果的顺序，见 Scanout.cpp 的 finishSwap')
     component = OUT / original.name
     component.write_text(text.replace(',kCtlFlush=0x15018,', ',kCtlFlush=0x1018,'), encoding='utf-8')
     objects = [compile_object(path) for path in (component, presenter, PACKAGE / 'Gts7lDisplay.cpp', PACKAGE / 'Backlight.cpp',

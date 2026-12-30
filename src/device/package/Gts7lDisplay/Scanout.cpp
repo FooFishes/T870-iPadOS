@@ -521,7 +521,9 @@ static IOReturn finishSwap(task_t task, const void *in) {
   const bool current = turn.finish(ticket);
   IOLockUnlock(lock);
   if (!current) __atomic_fetch_add(&outdated, 1, __ATOMIC_RELAXED);
-  // 组件收下以后会调用 gts7l_gpu_copy_complete，画面在那里换过去
+  // 组件收下以后会调用 gts7l_gpu_copy_complete，画面在那里换过去。这个调用一定在下面这句返回之前、在同一个线程里发生：
+  // NativeGOPPresenter.cpp 的 handoffCall 直接调用 completeSwap，后者放开锁以后自己调用它，然后才返回成功，中间没有队列和定时器。
+  // 所以返回以后画面还没有换，就是没有收下。组件改成先返回再通知时这里就不对了，build-gts7l-display.py 会检查并停下
   const IOReturn status = component_gop_handoff_call(NGP_METHOD_COMPLETE_SWAP, task, &done, sizeof(done), nullptr, 0);
   IOLockLock(lock);
   if (turn.refused(ticket)) __atomic_fetch_add(&refused, 1, __ATOMIC_RELAXED);
