@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""取回平板自己截的图（Gts7lDisplay/Screenshot.cpp），存成 PNG，以及状态记录 gts7l-health.txt（Gts7lPower）和重启前的最后记录 gts7l-last.txt（Gts7lPlatform/LastLog.cpp）。平板要在 TWRP 里，只读 ipados-data。
+"""取回平板自己截的图（Gts7lDisplay/Screenshot.cpp），存成 PNG，以及状态记录 gts7l-health.txt（Gts7lPower）和重启前的最后记录 gts7l-last.txt（Gts7lPlatform/LastLog.cpp）。
+系统写的崩溃报告（*.ips）也一起取回，最多最新的 40 份。平板要在 TWRP 里，只读 ipados-data。
 
   shots.py extract 镜像 输出目录   从日志已经取回、拼成的稀疏镜像里读出截图。不在取回范围内的，输出一行：名称 大小 起始块 块数 [起始块 块数…]
   shots.py fetch 清单 输出目录      按上面的输出从平板读出其余的，核对校验值，再转成 PNG
@@ -16,6 +17,17 @@ HERE = pathlib.Path(__file__).resolve().parent
 DEVICE = '/dev/block/sda39'
 BLOCK = 4096
 WANTED = ('gts7l-shot-', 'gts7l-health', 'gts7l-last')
+REPORTS = ('mobile/Library/Logs/CrashReporter', 'root/Library/Logs/CrashReporter')
+
+
+def reports(volume, apfs):
+    found = []
+    for path in REPORTS:
+        number = apfs.ROOT_DIR
+        for part in path.split('/'):
+            number = dict(volume.children(number)).get(part) if number else None
+        found += [item for item in (volume.children(number) if number else ()) if item[0].endswith('.ips')]
+    return sorted(found, key=lambda item: item[1])[-40:]
 
 
 def extract(image, folder):
@@ -23,9 +35,8 @@ def extract(image, folder):
     import apfs
     volume, folder = apfs.Volume(image), pathlib.Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    for name, number in sorted(volume.children(apfs.ROOT_DIR)):
-        if not name.startswith(WANTED):
-            continue
+    wanted = [item for item in sorted(volume.children(apfs.ROOT_DIR)) if item[0].startswith(WANTED)]
+    for name, number in wanted + reports(volume, apfs):
         info, extents = volume.inode(number), []
         for _, value in volume.records(info['private'], apfs.EXTENT):
             length, block = struct.unpack_from('<QQ', value)
@@ -34,11 +45,11 @@ def extract(image, folder):
         if all(any(volume.read(block + i)) for block, count in zip(extents[::2], extents[1::2]) for i in (0, count - 2 if count > 2 else 0)):
             save(folder, name, volume.content(info))
         else:
-            print(name, info['size'], *extents)
+            print(name.replace(' ', '_'), info['size'], *extents)
 
 
 def save(folder, name, data):
-    if name.endswith('.txt'):
+    if name.endswith(('.txt', '.ips')):
         (folder / name).write_bytes(data)
         return
     try:
@@ -74,7 +85,7 @@ def pad(*arguments, **options):
 def fetch(listing, folder):
     folder = pathlib.Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    files = [(p[0], int(p[1]), list(map(int, p[2:]))) for p in (line.split() for line in open(listing, encoding='utf-8')) if len(p) > 3 and p[0].startswith(WANTED)]
+    files = [(p[0], int(p[1]), list(map(int, p[2:]))) for p in (line.split() for line in open(listing, encoding='utf-8')) if len(p) > 3 and (p[0].startswith(WANTED) or p[0].endswith('.ips'))]
     if not files:
         sys.exit('清单里没有截图')
     reads = '; '.join(f'dd if={DEVICE} bs={BLOCK} skip={block} count={count} 2>/dev/null' for _, _, e in files for block, count in zip(e[::2], e[1::2]))
