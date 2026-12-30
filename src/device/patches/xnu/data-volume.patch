@@ -1,12 +1,17 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8048,6 +8048,88 @@
+@@ -8048,6 +8048,100 @@
  }
  #endif
  
 +/* Shows the entries of the directory source next to those of the directory point (merge), or in their place. Neither
-+ * volume changes, and code in source still has to be in a trust cache. */
++ * volume changes, and code in source still has to be in a trust cache.
++ * iPadOS records apps by volume, and at the next start drops the ones whose volume is a different one. It also takes an
++ * app for incomplete when the volume cannot find files by number, which a bindfs mount says of itself. When source is on
++ * a read-only volume, the files keep their numbers there, so the mount gives the number of that volume as its own.
++ * It keeps its own mount point, which realpath() puts in front of the names inside.
++ * That volume is not the one of rootvnode: the root is a union, with SystemOS above the system volume. */
 +static void
 +gts7l_show(proc_t p, user_addr_t scratch, bool merge, const char *what, const char *source, const char *point)
 +{
@@ -19,6 +24,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		printf("gts7l: no %s (%d)\n", what, error);
 +		return;
 +	}
++	mount_t volume = (vfs_flags(vnode_mount(found)) & MNT_RDONLY) ? vnode_mount(found) : NULL;
 +	vnode_put(found);
 +	struct mount_args request = { .type = scratch, .path = scratch + 0x20, .flags = MNT_RDONLY | (merge ? MNT_UNION : 0), .data = scratch + 0x100 };
 +	if ((error = copyout("bindfs", request.type, sizeof("bindfs"))) == 0 &&
@@ -27,6 +33,12 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		native_bindfs_boot_mount = 1;
 +		error = mount(p, &request, &result);
 +		native_bindfs_boot_mount = 0;
++	}
++	if (!error && volume && (error = vnode_lookup(point, 0, &found, vfs_context_current())) == 0) {
++		struct vfsstatfs *shown = vfs_statfs(vnode_mount(found)), *own = vfs_statfs(volume);
++		printf("gts7l: %s: volume %x becomes %x, %s\n", what, shown->f_fsid.val[0], own->f_fsid.val[0], own->f_mntonname);
++		shown->f_fsid = own->f_fsid;
++		vnode_put(found);
 +	}
 +	printf("gts7l: %s in %s: %s (%d)\n", what, point, error ? "failed" : "shown", error);
 +}
@@ -90,7 +102,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static int
  load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
  {
-@@ -8191,5 +8273,17 @@
+@@ -8191,5 +8285,17 @@
  	boot_progress_stage("SystemOS mount returned");
  	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
  #endif
