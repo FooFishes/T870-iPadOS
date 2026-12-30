@@ -176,8 +176,7 @@ void deliver(const struct nvt_contact *contacts, int count) {
   uint8_t report[TOUCH_REPORT_SIZE];
   if (!touch_encode(&tracker, contacts, count, report)) return;
   screen->send(report, sizeof(report));
-  if (worthLogging(++reports))
-    LOG("report %llu: %d fingers, first at %u,%u", reports, count, count ? contacts[0].x : 0, count ? contacts[0].y : 0);
+  if (worthLogging(++reports)) LOG("report %llu: %d fingers", reports, count);   // 不记位置，屏幕键盘上的位置就是输入的内容
 }
 
 void slide(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ms) {
