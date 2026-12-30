@@ -70,6 +70,26 @@ struct charger_state {
 };
 void charger_decode(const uint8_t chip[CHARGER_COUNT], const uint8_t port[PORT_COUNT], struct charger_state *state);
 
+// 应当怎样充电。限制都取自三星设备树里这块电池的数据：
+//   - 0 到 50 摄氏度之间才充电，停下以后回到 2 到 48 度才继续；
+//   - 5 度以下最多 750 mA，15 度以下 1850 mA，42 度以上 2750 mA，这几种情况都只充到 4150 mV；其余时候 3150 mA；
+//   - 满 300、400、700、1000 次循环以后，截止电压从 4380 mV 逐级降低；
+//   - 芯片报告充满就停，低于 98% 再继续：芯片自己的重新充电关着，也不必一直顶在最高电压；
+//   - 输入电流不超过接口另一端声明的，没有接电源时先放回 500 mA，下一个电源可能给不了那么多。
+struct charge_plan {
+  int band;                    // 温度在哪一段，0 和 5 不充电，3 是正常。开始时是 3
+  bool on, full;
+  int input, charge, cutoff;
+};
+enum { CHARGE_NORMAL = 3, CHARGE_AGAIN = 98 };
+void charge_update(struct charge_plan *plan, const struct charger_state *charger, const struct battery_state *battery);
+
+// 为此要写的寄存器，按顺序写，已经相同的不写，最多 CHARGE_WRITES 个。芯片的看门狗总是打开，最后一个总是给它清零：
+// 这里一旦不再读电池、不再写，芯片 80 秒后自己停止充电。正在给别的设备供电，或者用途不明时返回 0，什么都不要写
+enum { CHARGE_WRITES = 6 };
+struct charge_write { uint8_t at, mask, value; };
+unsigned charge_writes(const struct charge_plan *plan, const uint8_t chip[CHARGER_COUNT], struct charge_write writes[CHARGE_WRITES]);
+
 // ---- 按键 ----
 
 // 按键去抖：连续两次读到相同的值才算数。有变化时返回 true，*stable 是新的状态
