@@ -3,13 +3,14 @@
 # 送到 MacBook 的临时目录里编译，结束或中断时删除，前后核对没有残留。在 Windows 的 Git Bash 里运行：
 #   build-installer.sh            编译，结果（Installer.app，临时签名）存到 WSL 的 ~/unixnu/apps/out
 #   build-installer.sh check      查看 MacBook 上有没有本脚本的临时目录
-# 环境变量：PAD_SSH 为 MacBook 的 SSH 主机名；OUT 为 WSL 里的结果目录。
+# 环境变量：PAD_SSH 为 MacBook 的 SSH 主机名；WORK 为 WSL 里的工作目录（默认 ~/unixnu），OUT 是其中的结果目录。
 # 说明：这是用户空间程序，由协调者在 MacBook 上构建；此处（WSL/cctools）没有 iPhoneOS SDK，不能编译。
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 export MSYS_NO_PATHCONV=1
 MAC=${PAD_SSH:-t870-mac}
-OUT=${OUT:-\$HOME/unixnu/apps/out}
+WORK=${WORK:-\$HOME/unixnu}
+OUT=${OUT:-$WORK/apps/out}
 linux() { wsl -d Ubuntu-26.04 -- bash -c "$1"; }
 mac() { ssh -o BatchMode=yes "$MAC" "$1"; }
 

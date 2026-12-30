@@ -5,12 +5,13 @@
 #   prepare.sh bridge    编译 Rust 桥接库
 #   prepare.sh input     把 MacBook 需要的文件写到标准输出（tar.gz）
 #   prepare.sh output    从标准输入收取编译好的插件并核对签名
-# 环境变量：METAL 是工作目录，CORE 是 UniXNU 目录（只读取，不修改）
+# 环境变量：WORK 是工作目录（默认 ~/unixnu），METAL 是其中编译插件的目录，CORE 是 UniXNU 目录（只读取，不修改）
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-METAL=${METAL:-$HOME/unixnu/metal}
-CORE=${CORE:-$HOME/unixnu/UniXNU}
+WORK=${WORK:-$HOME/unixnu}
+METAL=${METAL:-$WORK/metal}
+CORE=${CORE:-$WORK/UniXNU}
 TREE=$METAL/tree          # 上游脚本认定的根目录：只放编译插件要用的那部分 UniXNU
 DL=$METAL/dl
 M2V=$TREE/.cache/gpu-reference/metal2vulkan

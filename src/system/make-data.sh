@@ -2,17 +2,18 @@
 # 制作 iPadOS 数据卷的起始镜像。在 Windows 的 Git Bash 里运行。
 #   make-data.sh [大小]      例如 100g，默认 100g；镜像是稀疏文件，实际只占几 MB
 # 格式化 APFS 需要 macOS，由 MacBook 完成：只用一个临时目录，结束或中断时卸载并删除，结果直接经 SSH 传回。
-# 环境变量：PAD_SSH 为 MacBook 的 SSH 主机名，DATA 为 WSL 里的工作目录，
-#           PLUGIN 为 src/metal/build-plugin.sh 编译的 Metal 插件，存在时放进数据卷
+# 环境变量：PAD_SSH 为 MacBook 的 SSH 主机名，WORK 为 WSL 里的工作目录（默认 ~/unixnu），DATA 是其中存放数据卷的目录，
+#           PLUGIN 为 src/metal/build-plugin.sh 编译的 Metal 插件，会放进数据卷；确实不要时写 PLUGIN=none
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 export MSYS_NO_PATHCONV=1
 
 SIZE=${1:-100g}
 MAC=${PAD_SSH:-t870-mac}
-DATA=${DATA:-\$HOME/unixnu/data}
-SYSTEM=${SYSTEM:-\$HOME/unixnu/boot/system.img}
-PLUGIN=${PLUGIN:-\$HOME/unixnu/metal/out/NativeAdrenoMetal.bundle}
+WORK=${WORK:-\$HOME/unixnu}
+DATA=${DATA:-$WORK/data}
+SYSTEM=${SYSTEM:-$WORK/boot/system.img}
+PLUGIN=${PLUGIN:-$WORK/metal/out/NativeAdrenoMetal.bundle}
 [[ $SIZE =~ ^[0-9]+g$ ]] || { echo "大小的写法是 100g"; exit 2; }
 linux() { wsl -d Ubuntu-26.04 -- bash -c "$1"; }
 

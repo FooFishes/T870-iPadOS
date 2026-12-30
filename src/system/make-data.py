@@ -3,7 +3,7 @@
 
   make-data.py pack 系统盘镜像 输出.tar [插件] [--ipa 应用.ipa …]
                                               从系统卷取出 /private/var，加上首次启动需要的目录和设置；
-                                              给出的 Metal 插件（src/metal）存在时一起放入；
+                                              给出的 Metal 插件（src/metal）一起放入，不存在就停下；不要插件时写 none；
                                               每个 --ipa 校验后放进数据卷，并在输出目录生成 apps.trustcache
   make-data.py finish 输出.tar 数据卷镜像     写入所有者、权限和固定的卷 UUID，再逐项核对内容
 
@@ -90,6 +90,15 @@ def plugin_items(bundle):
         yield entry(name, 0o755) if path.is_dir() else entry(name, 0o755 if path.name in PROGRAMS else 0o644, path.read_bytes())
 
 
+def plugin_at(path):
+    """要放入的插件。没给或者写 none 时没有；给了却不存在是错误：数据卷里没有插件时系统照样启动，只是没有 Metal，很难看出来。"""
+    if path in (None, 'none'):
+        return None
+    if not Path(path).is_dir():
+        sys.exit(f'没有 Metal 插件 {path}。确实不要时写 none')
+    return Path(path)
+
+
 def app_items(ipas, items, out_dir):
     """把每个 .ipa 校验后放进数据卷：应用包放 containers/Bundle/Application/<UUID>/，
     原始 .ipa 放 mobile/Media/Install/（供设备上的安装器登记）。另把这些应用的 CDHash
@@ -134,6 +143,7 @@ def app_items(ipas, items, out_dir):
 
 
 def pack(image, output, plugin=None, ipas=()):
+    plugin = plugin_at(plugin)
     with tempfile.TemporaryDirectory() as work:
         source = Path(work) / 'var.tar'
         subprocess.run([sys.executable, HERE / 'apfs.py', '--at', str(SYSTEM_AT), image, '/private/var', source],
@@ -161,9 +171,9 @@ def pack(image, output, plugin=None, ipas=()):
         item = tarfile.TarInfo(f'./{path}')
         item.mode, item.size = 0o644, len(data)
         items[item.name] = (item, data)
-    if plugin and Path(plugin).is_dir():
-        items.update(plugin_items(Path(plugin)))
-        print('包含 Metal 插件')
+    if plugin:
+        items.update(plugin_items(plugin))
+    print('包含 Metal 插件' if plugin else '没有 Metal 插件')
     if ipas:
         app_items(ipas, items, Path(output).resolve().parent)
     with tarfile.open(output, 'w', format=tarfile.PAX_FORMAT) as out:
