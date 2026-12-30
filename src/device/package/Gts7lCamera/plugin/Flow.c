@@ -30,10 +30,12 @@ bool photo_expired(struct photos *p, uint32_t *number, uint64_t now) {
   return true;
 }
 
-bool photo_take(struct photos *p, struct photo *taken) {
-  if (!p->open || p->busy || !p->waiting) return false;
+enum photo_next photo_take(struct photos *p, struct photo *taken, uint64_t now) {
+  if (!p->open || p->busy || !p->waiting) return PHOTO_NONE;
   *taken = first(p);
-  return p->busy = true;
+  if (now >= taken->deadline) return PHOTO_LATE;
+  p->busy = true;
+  return PHOTO_TAKEN;
 }
 
 enum photo_step photo_tried(struct photos *p, const struct photo *taken, uint64_t now, bool delivered) {

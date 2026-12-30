@@ -32,35 +32,54 @@ static enum photo_step finish(struct photos *p, const struct photo *taken, uint6
   if (step != PHOTO_AGAIN) settle(taken->number, now, step == PHOTO_DONE);
   return step;
 }
+// 过期的逐个算失败，直到取出一个可以交付的。交付的都没有过期
+static bool take(struct photos *p, struct photo *taken, uint64_t now) {
+  for (;;) {
+    const enum photo_next next = photo_take(p, taken, now);
+    if (next != PHOTO_LATE) { CHECK(next == PHOTO_NONE || now < taken->deadline, "an old photo"); return next == PHOTO_TAKEN; }
+    CHECK(now >= taken->deadline, "not late");
+    settle(taken->number, taken->deadline, false);
+  }
+}
 static void all_settled(void) { for (uint32_t i = 1; i <= pressed; i++) CHECK(press[i].result, "photo %u has no result", i); }
 
 static void photos(void) {
   struct photos p = {0};
   struct photo taken, second_one;
-  CHECK(!want(&p, 0) && !photo_take(&p, &taken), "no capture");
+  CHECK(!want(&p, 0) && !take(&p, &taken, 0), "no capture");
   photos_open(&p);
-  CHECK(!photo_take(&p, &taken), "nothing wanted");
+  CHECK(!take(&p, &taken, 0), "nothing wanted");
   // 一次快门，第一次交付失败，第二次成功：只有一张
-  CHECK(want(&p, 0) && photo_take(&p, &taken) && finish(&p, &taken, 33 * ms, false) == PHOTO_AGAIN, " ");
-  CHECK(photo_take(&p, &taken) && finish(&p, &taken, 66 * ms, true) == PHOTO_DONE && !photo_take(&p, &taken), " ");
+  CHECK(want(&p, 0) && take(&p, &taken, 0) && finish(&p, &taken, 33 * ms, false) == PHOTO_AGAIN, " ");
+  CHECK(take(&p, &taken, 66 * ms) && finish(&p, &taken, 66 * ms, true) == PHOTO_DONE && !take(&p, &taken, 66 * ms), " ");
+  // 报告里的情况：离期限 1 纳秒时查过一次，转换画面又用了 300 毫秒。取的时候已经过期，不能交付。后按的那个还可以
+  const uint64_t limit = PHOTO_PATIENCE_MS * ms;
+  CHECK(want(&p, 0) && want(&p, 0) && want(&p, second), " ");
+  expire(&p, limit - 1);
+  CHECK(p.waiting == 3 && take(&p, &taken, limit - 1) && finish(&p, &taken, limit - 1, true) == PHOTO_DONE, "just in time");
+  CHECK(photo_take(&p, &taken, limit + 300 * ms) == PHOTO_LATE && !p.busy && p.waiting == 1, "late");
+  settle(taken.number, limit, false);
+  CHECK(photo_take(&p, &taken, limit + 300 * ms) == PHOTO_TAKEN && finish(&p, &taken, limit + 300 * ms, true) == PHOTO_DONE && !p.waiting, "the next one");
+  CHECK(want(&p, 0) && photo_take(&p, &taken, limit) == PHOTO_LATE && photo_take(&p, &second_one, limit) == PHOTO_NONE, "exactly at the limit");
+  settle(taken.number, limit, false);
   // 报告里的情况：同时按下三次，输出一直没有准备好。三个都在 2 秒时失败，不是 2、4、6 秒
   uint64_t now = second;
   for (int i = 0; i < 3; i++) want(&p, now);
-  for (; now < 4 * second; now += 33 * ms) { expire(&p, now); if (photo_take(&p, &taken)) finish(&p, &taken, now, false); }
+  for (; now < 4 * second; now += 33 * ms) { expire(&p, now); if (take(&p, &taken, now)) finish(&p, &taken, now, false); }
   all_settled();
   // 排满之后马上得到失败，前面的不受影响。取走的一个也占着位置，因为它可能要放回来
   for (int i = 0; i < PHOTO_QUEUE; i++) CHECK(want(&p, now), "place %d", i);
-  CHECK(photo_take(&p, &taken) && !photo_take(&p, &second_one) && !want(&p, now) && finish(&p, &taken, now, false) == PHOTO_AGAIN && !want(&p, now), "full");
-  for (int i = 0; i < PHOTO_QUEUE; i++) CHECK(photo_take(&p, &second_one) && second_one.number == taken.number + (uint32_t)i && finish(&p, &second_one, now, true) == PHOTO_DONE, "order");
+  CHECK(take(&p, &taken, now) && !take(&p, &second_one, now) && !want(&p, now) && finish(&p, &taken, now, false) == PHOTO_AGAIN && !want(&p, now), "full");
+  for (int i = 0; i < PHOTO_QUEUE; i++) CHECK(take(&p, &second_one, now) && second_one.number == taken.number + (uint32_t)i && finish(&p, &second_one, now, true) == PHOTO_DONE, "order");
   // 交付时采集停止、又重新开始，新的一次里也按了快门：取走的不能动新的，也不能放回去
   for (int delivered = 0; delivered < 2; delivered++) {
-    CHECK(want(&p, now) && want(&p, now) && photo_take(&p, &taken), " ");
+    CHECK(want(&p, now) && want(&p, now) && take(&p, &taken, now), " ");
     photos_close(&p);
     CHECK(!want(&p, now), "closed");
     expire(&p, now);
     photos_open(&p);
-    CHECK(want(&p, now) && photo_take(&p, &second_one), "the new capture has its own");
-    CHECK(finish(&p, &taken, now, delivered) == (delivered ? PHOTO_DONE : PHOTO_FAILED) && !photo_take(&p, &taken), " ");
+    CHECK(want(&p, now) && take(&p, &second_one, now), "the new capture has its own");
+    CHECK(finish(&p, &taken, now, delivered) == (delivered ? PHOTO_DONE : PHOTO_FAILED) && !take(&p, &taken, now), " ");
     CHECK(finish(&p, &second_one, now, true) == PHOTO_DONE && !p.waiting && !p.busy, " ");
   }
   all_settled();
@@ -75,7 +94,8 @@ static void photos(void) {
       now += 33 * ms;
       if (!(rand() % 10)) want(&p, now);
       expire(&p, now);
-      if (!photo_take(&p, &taken)) continue;
+      if (!(rand() % 4)) now += (uint64_t)(rand() % 300) * ms;                   // 转换用了多久
+      if (!take(&p, &taken, now)) continue;
       for (int more = slow ? rand() % slow : 0; more; more--) want(&p, now);
       if (!(rand() % 50)) { photos_close(&p); expire(&p, now); if (rand() % 2) want(&p, now); photos_open(&p); }
       finish(&p, &taken, now, rand() % 100 >= bad);

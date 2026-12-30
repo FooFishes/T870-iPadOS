@@ -17,7 +17,8 @@ typedef void (^handler)(CVPixelBufferRef, CMTime);
 static unsigned frames, stills;
 static uint64_t last_at;
 static CMBaseObjectRef stream, stop_inside, restart_inside;
-static void restart(void);
+static int late_inside;                                      // 2：这一张里按快门；1：下一张里耽搁到过了期限
+static void restart(void), press(void);
 static unsigned get(unsigned *n) { return __atomic_load_n(n, __ATOMIC_ACQUIRE); }
 static OSStatus start(void) { return ((const FigCaptureStreamClass *)CMBaseObjectGetVTable(stream)->derived)->start(stream); }
 static void set(const char *key, CFTypeRef value) {
@@ -48,6 +49,10 @@ static void prepare(void) {
     CMBaseObjectRef mine = __atomic_exchange_n(&stop_inside, NULL, __ATOMIC_ACQ_REL);
     if (mine) stream_stop(mine);
     if (__atomic_exchange_n(&restart_inside, NULL, __ATOMIC_ACQ_REL)) restart();
+    const int late = __atomic_load_n(&late_inside, __ATOMIC_ACQUIRE);
+    if (late) __atomic_store_n(&late_inside, late - 1, __ATOMIC_RELEASE);
+    if (late == 2) press();
+    if (late == 1) nap(2300);
   };
   handler still = ^(CVPixelBufferRef picture, CMTime at) { (void)picture; (void)at; __atomic_fetch_add(&stills, 1, __ATOMIC_ACQ_REL); };
   CFMutableDictionaryRef outputs = dictionary(), handlers = dictionary(), enabled = dictionary();
@@ -94,6 +99,21 @@ static void photos(void) {
   __atomic_store_n(&pool_fails, false, __ATOMIC_RELEASE);
   nap(50);
   CHECK(notices("photo") == 14 && get(&stills) == 4, "%u %u", notices("photo"), get(&stills));
+}
+
+// 快门在期限之内进了这一张画面，但是交付之前耽搁了很久：已经过期，只能算失败
+static void late(void) {
+  const unsigned given = get(&stills), failed = notices("photo");
+  CHECK(!start(), "");
+  more_frames(3);
+  __atomic_store_n(&late_inside, 2, __ATOMIC_RELEASE);
+  WAIT(get(&stills) + notices("photo") > given + failed, 5000);
+  nap(100);
+  CHECK(get(&stills) == given && notices("photo") == failed + 1, "%u delivered, %u failed", get(&stills) - given, notices("photo") - failed);
+  press();                                                   // 之后的不受影响
+  WAIT(get(&stills) > given, 1000);
+  CHECK(get(&stills) == given + 1 && notices("photo") == failed + 1, "");
+  stream_stop(stream);
 }
 
 // 在交出画面的线程上停止、重新开始，等新的一次已经交出十张才返回。旧的那次的结论里只能有自己的数
@@ -276,6 +296,7 @@ int main(void) {
   CHECK(!stream_create(0, &stream), "");
   prepare();
   photos();
+  late();
   counting();
   rates();
   losing();

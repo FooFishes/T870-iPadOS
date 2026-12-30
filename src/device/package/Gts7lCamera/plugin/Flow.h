@@ -12,8 +12,10 @@ void photos_open(struct photos *p);
 void photos_close(struct photos *p);                                     // 采集结束。还在排队的都由 photo_expired 逐个给出
 bool photo_wanted(struct photos *p, uint64_t now, uint32_t *number);     // number 只用于日志。返回假：没有在采集或者排满了，调用者马上报告失败
 bool photo_expired(struct photos *p, uint32_t *number, uint64_t now);    // 反复调用直到返回假，每次给出一个等不到照片的请求
-// 交付时要放开锁，这期间采集可能停止、又重新开始。取出来的请求只由取的人了结：photo_take 之后必须调用 photo_tried
-bool photo_take(struct photos *p, struct photo *taken);                  // 返回假：没有请求在等
+// 取出等得最久的一个。转换画面、交出视频都要时间，所以在取的时候再看一次期限：过了的也取出来，但不能交付，由调用者报告失败，然后再取。
+// 交付时要放开锁，这期间采集可能停止、又重新开始。取出来的请求只由取的人了结：得到 PHOTO_TAKEN 之后必须调用 photo_tried
+enum photo_next { PHOTO_NONE, PHOTO_TAKEN, PHOTO_LATE };                 // 没有请求在等；可以交付；已经过期
+enum photo_next photo_take(struct photos *p, struct photo *taken, uint64_t now);
 enum photo_step { PHOTO_AGAIN, PHOTO_DONE, PHOTO_FAILED };
 enum photo_step photo_tried(struct photos *p, const struct photo *taken, uint64_t now, bool delivered);
 

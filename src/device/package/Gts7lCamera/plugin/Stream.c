@@ -426,6 +426,7 @@ static struct capture *prepare(CMBaseObjectRef object, struct stream *s) {
   return NULL;
 }
 
+static const char TOO_LATE[] = "no output in time";
 static void photo_failed(CMBaseObjectRef object, uint32_t photo, const char *why) {
   link_error("photo %u FAILED: %s", photo, why);
   notify(object, NOTICE_PHOTO_FAILED, photo);
@@ -436,10 +437,14 @@ static void photo_failed(CMBaseObjectRef object, uint32_t photo, const char *why
 static void serve_photo(struct capture *c, const struct camera_stream *shown, const struct picture *picture, CMTime when, CFDictionaryRef metadata) {
   struct stream *s = c->stream;
   struct photo taken;
-  pthread_mutex_lock(&s->lock);
-  const bool any = photo_take(&s->photos, &taken);
-  pthread_mutex_unlock(&s->lock);
-  if (!any) return;
+  for (;;) {
+    pthread_mutex_lock(&s->lock);
+    const enum photo_next next = photo_take(&s->photos, &taken, nanoseconds(mach_absolute_time()));
+    pthread_mutex_unlock(&s->lock);
+    if (next == PHOTO_NONE) return;
+    if (next == PHOTO_TAKEN) break;
+    photo_failed(c->object, taken.number, TOO_LATE);
+  }
   const bool given = deliver(c, STILL, shown, picture, when, metadata);
   pthread_mutex_lock(&s->lock);
   const enum photo_step step = photo_tried(&s->photos, &taken, nanoseconds(mach_absolute_time()), given);
@@ -499,7 +504,7 @@ static void *run(void *context) {
     const uint8_t *raw = error ? NULL : link_buffer(f.buffer);
     if (error && error != LINK_NOTHING_YET && !__atomic_load_n(&c->running, __ATOMIC_ACQUIRE)) break;      // 正常的停止
     if (feed_over(&last, nanoseconds(mach_absolute_time()), raw ? FEED_FRAME : error && error != LINK_NOTHING_YET ? FEED_BROKEN : FEED_NOTHING)) break;
-    expire_photos(s, c->object, "no output in time");
+    expire_photos(s, c->object, TOO_LATE);
     pthread_mutex_lock(&s->lock);
     const bool photo = s->photos.waiting;
     const uint32_t least = rate_of(&s->values, CFSTR("MinimumFrameRate")), most = rate_of(&s->values, CFSTR("MaximumFrameRate"));
