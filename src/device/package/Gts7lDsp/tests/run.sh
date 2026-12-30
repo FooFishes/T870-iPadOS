@@ -11,7 +11,8 @@ if [ -f "$FIRMWARE/adsp/adsp.mdt" ]; then REAL+=("$FIRMWARE/adsp/adsp.mdt" 0x2c0
 memory() { build memory dsp_memory_test.c ../DspImage.c ../SharedMemory.c ../Smp2p.c ../AopMail.c; "$OUT/memory" ${REAL[@]+"${REAL[@]}"}; }
 glink() { build glink dsp_glink_test.c ../Glink.c; "$OUT/glink"; }
 message() { build message dsp_message_test.c ../Qrtr.c ../SensorMessages.c; "$OUT/message"; }
-PARTS=(memory glink message)
+calls() { build calls dsp_calls_test.c ../FastRpc.c ../DspFiles.c ../RemoteCalls.c; "$OUT/calls"; }
+PARTS=(memory glink message calls)
 RESULT=0
 for part in "${PARTS[@]}"; do (set -e; "$part") || { echo "$part: FAILED"; RESULT=1; }; done
 exit $RESULT
