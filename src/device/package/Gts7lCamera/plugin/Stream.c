@@ -20,7 +20,6 @@ struct output {
   struct region crop;                 // 在 NATIVE_WIDTH × NATIVE_HEIGHT 里的范围
   CFTypeRef handlers;                 // {PixelBufferHandler: 块}
   bool enabled;
-  uint32_t sent, failed;
 };
 
 // 一次采集，从启动到停止。每次都是新的一份，所以迟到的停止和自己结束的线程都不会碰到下一次的东西
@@ -36,6 +35,7 @@ struct capture {
   struct develop develop;
   struct exposure exposure;
   uint32_t width, height;             // 转换之后的画面
+  uint32_t sent[OUTPUTS], failed[OUTPUTS];     // 每一路交出了几张，几次没有缓冲区
   uint16_t *scratch;
   uint8_t *luma, *chroma;
 };
@@ -206,7 +206,6 @@ static void configure(struct stream *s, int i, CFTypeRef value) {
     if (o->pool) CFRelease(o->pool);
     o->pool = own_pool(o->width, o->height, o->format);
   }
-  o->sent = o->failed = 0;
   link_log("output %d: %ux%u format %08x, crop %u %u %u %u, %s pool", i, o->width, o->height, o->format, o->crop.x, o->crop.y, o->crop.width, o->crop.height,
            pool ? "client's" : o->pool ? "own" : "no");
 }
@@ -344,7 +343,8 @@ static bool fill(CVPixelBufferRef buffer, const struct picture *from, struct reg
 }
 
 // 返回画面是否交了出去
-static bool deliver(struct stream *s, int i, const struct camera_stream *c, const struct picture *from, CMTime when, CFDictionaryRef metadata) {
+static bool deliver(struct capture *c, int i, const struct camera_stream *shown, const struct picture *from, CMTime when, CFDictionaryRef metadata) {
+  struct stream *s = c->stream;
   struct output *o = &s->outputs[i];
   pthread_mutex_lock(&s->lock);
   PixelBufferHandler handler = o->handlers ? (PixelBufferHandler)CFDictionaryGetValue(o->handlers, CFSTR("PixelBufferHandler")) : NULL;
@@ -356,7 +356,7 @@ static bool deliver(struct stream *s, int i, const struct camera_stream *c, cons
 
   CVPixelBufferRef buffer = NULL;
   const int error = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer);
-  const bool good = !error && buffer && fill(buffer, from, sensor_region(c, crop));
+  const bool good = !error && buffer && fill(buffer, from, sensor_region(shown, crop));
   if (good) {
     CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, 1);
     CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, 1);
@@ -365,9 +365,9 @@ static bool deliver(struct stream *s, int i, const struct camera_stream *c, cons
     put(own, CFSTR("TotalSensorCropRect"), rectangle(crop.x, crop.y, crop.width, crop.height));    // 每一路取的范围可以不同
     CVBufferSetAttachment(buffer, ATTACHMENT, own, 1);
     CFRelease(own);
-    if (!o->sent++) link_log("output %d: first frame, %zux%zu %08x", i, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), CVPixelBufferGetPixelFormatType(buffer));
+    if (!c->sent[i]++) link_log("output %d: first frame, %zux%zu %08x", i, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), CVPixelBufferGetPixelFormatType(buffer));
     handler(buffer, when);
-  } else if (!o->failed++) link_error("output %d: no buffer (%d)", i, error);
+  } else if (!c->failed[i]++) link_error("output %d: no buffer (%d)", i, error);
   if (buffer) CFRelease(buffer);
   CFRelease(pool);
   CFRelease(keep);
@@ -440,7 +440,7 @@ static void serve_photo(struct capture *c, const struct camera_stream *shown, co
   const bool any = photo_take(&s->photos, &taken);
   pthread_mutex_unlock(&s->lock);
   if (!any) return;
-  const bool given = deliver(s, STILL, shown, picture, when, metadata);
+  const bool given = deliver(c, STILL, shown, picture, when, metadata);
   pthread_mutex_lock(&s->lock);
   const enum photo_step step = photo_tried(&s->photos, &taken, nanoseconds(mach_absolute_time()), given);
   pthread_mutex_unlock(&s->lock);
@@ -470,10 +470,9 @@ static void close_photos(struct stream *s, CMBaseObjectRef object, const char *w
 static void show_frame(struct capture *c, uint32_t frames, const struct camera_frame *f, uint64_t spent, const struct develop_stats *stats, uint64_t period) {
   const struct brightness b = measure(c->luma, c->width, c->height);
   const struct exposure *e = &c->exposure;
-  const struct output *o = c->stream->outputs;
   link_log("frame %u (sequence %u, %u dropped): picture mean %u, %u to %u, %llu us to develop, luma %u, bright %u, exposure %u lines gain %u x %u, balance %u %u, "
            "every %llu us, sent %u %u %u, failed %u", frames, f->sequence, f->dropped, b.mean, b.least, b.most, microseconds(spent) / frames, stats->luma, stats->bright,
-           e->lines, e->gain, e->digital, e->balance.red, e->balance.blue, period / 1000, o[0].sent, o[1].sent, o[2].sent, o[0].failed + o[1].failed + o[2].failed);
+           e->lines, e->gain, e->digital, e->balance.red, e->balance.blue, period / 1000, c->sent[0], c->sent[1], c->sent[STILL], c->failed[0] + c->failed[1] + c->failed[STILL]);
 }
 
 static void *run(void *context) {
@@ -526,7 +525,7 @@ static void *run(void *context) {
     exposure_slowest(e, least);
     if (exposure_update(e, &stats)) link_exposure(c->number, e->lines, e->gain, rate);
     const CMTime when = CMClockMakeHostTimeFromSystemUnits(f.host_time);
-    for (int i = 0; video && i < STILL && __atomic_load_n(&c->running, __ATOMIC_ACQUIRE); i++) deliver(s, i, &shown, &picture, when, metadata);
+    for (int i = 0; video && i < STILL && __atomic_load_n(&c->running, __ATOMIC_ACQUIRE); i++) deliver(c, i, &shown, &picture, when, metadata);
     if (photo && !c->orphan) serve_photo(c, &shown, &picture, when, metadata);
     CFRelease(metadata);
     if (++frames == 1 || frames == 30 || !(frames % every)) show_frame(c, frames, &f, spent, &stats, meter.period);
@@ -545,8 +544,7 @@ static void *run(void *context) {
   }
   // 每次采集的结论。跳过是按系统要的帧率，不是出错；缺的画面分成来不及读的（内核里被新的盖掉）和镜头根本没有给的
   link_error("stream %u, capture %u: %u frames read, %u converted, %u skipped for the rate, %u missing (%u of them not read in time, %u at the very end), sent %u %u %u, failed %u",
-             s->index, c->turn, seen, frames, skipped, feed.missing, dropped, rhythm_tail(&feed), s->outputs[0].sent, s->outputs[1].sent, s->outputs[STILL].sent,
-             s->outputs[0].failed + s->outputs[1].failed + s->outputs[STILL].failed);
+             s->index, c->turn, seen, frames, skipped, feed.missing, dropped, rhythm_tail(&feed), c->sent[0], c->sent[1], c->sent[STILL], c->failed[0] + c->failed[1] + c->failed[STILL]);
   if (c->orphan) {
     CMBaseObjectRef object = c->object;
     release(c);
@@ -605,7 +603,6 @@ static OSStatus stream_start(CMBaseObjectRef object) {
   if (!error) {
     c->running = true;
     pthread_mutex_lock(&s->lock);
-    for (int i = 0; i < OUTPUTS; i++) s->outputs[i].sent = s->outputs[i].failed = 0;     // 每次采集各算各的
     photos_open(&s->photos);
     pthread_mutex_unlock(&s->lock);
     if ((error = pthread_create(&c->thread, NULL, run, c))) {

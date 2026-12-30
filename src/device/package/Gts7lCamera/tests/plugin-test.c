@@ -16,7 +16,8 @@ typedef void (^handler)(CVPixelBufferRef, CMTime);
 
 static unsigned frames, stills;
 static uint64_t last_at;
-static CMBaseObjectRef stream, stop_inside;
+static CMBaseObjectRef stream, stop_inside, restart_inside;
+static void restart(void);
 static unsigned get(unsigned *n) { return __atomic_load_n(n, __ATOMIC_ACQUIRE); }
 static OSStatus start(void) { return ((const FigCaptureStreamClass *)CMBaseObjectGetVTable(stream)->derived)->start(stream); }
 static void set(const char *key, CFTypeRef value) {
@@ -46,6 +47,7 @@ static void prepare(void) {
     __atomic_fetch_add(&frames, 1, __ATOMIC_ACQ_REL);
     CMBaseObjectRef mine = __atomic_exchange_n(&stop_inside, NULL, __ATOMIC_ACQ_REL);
     if (mine) stream_stop(mine);
+    if (__atomic_exchange_n(&restart_inside, NULL, __ATOMIC_ACQ_REL)) restart();
   };
   handler still = ^(CVPixelBufferRef picture, CMTime at) { (void)picture; (void)at; __atomic_fetch_add(&stills, 1, __ATOMIC_ACQ_REL); };
   CFMutableDictionaryRef outputs = dictionary(), handlers = dictionary(), enabled = dictionary();
@@ -92,6 +94,27 @@ static void photos(void) {
   __atomic_store_n(&pool_fails, false, __ATOMIC_RELEASE);
   nap(50);
   CHECK(notices("photo") == 14 && get(&stills) == 4, "%u %u", notices("photo"), get(&stills));
+}
+
+// 在交出画面的线程上停止、重新开始，等新的一次已经交出十张才返回。旧的那次的结论里只能有自己的数
+static void restart(void) { stream_stop(stream); CHECK(!start(), ""); more_frames(10); }
+static void conclusion(unsigned number, unsigned spare) {
+  char line[400] = "", mark[] = "sent ";
+  unsigned converted = 0, sent = 0;
+  WAIT(logged("frames read") >= number, 1000);
+  CHECK(logged("frames read") == number && last_line("frames read", line, sizeof(line)), "");
+  const char *a = strstr(line, "read, "), *b = strstr(line, mark);
+  CHECK(a && b && sscanf(a, "read, %u converted", &converted) == 1 && sscanf(b, "sent %u", &sent) == 1, "%s", line);
+  CHECK(converted >= 3 && sent <= converted && converted - sent <= spare, "%s", line);
+}
+static void counting(void) {
+  const unsigned before = logged("frames read");
+  CHECK(!start(), "");
+  more_frames(3);
+  __atomic_store_n(&restart_inside, stream, __ATOMIC_RELEASE);
+  conclusion(before + 1, 0);
+  stream_stop(stream);
+  conclusion(before + 2, 1);                                 // 最后一张转换完时可能已经要求停止，就不交了
 }
 
 static void rates(void) {
@@ -253,6 +276,7 @@ int main(void) {
   CHECK(!stream_create(0, &stream), "");
   prepare();
   photos();
+  counting();
   rates();
   losing();
   racing();
