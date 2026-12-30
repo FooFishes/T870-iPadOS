@@ -3,6 +3,8 @@
 #   build.sh setup   取上游源码，放好输入
 #   build.sh build   编译内核
 # 环境变量：WORK 工作目录，IPADOS 本仓库路径，JOBS 并行数
+#   WIRELESS=none                         不放无线驱动和固件，供测试其余部分；不写时缺少它们就停下
+#   GTS7L_DSP_FIRMWARE=slpi,adsp,files    放进协处理器的固件，日用镜像需要，见 src/device/scripts/build-gts7l-dsp.py
 set -euo pipefail
 
 WORK=${WORK:-$HOME/unixnu}
@@ -33,6 +35,10 @@ T
 }
 
 build() {
+  # 记下用什么源码编译，打包时核对。编译到一半改了源码、编译失败，都不会留下对得上的记录
+  local tool=$IPADOS/src/uefi/manifest.py source
+  source=$(python3 -B "$tool" sources "${UNIXNU_DEVICE:-$IPADOS/src/device}")
+  rm -f "$OUT/kernel/build.txt"
   cd "$CORE"
   # 对 UniXNU 编译脚本的修改，已经打过的跳过
   for p in "$IPADOS"/src/kernel/patches/*.patch; do
@@ -43,10 +49,11 @@ build() {
   mkdir -p "$OUT/tree/.cache/sources"
   cp --update=none "$IPADOS"/third-party/xnu-listings/xnu-*.json "$OUT/tree/.cache/sources/"
   ./unixnu build kernel -j "$JOBS"
+  python3 -B "$tool" record "$OUT/kernel/kernel.macho" "$source"
   sha256sum "$OUT/kernel/kernel.macho"
 }
 
 case ${1:-} in
   setup | build) "$1" ;;
-  *) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 2 ;;
+  *) sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac
