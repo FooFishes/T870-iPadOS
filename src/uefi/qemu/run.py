@@ -15,6 +15,7 @@ import collections
 import json
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -242,6 +243,7 @@ def main():
     p.add_argument("--seconds", type=int, default=40)
     p.add_argument("--kernel", type=Path)
     p.add_argument("--ufs", type=Path, action="append", default=[], help="作为 UFS 逻辑单元接入的磁盘镜像，可多次给出")
+    p.add_argument("--state", type=Path, help="以前一次运行留下的 lu0.qcow2：从那时的磁盘状态继续，省去十几分钟的首次开机准备。与 --overlay 一起用")
     p.add_argument("--overlay", action="store_true", help="第一个磁盘的写入放进 lu0.qcow2，不改动原镜像，结束后检查只写过 ipados-data")
     p.add_argument("--profile", action="store_true", help="每半秒记录一次各 CPU 的调用栈，写到 stacks.txt；需要 --kernel")
     p.add_argument("--shots", type=int, default=0, help="每隔这么多秒更新一次 console.log，并保存一张缩小的屏幕画面 shot-<秒>.png（画面没变时不保存）")
@@ -266,22 +268,26 @@ def main():
                     f"-DKERNEL={KERNEL:#x}", *(["-DUFS"] if a.ufs else []), f"-DDEVICE_TREE={device_tree:#x}", Path(__file__).with_name("abl.S"), "-o", out / "abl.elf"], check=True)
     print(f"设备树 {device_tree:#x}，ramdisk {initrd:#x}，{len(ramdisk)} 字节")
 
+    state = a.overlay and a.state
+    if state:
+        shutil.copyfile(state, out / "lu0.qcow2")
     sock = out / "qmp.sock"
     sock.unlink(missing_ok=True)
     load = lambda f, addr: ["-device", f"loader,file={out / f},addr={addr:#x},force-raw=on"]
-    # 逐条记录异常的日志每分钟约 100 MB，长时间运行时可以用环境变量 QEMU_LOG=guest_errors 关掉
+    # 逐条记录异常的日志每分钟约 100 MB，长时间运行时不记
     # 计时器的频率要与 SM8250 相同。QEMU 默认 62.5 MHz，系统里的时间会快 3.26 倍，电脑一忙，磁盘命令就超时，数据卷随之停用
     qemu = subprocess.Popen(["qemu-system-aarch64", "-M", "virt,gic-version=3,virtualization=on", "-cpu", "cortex-a76,cntfrq=19200000", "-smp", "8", "-m", "9G",
                              "-nic", "none", "-display", "none", "-serial", "none", "-monitor", "none", "-no-reboot", "-no-shutdown", "-qmp", f"unix:{sock},server=on,wait=off",
-                             "-d", os.environ.get("QEMU_LOG", "int,guest_errors,unimp"), "-D", str(out / "qemu.log"),
+                             "-d", "int,guest_errors,unimp" if a.seconds <= 300 else "guest_errors", "-D", str(out / "qemu.log"),
                              *load("kernel.bin", KERNEL), *load("abl.dtb", device_tree), *load("ramdisk.bin", initrd),
                              "-device", f"loader,file={out / 'abl.elf'},cpu-num=0",
                              *(["-device", "ufs,id=ufs0,serial=test,addr=5"] if a.ufs else []),
-                             *(x for i, disk in enumerate(a.ufs) for x in ("-drive", f"if=none,id=lu{i},file={disk},format=raw" + (",file.locking=off" if a.overlay else ""),
+                             *(x for i, disk in enumerate(a.ufs) for x in ("-drive", f"if=none,id=lu{i}," + (f"file={out / 'lu0.qcow2'},format=qcow2,backing.file.locking=off" if state and i == 0 else
+                                                                                                     f"file={disk},format=raw" + (",file.locking=off" if a.overlay else "")),
                                                                            "-device", f"ufs-lu,bus=ufs0,drive=lu{i},lun={i}"))])
     try:
         monitor = Monitor(sock)
-        if a.overlay:
+        if a.overlay and not state:
             (out / "lu0.qcow2").unlink(missing_ok=True)
             answer = monitor.call("blockdev-snapshot-sync", device="lu0", format="qcow2", **{"snapshot-file": str(out / "lu0.qcow2")})
             if "error" in answer:

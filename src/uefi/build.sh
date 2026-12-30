@@ -147,11 +147,11 @@ case ${1:-} in
   root)
     # 用 make-disk.py 生成的系统盘启动一次，内核参数由第二个参数追加
     qemu_device; firmware QEMU_TEST=1
-    # QEMU 的时钟是 62.5 MHz，虚拟核心又会被宿主机暂停，所以放宽自旋锁的超时；真机用默认值
+    # QEMU 的虚拟核心会被宿主机暂停，所以放宽自旋锁的超时；真机用默认值
     QEMU_ARGS='"autoreset=0", "gts7l-pmgr=1", "gts7l-ufs=2", "ml-timeout-ticket-lock-scale=100", "ml-timeout-lock-scale=100"'${2:+, $2}; qemu_device; pack boot-root.img
     before=$(stat -c '%Y %s' "$SYSTEM_DISK")
     python3 "$IPADOS/src/uefi/qemu/run.py" "$OUT_DIR/boot-root.img" "$OUT_DIR/root" --seconds "${SECONDS_TO_RUN:-60}" --shots 10 \
-      --kernel "$BUILD/kernel/kernel.macho" --ufs "$SYSTEM_DISK" --overlay
+      --kernel "$BUILD/kernel/kernel.macho" --ufs "$SYSTEM_DISK" --overlay $([ -f "$OUT_DIR/state.qcow2" ] && echo --state "$OUT_DIR/state.qcow2")
     [ "$before" = "$(stat -c '%Y %s' "$SYSTEM_DISK")" ] && echo "系统盘没有被改动"
     ;;
   *) sed -n '2,13s/^# \{0,1\}//p' "$0"; exit 2 ;;
