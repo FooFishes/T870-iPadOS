@@ -13,7 +13,8 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `package/Gts7lDisplay` | 把引导程序点亮的帧缓冲交给上游组件 `GopFramebuffer`，iPadOS 的画面由 CPU 复制到屏幕。背光也在这里：经 DSI 控制器给面板发亮度命令，并向系统提供亮度服务 |
 | `package/Gts7lTouch` | 触摸屏驱动：经 I2C 读取 NT36523 的触点，作为标准触摸屏交给系统；边缘手势的标记也在这里补上 |
 | `package/Gts7lPower` | 时钟、电量、温度和侧面按键：经 SPMI 读电源芯片，经 I2C 读 MAX77705 |
-| `package/Gts7lPcie` | 0 号 PCIe 控制器，另一端是 Wi‑Fi 芯片 QCA6390：经 RPMh 供电，打开时钟和 PHY，建立链路。正在开发，默认关闭 |
+| `package/Gts7lPcie` | 0 号 PCIe 控制器，另一端是 Wi‑Fi 芯片 QCA6390：经 RPMh 供电，打开时钟和 PHY，建立链路。`PcieDevice.h` 是给网卡驱动用的接口 |
+| `package/Gts7lWifi` | Wi‑Fi 驱动里属于本机的部分：给网卡划定 96 MiB 内存窗口、接收中断、启动 Linux 的 ath11k；`WifiStation.c` 和 `WifiKeys.c` 负责选择网络和 WPA2 握手。正在开发，默认关闭 |
 | `package/Gts7lGpu` | Adreno 650 驱动：供电、GMU、GPU 的 SMMU、命令处理器、中断。内存管理、进程隔离和用户接口用上游的 `drivers/Adreno740`，命令环和 SMMU 上下文是自己写的。硬件之外的计算是纯 C，在 `tests/` 里有电脑上的测试 |
 | `package/Common` | 各驱动共用的寄存器访问函数 |
 | `scripts/` | 编译上面各部分，并对照内核缓存核对苹果驱动的布局 |
@@ -28,6 +29,8 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `gts7l-last=1` | 重启前（包括内核崩溃）把最后的日志写进数据分区的 `gts7l-last.txt`。平板重启会断电，内存里的日志留不下来 |
 | `gts7l-power=1` | 启用时钟、电量、温度和侧面按键 |
 | `gts7l-pcie=N` | PCIe 启动到第几步：1 只读状态，2 供电，3 控制器和 PHY，4 建立链路并读出网卡编号，5 读网卡的寄存器；0 关闭（默认） |
+| `gts7l-wifi=N` | 1 启动网卡；2 另外每 30 秒扫描一次，日志里只有网络数量和最强信号，没有名称；0 关闭（默认） |
+| `gts7l-wifi-log=掩码` | 打开 ath11k 的调试日志，数值是它的 `ath11k_debug_mask` |
 | `gts7l-health=1` | 定时把温度、电量和频率记进 `gts7l-health.txt` |
 | `gts7l-trace=N` | 记录进程号不大于 N 的进程的系统调用 |
 | `gts7l-stuck=名称/名称` | 报告这些程序里停住超过 10、30、90、270 秒的线程和调用栈，用 `src/system/stuck.py` 换成函数名 |
@@ -45,6 +48,14 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `gts7l-flip=N` | 1 只记录显示控制器的状态；2 两块画面轮流显示，在屏幕刷新的间隙切换 |
 | `gts7l-apps=0` | 不显示系统卷里的预装应用（天气、备忘录等） |
 | `gts7l-memlimit-extra=N` | 小服务的内存上限在原值上增加 N MB，默认 64，用来容纳 Metal 插件；0 恢复原值 |
+
+## Wi‑Fi 驱动的来源
+
+硬件驱动是 Linux 的 ath11k、mac80211 和 cfg80211（GPL‑2.0 或 ISC），由上游组件 `Ath12kWifi` 的兼容层接到 XNU。这些源码不在本仓库里，编译时从上游组件的下载目录读取；没有它们时照样能编译，只是没有 Wi‑Fi。**带有 Wi‑Fi 的内核包含 GPL 代码，和苹果的内核组件链接在一起，只能自己使用，不能分发。**
+
+固件（`amss.bin`、`m3.bin`、`board.bin`）取自平板自己的分区备份，放在 `t870/firmware/wifi/qca6390`，不在仓库里。
+
+不依赖硬件的部分用 `package/Gts7lWifi/tests/run.sh` 在电脑上检查。
 
 ## GPU 固件
 

@@ -212,6 +212,12 @@ extern "C" void gts7l_touch_start (void);  // package/Gts7lTouch
 extern "C" void gts7l_gpu_start (void);  // package/Gts7lGpu
 extern "C" void gts7l_power_start (void);  // package/Gts7lPower
 extern "C" void gts7l_pcie_start (void);  // package/Gts7lPcie
+extern "C" void gts7l_wifi_start (void);  // package/Gts7lWifi
+
+// 几个驱动各自在系统的 SMMU 里登记一项，同时进行会选中同一个空位
+static bool smmuBusy;
+extern "C" void gts7l_smmu_lock (void) { while (__atomic_test_and_set (&smmuBusy, __ATOMIC_ACQUIRE)) { IOSleep (1); } }
+extern "C" void gts7l_smmu_unlock (void) { __atomic_clear (&smmuBusy, __ATOMIC_RELEASE); }
 
 // GCC 的 0x152008：每一位代表应用处理器需要一个时钟。I2C 和 PCIe 各占几位，会同时改它
 static IOSimpleLock *voteLock;
@@ -273,4 +279,5 @@ extern "C" void gts7l_platform_start (void)
   gts7l_touch_start ();
   gts7l_gpu_start ();
   gts7l_pcie_start ();
+  gts7l_wifi_start ();
 }

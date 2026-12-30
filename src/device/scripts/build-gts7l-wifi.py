@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""编译 Wi-Fi 驱动：Linux 的 ath11k、mac80211、cfg80211 和 MHI，上游组件 Ath12kWifi 的适配层，以及本机的平台代码。
+
+Linux 的源码由上游组件按固定版本下载（tools/fetch-sources.sh、tools/prepare.sh），不在本仓库里。组件放在 UniXNU 旁边的
+Ath12kWifi 目录，或者用环境变量 ATH12K_WIFI 指定；没有时只生成一个空的入口，内核照样能编译。
+组件自带的清单是给 ath12k 的，这里把其中的芯片驱动换成 ath11k。
+网卡固件来自平板自己的分区备份 t870/firmware/wifi/qca6390，同样不在仓库里。
+"""
+import hashlib
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(ROOT / 'scripts')]
+from kernel_target import TRIPLE, check_object  # noqa: E402
+
+SOURCE = ROOT / 'kits/gts7lwifi/Gts7lWifi'
+OUT = ROOT / 'build/gts7l-wifi'
+UNIXNU = ROOT.parents[4]
+COMPONENT = Path(os.environ.get('ATH12K_WIFI') or UNIXNU.parent / 'Ath12kWifi')
+FIRMWARE = {'amss': 'amss20.bin', 'm3': 'm3.bin', 'board': 'bdwlan.elf', 'regdb': 'regdb.bin'}
+ATH11K = ('ce', 'core', 'dbring', 'dp', 'dp_rx', 'dp_tx', 'fw', 'hal', 'hal_rx', 'hal_tx', 'htc', 'hw', 'mac', 'mhi', 'p2p', 'pci', 'pcic', 'peer',
+          'qmi', 'reg', 'wmi')
+# XNU 里有同名而内容不同的函数
+RENAMED = ('sock_release', 'aes_encrypt')
+# 换成 WifiModule.c 的，以及只给 WCN7850 用的
+REPLACED = {'src/nw_wifi.c', 'src/nw_debug.c', 'src/nw_mhi.c'}
+FOLDERS = {'mac80211': 'out/mac80211', 'cfg80211': 'out/cfg80211', 'crypto': 'out/crypto', 'generated': 'out', 'mhi': 'out/mhi-src', 'qmi': 'out/os-src'}
+
+
+def load(name):
+    path = next(p for p in (HERE / name, Path(os.environ.get('UNIXNU_DEVICE', '')) / 'scripts' / name) if p.is_file())
+    spec = importlib.util.spec_from_file_location(path.stem.replace('-', '_'), path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def clang(source, target, *flags):
+    subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-Os', '-ffreestanding', '-fno-stack-protector', '-mgeneral-regs-only', '-mkernel',
+                    '-Wno-incompatible-sysroot', *flags, '-c', source, '-o', target], check=True)
+    check_object(target.read_bytes(), target.name)
+    return target
+
+
+def firmware(name):
+    roots = [Path(os.environ[key]) / up for key, up in (('IPADOS', '.'), ('UNIXNU_DEVICE', '../..')) if os.environ.get(key)]
+    return next((p for p in (root / 't870/firmware/wifi/qca6390' / name for root in roots) if p.is_file()), None)
+
+
+def driver_tree():
+    """ath11k 的源码目录：原文件的链接，加上空的跟踪点。"""
+    linux = COMPONENT / 'deps/linux/drivers/net/wireless/ath'
+    tree = OUT / 'driver/ath11k'
+    tree.mkdir(parents=True, exist_ok=True)
+    names = set()
+    for path in [*sorted((linux / 'ath11k').glob('*.[ch]')), linux / 'spectral_common.h']:
+        link = tree / path.name if path.parent.name == 'ath11k' else tree.parent / path.name
+        names |= set(re.findall(r'trace_ath11k_\w+', path.read_text()))
+        if path.name != 'trace.h' and not link.exists():
+            link.symlink_to(path)
+    lines = ['#pragma once', *(f'#define {name}(...) {"0" if name.endswith("_enabled") else "((void)0)"}' for name in sorted(names))]
+    text = '\n'.join(lines) + '\n'
+    if not (tree / 'trace.h').is_file() or (tree / 'trace.h').read_text() != text:
+        (tree / 'trace.h').write_text(text)
+    return tree
+
+
+def linux_sources(tree):
+    for line in (COMPONENT / 'tools/sources.txt').read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith('#') or line in REPLACED or line.startswith('ath12k:'):
+            continue
+        kind, _, name = line.rpartition(':')
+        # 组件给 WCN7850 的启动过程加了一步，ath11k 使用原来的
+        yield COMPONENT / 'deps/linux/drivers/bus/mhi/host/boot.c' if line == 'mhi:boot.c' else COMPONENT / FOLDERS[kind] / name if kind else COMPONENT / name
+    yield from (tree / f'{name}.c' for name in ATH11K)
+
+
+def folders_of(source):
+    """某个源文件另外需要的头文件目录，与组件自己的检查脚本相同。"""
+    kind, name, out = source.parent.name, source.name, COMPONENT / 'out'
+    yield source.parent
+    if kind == 'host':
+        yield out / 'mhi-src'
+    if kind == 'crypto' or name == 'nw_crypto_mac80211.c':
+        yield from (COMPONENT / 'shim/crypto', out / 'crypto')
+    if name in ('nw_fils.c', 'nw_crypto_mac80211.c'):
+        yield out / 'mac80211'
+    if name.startswith('nw_cfg80211_'):
+        yield out / 'cfg80211'
+
+
+def linux_objects():
+    tree = driver_tree()
+    resources = subprocess.run(['xcrun', 'clang', '-print-resource-dir'], capture_output=True, text=True, check=True).stdout.strip()
+    common = [*(f'-D{name}=nw_{name}' for name in RENAMED), '-nostdinc', '-isystem', COMPONENT / 'shim/libc', '-isystem', f'{resources}/include', '-std=gnu11', '-w', '-fno-strict-aliasing', '-fwrapv',
+              '-fno-builtin', '-fno-common', '-ffunction-sections', '-Wno-incompatible-pointer-types', '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',
+              '-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0', '-DCONFIG_MAC80211_RC_DEFAULT=""', '-DCONFIG_ATH11K_DEBUG', '-include', 'lx_pci.h', '-I', COMPONENT / 'shim/include', '-I', COMPONENT / 'include', '-I', COMPONENT / 'src',
+              '-I', COMPONENT / 'out/pinned', '-I', COMPONENT / 'out']
+    own = ['-include', SOURCE / 'include/ath11k_extra.h', '-I', SOURCE / 'include', '-I', tree]
+    folder = OUT / 'linux'
+    folder.mkdir(exist_ok=True)
+
+    # 这些文件很少变化，内容和参数都没有变时不重新编译
+    digest = hashlib.sha256('\0'.join(map(str, [*common, *own, TRIPLE])).encode())
+    for path in sorted(p for base in ('shim', 'include', 'src', 'out', 'tools/sources.txt') for p in ([COMPONENT / base] if base.endswith('.txt') else (COMPONENT / base).rglob('*.[ch]'))):
+        digest.update(path.read_bytes())
+    for path in sorted([*(SOURCE / 'include').rglob('*.h'), Path(__file__)]):
+        digest.update(path.read_bytes())
+    key, stamp = digest.hexdigest(), folder / 'inputs.txt'
+    if not stamp.is_file() or stamp.read_text() != key:
+        stamp.unlink(missing_ok=True)
+        for path in folder.glob('*.o'):
+            path.unlink()
+
+    def compile_one(source):
+        chip = source.parent == tree
+        target = folder / f'{source.parent.name}-{source.stem}.o'
+        if not target.is_file():
+            partial = target.with_suffix('.partial')
+            # 与系统自带的同名函数区分
+            rename = [f'-Daes_siv_{way}=nw_aes_siv_{way}' for way in ('encrypt', 'decrypt')] if source.name == 'aes-siv.c' else []
+            extra = [*rename, *(own if chip else []), *(flag for path in folders_of(source) for flag in ('-I', path))]
+            clang(source, partial, *extra, *common)
+            partial.rename(target)
+        return target
+
+    sources = list(linux_sources(tree))
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        objects = list(pool.map(compile_one, sources))
+    if len(set(objects)) != len(objects):
+        raise SystemExit('两个源文件的目标文件重名')
+    stamp.write_text(key)
+    module = clang(SOURCE / 'WifiModule.c', OUT / 'WifiModule.o', *common, *own, '-Wall', '-Wextra')
+    own = [clang(SOURCE / f'{name}.c', OUT / f'{name}.o', *common, '-Wall', '-Wextra') for name in ('WifiStation', 'WifiKeys')]
+    return [*objects, module, *own]
+
+
+def main():
+    OUT.mkdir(parents=True, exist_ok=True)
+    platform, ufs = load('build-gts7l-platform.py'), load('build-gts7l-ufs.py')
+    archive = OUT / 'libGts7lWifi.a'
+    archive.unlink(missing_ok=True)
+    if not (COMPONENT / 'out/mac80211').is_dir():
+        print(f'没有 {COMPONENT}，不包含 Wi-Fi 驱动')
+        (OUT / 'none.c').write_text('void gts7l_wifi_start(void) {}\n')
+        subprocess.run(['xcrun', 'ar', 'rcs', archive, clang(OUT / 'none.c', OUT / 'none.o')], check=True)
+        return
+
+    objects = linux_objects()
+    ufs.compile_core(SOURCE / 'WifiMemory.c', OUT / 'WifiMemory.o')
+    smmu = UNIXNU / 'kits/ArmSmmu4K'
+    ufs.compile_object(platform, SOURCE / 'Gts7lWifi.cpp', OUT / 'Gts7lWifi.o', '-I', str(smmu), '-I', str(COMPONENT / 'include'))
+    lines = ['.section __DATA,__const']
+    for name, file in FIRMWARE.items():
+        path = firmware(file)
+        print(f'{file}：{path or "没有，网卡不能启动"}')
+        lines += ['.p2align 4', f'.globl _gts7l_wifi_{name}_start', f'_gts7l_wifi_{name}_start:', *([f'.incbin "{path}"'] if path else []),
+                  f'.globl _gts7l_wifi_{name}_end', f'_gts7l_wifi_{name}_end:', '.quad 0']
+    (OUT / 'firmware.S').write_text('\n'.join(lines) + '\n')
+    subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-Wno-incompatible-sysroot', '-c', OUT / 'firmware.S', '-o', OUT / 'firmware.o'], check=True)
+    objects += [OUT / f'{name}.o' for name in ('WifiMemory', 'Gts7lWifi', 'firmware')]
+    subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects], check=True)
+
+    # 适配层自己提供 Linux 的接口。重名和缺少的符号在这里报告，比链接内核时的错误容易看懂
+    defined, wanted = {}, set()
+    for path in objects:
+        for name, kind, _ in ufs.object_symbols(path.read_bytes())[1]:
+            if kind & 0xe0 or not kind & 1:
+                continue
+            if kind & 0xe:
+                defined.setdefault(name, []).append(path.name)
+            else:
+                wanted.add(name)
+    twice = {name: paths for name, paths in defined.items() if len(paths) > 1}
+    if twice:
+        raise SystemExit(f'重复定义：{twice}')
+    outside = sorted(wanted - defined.keys())
+    (OUT / 'imports.txt').write_text('\n'.join(outside) + '\n')
+    print(f'{archive}：{len(objects)} 个文件，{len(outside)} 个外部符号')
+
+
+if __name__ == '__main__':
+    main()

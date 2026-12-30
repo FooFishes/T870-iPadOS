@@ -4,7 +4,10 @@
 
 #define LOG(format, ...) IOLog("Gts7lI2c: " format "\n", ##__VA_ARGS__)
 
-extern "C" void gts7l_clock_vote(uint32_t bits);  // Gts7lPlatform
+// Gts7lPlatform
+extern "C" void gts7l_clock_vote(uint32_t bits);
+extern "C" void gts7l_smmu_lock(void);
+extern "C" void gts7l_smmu_unlock(void);
 
 namespace {
 // 地址写在这里而不在设备树里：上游生成系统用的设备树时，不接受 16 MiB 以下的寄存器地址
@@ -131,10 +134,9 @@ bool I2cBus::prepare() {
 
 bool I2cBus::start() {
   // 时钟和 SMMU 是各条总线共用的，两个线程同时登记会产生重复的 SMMU 项
-  static bool busy;
-  while (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) IOSleep(1);
+  gts7l_smmu_lock();
   const bool prepared = prepare();
-  __atomic_clear(&busy, __ATOMIC_RELEASE);
+  gts7l_smmu_unlock();
   if (!prepared) return false;
 
   // 引擎不与 CPU 缓存保持一致，所以用非缓存映射

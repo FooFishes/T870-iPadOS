@@ -17,7 +17,7 @@ include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot",
 defconfig = "gts7lwifi_defconfig"
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8250.config", "os:configs/ipados.config"]
 patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "device:patches/xnu/upstream-deps.series", "os:patches/xnu/series", "device:patches/xnu/series"]
-# 数组会整体替换继承值：component:AppleKeyStoreState 和最后八项是本机的，其余与上游 arm64 配置相同
+# 数组会整体替换继承值：component:AppleKeyStoreState 和最后九项是本机的，其余与上游 arm64 配置相同
 archives = [
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
@@ -35,6 +35,7 @@ archives = [
   "build-gts7l-power.py",
   "build-gts7l-pcie.py",
   "build-gts7l-gpu.py",
+  "build-gts7l-wifi.py",
   "build-gts7l-display.py",
 ]
 
@@ -113,7 +114,7 @@ owned_memory_size = "0x160000000"
 [adt.chosen.bytes]
 # iPadOS 两个系统分区的校验记录，由 src/system/make-disk.py 从 Apple 的 IPSW 算出。格式见 package/Gts7lUfs/RootPolicy.h
 gts7l-root-policy = "697061646f732d6f7300000000000000000000000000000004769d262ca04825b443e2e5f88300f200a4160000000000ecca72c2cbb8eaccd757a4558ab4ffa9f575ce4bfcb8fd994d3f0cbea0b931a5697061646f732d73797374656d6f730000000000000000008846fe7829104297af97d59bb6f8fc16004e0c0000000000b28124eebc5278e5771114c522942661e20f4539c2b2aaa16cd23f37e7e7853e"
-# Wi-Fi 地址，占位值，等有了 Wi-Fi 驱动再换成网卡自己的。
+# Wi-Fi 地址，占位值。驱动目前每次开机用随机地址，接入系统时再统一。
 # 缺少时 MobileGestalt 每次查询都要等 5 秒网卡，开机时查 20 多次，“设置”等应用启动时也要查
 mac-address-wifi0 = "020000000001"
 

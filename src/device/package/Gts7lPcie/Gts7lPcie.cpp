@@ -13,6 +13,7 @@
 // 每一步开始前先写一行日志。寄存器访问出错会使内核停止，最后一行日志就是停下的位置。
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
+#include "PcieDevice.h"
 #include "Rpmh.h"
 
 #define LOG(format, ...) IOLog("Gts7lPcie: " format "\n", ##__VA_ARGS__)
@@ -34,6 +35,7 @@ constexpr Rail radioRails[] = {
 };
 struct Bus { const char *name; uint32_t bytes; };
 constexpr Bus buses[] = {{"SN6", 8}, {"SN9", 16}, {"SN12", 16}};
+constexpr uint32_t deviceSize = 0x100000;
 constexpr uint32_t averageBandwidth = 500000, peakBandwidth = 800000;
 
 // 引脚控制器每个引脚一页。北区和南区的位置不同
@@ -48,11 +50,11 @@ enum ClockRegister : unsigned {
 };
 enum ControlRegister : unsigned {
   systemControl = 0x00, powerManagement = 0x20, phyControl = 0x40, resetControl = 0x174, writeHalt = 0x1a8, training = 0x1b0,
-  portAddress = 0x350, spaceSize = 0x358, translationAddress = 0x634, deviceType = 0x1000,
+  portAddress = 0x350, spaceSize = 0x358, translationAddress = 0x634, deviceType = 0x1000, streamTable = 0x2000, streamControl = 0x2c00,
 };
 enum PortRegister : unsigned {
   identity = 0x00, command = 0x04, classCode = 0x08, firstWindow = 0x10, busNumbers = 0x18, linkCapabilities = 0x7c, linkStatus = 0x80,
-  linkControl2 = 0xa0, protection = 0x8bc, translation = 0x1000,
+  linkControl2 = 0xa0, messageAddress = 0x820, messageEnable = 0x828, messageMask = 0x82c, messageStatus = 0x830, protection = 0x8bc, translation = 0x1000,
 };
 constexpr unsigned phyStatus = 0x814;
 
@@ -184,6 +186,7 @@ bool connectRadio() {
   change(port, linkControl2, 15, 1);                                                     // 设备树规定第一代速率
   change(port, protection, 1, 0);
   port.write(busNumbers, 0x00010100);
+  port.write(0x20, static_cast<uint32_t>(memoryBase >> 16 | (memoryEnd - 1) >> 16 << 16));
   change(port, command, 0, 7);
   translate(0, 4, configurationBase, configurationBase + 0xfff, config_target(1, 0, 0));
   translate(1, 0, memoryBase, memoryEnd - 1, static_cast<uint32_t>(memoryBase));
@@ -200,30 +203,33 @@ bool connectRadio() {
   return up;
 }
 
-void run(void *parameter, wait_result_t) {
-  const unsigned steps = static_cast<unsigned>(reinterpret_cast<uintptr_t>(parameter));
-  if (!isThisChip()) return LOG("not an SM8250");
+// 走到第 steps 步为止；每一步都成功才返回 true
+bool bringUp(unsigned steps) {
+  if (!isThisChip()) { LOG("not an SM8250"); return false; }
   LOG("step 1: state");
-  if (!rpmh.start() || !clocks.adopt(mapPhysical(clocksBase, 0xa0000, 0))) return LOG("cannot map the registers");
+  if (!rpmh.start() || !clocks.adopt(mapPhysical(clocksBase, 0xa0000, 0))) { LOG("cannot map the registers"); return false; }
   logState();
   constexpr Pin pins[] = {reset, clockRequest, wake, radioEnable};
   for (const Pin &pin : pins) logPin(pin);
   logRail("cx.lvl");
   for (const Rail &rail : portRails) logRail(rail.name);
   for (const Rail &rail : radioRails) logRail(rail.name);
-  if (steps < 2) return;
+  if (steps < 2) return true;
 
   LOG("step 2: supplies");
-  if (!configure(reset, pullDown | outputEnabled, 0) || !configure(clockRequest, pullUp | firstFunction, -1) || !configure(wake, pullUp, -1)) return;
-  if (!supply(portRails) || !supply(radioRails) || !openBuses() || steps < 3) return;
+  if (!configure(reset, pullDown | outputEnabled, 0) || !configure(clockRequest, pullUp | firstFunction, -1) || !configure(wake, pullUp, -1)) return false;
+  if (!supply(portRails) || !supply(radioRails) || !openBuses()) return false;
+  if (steps < 3) return true;
 
   LOG("step 3: controller and PHY");
-  if (!control.adopt(mapPhysical(controlBase, 0x3000, 0)) || !phy.adopt(mapPhysical(phyBase, 0x1000, 0)) || !startController() || steps < 4) return;
+  if (!control.adopt(mapPhysical(controlBase, 0x3000, 0)) || !phy.adopt(mapPhysical(phyBase, 0x1000, 0)) || !startController()) return false;
+  if (steps < 4) return true;
 
   LOG("step 4: link");
-  if (!port.adopt(mapPhysical(portBase, 0x2000, 0)) || !configuration.adopt(mapPhysical(configurationBase, 0x1000, 0)) || !connectRadio()) return;
+  if (!port.adopt(mapPhysical(portBase, 0x2000, 0)) || !configuration.adopt(mapPhysical(configurationBase, 0x1000, 0)) || !connectRadio()) return false;
   LOG("device %08x class %08x subsystem %08x", configuration.read(identity), configuration.read(classCode), configuration.read(0x2c));
-  if (steps < 5 || configuration.read(identity) == ~0u) return;
+  if (configuration.read(identity) == ~0u) return false;
+  if (steps < 5) return true;
 
   LOG("step 5: device registers");
   configuration.write(firstWindow, ~0u);
@@ -231,10 +237,83 @@ void run(void *parameter, wait_result_t) {
   configuration.write(firstWindow, static_cast<uint32_t>(memoryBase)); configuration.write(firstWindow + 4, 0);
   change(configuration, command, 0, 2);
   LOG("window %08x, size %x, command %08x", configuration.read(firstWindow), size, configuration.read(command));
-  if (!device.adopt(mapPhysical(memoryBase, 0x1000, 0))) return;
+  if (size != deviceSize || !device.adopt(mapPhysical(memoryBase, size, 0))) return false;
   LOG("host interface: length %x version %08x, chip %08x", device.read(0), device.read(8), device.read(0x224));
+  return true;
+}
+
+void run(void *parameter, wait_result_t) { bringUp(static_cast<unsigned>(reinterpret_cast<uintptr_t>(parameter))); }
+
+// 控制器用设备编号的校验值查表，得到 SMMU 的编号
+uint8_t checksum(uint16_t number) {
+  uint8_t value = 0;
+  for (int i = 15; i >= 0; i--) {
+    const bool high = (value >> 7 ^ number >> i) & 1;
+    value = static_cast<uint8_t>(value << 1);
+    if (high) value ^= 7;
+  }
+  return value;
 }
 }  // namespace
+
+bool pcie::connect() {
+  static bool tried, ready;
+  if (!tried) { tried = true; ready = bringUp(5); }
+  return ready;
+}
+
+volatile uint8_t *pcie::window(uint32_t *size) {
+  *size = deviceSize;
+  return reinterpret_cast<volatile uint8_t *>(device.base);
+}
+
+uint32_t pcie::read(unsigned offset, unsigned size) {
+  const uint32_t word = configuration.read(offset & 0xffc);
+  return size == 4 ? word : word >> 8 * (offset & 3) & ((1u << 8 * size) - 1);
+}
+
+void pcie::write(unsigned offset, unsigned size, uint32_t value) {
+  if (size == 4) return configuration.write(offset & 0xffc, value);
+  // 命令和状态在同一个字里，状态位写 1 会清除，所以只写需要的那几个字节
+  const volatile uint32_t *word = configuration.base + (offset & 0xffc) / 4;
+  auto *bytes = reinterpret_cast<volatile uint8_t *>(const_cast<uint32_t *>(word)) + (offset & 3);
+  if (size == 2) *reinterpret_cast<volatile uint16_t *>(bytes) = static_cast<uint16_t>(value);
+  else *bytes = static_cast<uint8_t>(value);
+  barrier();
+}
+
+unsigned pcie::capability(uint8_t wanted) {
+  unsigned at = read(0x34, 1);
+  for (int i = 0; i < 48 && at >= 0x40; i++, at = read(at + 1, 1))
+    if (read(at, 1) == wanted) return at;
+  return 0;
+}
+
+void pcie::openStreams() {
+  // 设备树的 iommu-map：根端口（0）用 0 号，网卡（0x100）用 1 号，都从 0x1c00 算起
+  change(control, streamControl, 1, 0);
+  for (unsigned i = 0; i < 256; i++) control.write(streamTable + 4 * i, 0);
+  control.write(streamTable + 4 * checksum(0), 0);
+  control.write(streamTable + 4 * checksum(0x100), 0x100u << 16 | 1u << 8);
+  LOG("streams: control %08x, entry %u %08x", control.read(streamControl), checksum(0x100), control.read(streamTable + 4 * checksum(0x100)));
+}
+
+void pcie::openMessages(uint32_t address) {
+  port.write(messageAddress, address); port.write(messageAddress + 4, 0);
+  port.write(messageStatus, ~0u);
+  port.write(messageMask, 0);
+  port.write(messageEnable, ~0u);
+}
+
+uint32_t pcie::takeMessages() {
+  const uint32_t pending = port.read(messageStatus);
+  if (pending) port.write(messageStatus, pending);
+  return pending;
+}
+
+void pcie::logErrors() {
+  LOG("link %08x, root port %08x, device %08x, control %08x", port.read(linkStatus), port.read(command), configuration.read(command), control.read(systemControl));
+}
 
 // 由 Gts7lPlatform 在 bsd_init 里调用
 extern "C" void gts7l_pcie_start(void) {
