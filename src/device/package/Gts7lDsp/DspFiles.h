@@ -23,6 +23,7 @@ int dsp_files_add(struct dsp_files *f, const char *path, const uint8_t *data, ui
 int dsp_files_load(struct dsp_files *f, const uint8_t *archive, size_t bytes);
 // 处理一次 apps_std 调用，返回值就是给协处理器的结果
 int dsp_files_call(struct dsp_files *f, uint32_t scalars, const struct rpc_argument *arguments);
+void dsp_files_close(struct dsp_files *f);                                                       // 使用者已经不在了，它打开的都关掉
 const struct dsp_file *dsp_files_find(const struct dsp_files *f, const char *path);
 
 #ifdef __cplusplus

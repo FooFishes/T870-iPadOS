@@ -48,6 +48,7 @@ struct Link {
   DspChannel *open(const char *name, const struct glink_need *need, unsigned groups, DspReceive receive, void *context);
   bool openNetwork();
   uint32_t processState;              // 它里面主要进程的状态，见 ProcessState.h
+  void (*processLost)();              // 那个进程就绪以后又停了。在消息线程里调用，不能等待，可以是 nullptr
   unsigned waitProcess(unsigned milliseconds);   // 等到那个进程就绪或者时间到，返回等了多久
   // 在消息网络里使用一个端口。receive 在驱动的线程里运行，不能等待
   bool listen(uint32_t port, void (*receive)(void *context, const struct qrtr_packet *packet), void *context);

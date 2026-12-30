@@ -213,6 +213,13 @@ static void service(void) {
   for (int i = 0; i < DSP_OPEN; i++) CHECK(openPath("/sys/devices/soc0/soc_id", "r", &handles[i]) == 0);
   CHECK(openPath("/sys/devices/soc0/soc_id", "r", &other) == 24);
   for (int i = 0; i < DSP_OPEN; i++) CHECK(withFile(3, handles[i], 0, 0, NULL, 0) == 0);
+  // 进程没有关掉文件就不在了，重新启动以后又能全部打开，文件内容不变
+  for (int i = 0; i < DSP_OPEN; i++) CHECK(openPath("/sys/devices/soc0/soc_id", "r", &handles[i]) == 0);
+  dsp_files_close(&files);
+  CHECK(withFile(3, handles[0], 0, 0, NULL, 0) == 9);
+  for (int i = 0; i < DSP_OPEN; i++) CHECK(openPath("/sys/devices/soc0/soc_id", "r", &handles[i]) == 0);
+  dsp_files_close(&files);
+  CHECK(dsp_files_find(&files, REGISTRY "list.csv"));
   // 内存和日志
   const uint32_t mem = module("apps_mem"), log = module("adspmsgd_apps");
   uint8_t request[32] = {0};

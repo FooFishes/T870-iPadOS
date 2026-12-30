@@ -348,7 +348,8 @@ void Link::processMessage(void *self, const struct qrtr_packet *packet) {
   const uint32_t state = process_state(&m);
   if (state == PROCESS_UNKNOWN) { if (m.id == PROCESS_WATCH) LOG("%s: %s: state refused: %d", link->facts->name, link->facts->processes[0].name, qmi_result(&m)); return; }
   LOG("%s: %s is %s (%08x)", link->facts->name, link->facts->processes[0].name, process_state_name(state), state);
-  __atomic_store_n(&link->processState, state, __ATOMIC_RELEASE);
+  const uint32_t before = __atomic_exchange_n(&link->processState, state, __ATOMIC_ACQ_REL);
+  if (before == PROCESS_UP && state != PROCESS_UP && link->processLost) link->processLost();
 }
 void Link::locate(void *self, const struct qrtr_packet *packet) {
   auto *link = static_cast<Link *>(self);

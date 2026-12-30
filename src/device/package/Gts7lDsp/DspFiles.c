@@ -85,6 +85,9 @@ int dsp_files_load(struct dsp_files *f, const uint8_t *archive, size_t bytes) {
   }
   return count;
 }
+void dsp_files_close(struct dsp_files *f) {
+  for (uint32_t i = 0; i < DSP_OPEN; i++) f->open[i] = (struct dsp_open_file){0};
+}
 const struct dsp_file *dsp_files_find(const struct dsp_files *f, const char *path) {
   const int i = find(f, path);
   return i < 0 ? NULL : &f->files[i];

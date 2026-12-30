@@ -98,10 +98,23 @@ void logFaults() {
 
 constexpr uint32_t ourProcess = 100;             // 任意编号，它用来区分调用者
 constexpr uint32_t busyWait = 10000, forever = 0;
-constexpr int32_t noPlace = -1000, tooLong = -1001, notSent = -1002, noAnswer = -1003;   // 我们自己的错误编号，其余的都是它的回答
-struct Call { bool used, done; int32_t result; } slots[calls];
+constexpr int32_t noPlace = -1000, tooLong = -1001, notSent = -1002, noAnswer = -1003, processGone = -1004;   // 我们自己的错误编号，其余的都是它的回答
+struct Call { bool used, done, abandoned; int32_t result; } slots[calls];   // abandoned：不再等了，但它可能还会写这块内存
 DspChannel *rpc;
 IOLock *slotLock;
+bool lost;                                       // 传感器进程停了，还没有重新连接。由 slotLock 保护
+
+// 传感器进程停了：它欠的回答不会来了，也不会再写我们的内存
+void processLost() {
+  IOLockLock(slotLock);
+  lost = true;
+  IOLockWakeup(slotLock, &lost, false);
+  for (Call &call : slots) {
+    if (call.abandoned) call = {};
+    else if (call.used && !call.done) { call.done = true; call.result = processGone; IOLockWakeup(slotLock, &call, false); }
+  }
+  IOLockUnlock(slotLock);
+}
 
 void replied(void *, const void *data, size_t size) {
   uint64_t context;
@@ -117,9 +130,11 @@ void replied(void *, const void *data, size_t size) {
 int32_t invoke(uint32_t domain, bool kernel, uint32_t handle, uint32_t scalars, const rpc_argument *arguments, unsigned milliseconds) {
   unsigned slot = 0;
   IOLockLock(slotLock);
+  const bool absent = lost;
   while (slot < calls && slots[slot].used) slot++;
-  if (slot < calls) slots[slot] = {true, false, 0};
+  if (slot < calls && !absent) slots[slot] = {true, false, false, 0};
   IOLockUnlock(slotLock);
+  if (absent) return processGone;
   if (slot == calls) return noPlace;
   uint8_t *memory = window + slot * callBytes, message[RPC_MESSAGE];
   const uint64_t bus = (windowBus + slot * callBytes) | streamPart;
@@ -138,6 +153,7 @@ int32_t invoke(uint32_t domain, bool kernel, uint32_t handle, uint32_t scalars, 
         if (IOLockSleepDeadline(slotLock, &slots[slot], deadline, THREAD_UNINT) == THREAD_TIMED_OUT && milliseconds != forever) break;
       }
       finished = slots[slot].done;
+      slots[slot].abandoned = !finished;
       result = finished ? slots[slot].result : noAnswer;
       IOLockUnlock(slotLock);
     }
@@ -187,11 +203,10 @@ void note(void *, const char *what, const char *name, int result) {
 }
 void print(void *, const char *line) { LOG("sensors say: %s", line); }
 
-void serve(void *, wait_result_t) {
-  auto *request = static_cast<uint8_t *>(IOMallocData(nestedBytes)), *answer = static_cast<uint8_t *>(IOMallocData(nestedBytes));
+// 回答请求，直到连接不能用为止
+void answerRequests(uint8_t *request, uint8_t *answer) {
   int32_t result = -1, answered = 0;
   uint32_t context = 0, served = 0, failures = 0;
-  if (!request || !answer) return;
   for (;;) {
     uint8_t numbers[16], replies[16];
     dsp_put32(numbers, context); dsp_put32(numbers + 4, static_cast<uint32_t>(result)); dsp_put32(numbers + 8, static_cast<uint32_t>(answered)); dsp_put32(numbers + 12, nestedBytes);
@@ -200,11 +215,12 @@ void serve(void *, wait_result_t) {
     const int32_t status = invoke(RPC_SENSORS, false, RPC_LISTENER, rpc_scalars(4, 2, 2), arguments, forever);
     if (status) {
       LOG("sensors: next request failed: %d after %u requests", status, served);
-      if (++failures == 3) break;
+      if (++failures == 3 || status == processGone) break;
       result = status; answered = 0;
       IOSleep(100);
       continue;
     }
+    failures = 0;
     context = dsp_get32(replies);
     const uint32_t handle = dsp_get32(replies + 4), scalars = dsp_get32(replies + 8), wanted = dsp_get32(replies + 12);
     rpc_argument nested[RPC_ARGUMENTS];
@@ -220,19 +236,45 @@ void serve(void *, wait_result_t) {
   }
   LOG("sensors: the file service stopped");
 }
+
+bool connect(Link *link);
+void serve(void *context, wait_result_t) {
+  auto *link = static_cast<Link *>(context);
+  auto *request = static_cast<uint8_t *>(IOMallocData(nestedBytes)), *answer = static_cast<uint8_t *>(IOMallocData(nestedBytes));
+  if (!request || !answer) return;
+  for (;;) {
+    answerRequests(request, answer);
+    // 进程还在时不能重新连接：它仍用着分给它的内存。只有它停过，才从头来一次
+    IOLockLock(slotLock);
+    while (!lost) IOLockSleep(slotLock, &lost, THREAD_UNINT);
+    IOLockUnlock(slotLock);
+    LOG("sensors: the sensor process stopped, waiting for it to start again");
+    for (unsigned pause = 1000; !link->failed; pause = min(pause * 2, 60000u)) {
+      while (!link->failed && __atomic_load_n(&link->processState, __ATOMIC_ACQUIRE) != PROCESS_UP) IOSleep(500);
+      IOLockLock(slotLock);
+      lost = false;
+      IOLockUnlock(slotLock);
+      heapUsed = 0;
+      dsp_files_close(files);
+      if (connect(link)) break;
+      IOSleep(pause);
+    }
+    if (link->failed) return;
+  }
+}
 // 重复一步，直到它回答 0。传感器进程比系统晚就绪，在那以前它会拒绝；Android 的 sscrpcd 失败后隔 25 毫秒重来。
 // 没有回答的调用以后还占着一块内存，所以只再试一次
 template <typename Step> bool untilAccepted(const char *what, Step step) {
   int32_t result = 0, before = 0;
-  unsigned tries = 0, lost = 0;
+  unsigned tries = 0, unanswered = 0;
   const uint64_t start = mach_absolute_time();
-  while (tries < 200 && lost < 2) {
+  while (tries < 200 && unanswered < 2) {
     result = step();
     tries++;
-    if (!result) break;
+    if (!result || result == processGone) break;
     if (tries == 1 || result != before) LOG("sensors: %s: %d at try %u", what, result, tries);
     before = result;
-    if (result >= noAnswer && result <= noPlace) lost++;
+    if (result >= noAnswer && result <= noPlace) unanswered++;
     IOSleep(100);
   }
   uint64_t ns;
@@ -240,26 +282,9 @@ template <typename Step> bool untilAccepted(const char *what, Step step) {
   LOG("sensors: %s: %s, %d after %u tries, %u ms", what, result ? "GIVEN UP" : "done", result, tries, static_cast<unsigned>(ns / 1000000));
   return !result;
 }
-}  // namespace
 
-bool startFileServer(Link *link) {
-  if (rpc) return true;
-  detailed = link->verbose;
-  static const struct glink_need need[] = {{0x40, 0x40}};            // 设备树的 qcom,intents
-  files = static_cast<dsp_files *>(IOMallocZeroData(sizeof(dsp_files)));
-  slotLock = IOLockAlloc();
-  if (!files || !slotLock) return false;
-  files->resize = resize;
-  files->note = note;
-  const int count = dsp_files_load(files, gts7l_dsp_files_start, static_cast<size_t>(gts7l_dsp_files_end - gts7l_dsp_files_start));
-  LOG("sensors: %d configuration files", count);
-  if (count <= 0) return false;
-  dsp_files_add(files, "/mnt/vendor/persist/sensors/registry/registry", nullptr, 0);
-  remote = {nullptr, files, growHeap, print, note};
-  if (!openWindow()) return false;
-  rpc = link->open("fastrpcglink-apps-dsp", need, 1, replied, nullptr);
-  if (!rpc) return false;
-  // 连接已经在运行的传感器进程。先等它报告就绪，但只等一小会儿：它可能要拿到我们的文件以后才算就绪，所以时间到了也去连接
+// 连接已经在运行的传感器进程。先等它报告就绪，但只等一小会儿：它可能要拿到我们的文件以后才算就绪，所以时间到了也去连接
+bool connect(Link *link) {
   const unsigned waited = link->waitProcess(1000);
   LOG("sensors: the sensor process is %s after %u ms", process_state_name(link->processState), waited);
   uint8_t process[4], words[16], error[REMOTE_ERROR], numbers[8];
@@ -283,7 +308,30 @@ bool startFileServer(Link *link) {
   invoke(RPC_SENSORS, false, RPC_CONTROL, rpc_scalars(1, 1, 2), close, busyWait);
   if (!untilAccepted("start the listener", [&] { return invoke(RPC_SENSORS, false, RPC_LISTENER, rpc_scalars(3, 0, 0), nullptr, busyWait); })) return false;
   servedSince = mach_absolute_time();
-  return startThread(serve, nullptr);
+  return true;
+}
+}  // namespace
+
+bool startFileServer(Link *link) {
+  if (rpc) return true;
+  detailed = link->verbose;
+  static const struct glink_need need[] = {{0x40, 0x40}};            // 设备树的 qcom,intents
+  files = static_cast<dsp_files *>(IOMallocZeroData(sizeof(dsp_files)));
+  slotLock = IOLockAlloc();
+  if (!files || !slotLock) return false;
+  files->resize = resize;
+  files->note = note;
+  const int count = dsp_files_load(files, gts7l_dsp_files_start, static_cast<size_t>(gts7l_dsp_files_end - gts7l_dsp_files_start));
+  LOG("sensors: %d configuration files", count);
+  if (count <= 0) return false;
+  dsp_files_add(files, "/mnt/vendor/persist/sensors/registry/registry", nullptr, 0);
+  remote = {nullptr, files, growHeap, print, note};
+  if (!openWindow()) return false;
+  rpc = link->open("fastrpcglink-apps-dsp", need, 1, replied, nullptr);
+  if (!rpc) return false;
+  link->processLost = processLost;
+  if (!connect(link)) return false;
+  return startThread(serve, link);
 }
 
 // ---- 传感器 ----
