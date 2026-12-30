@@ -170,7 +170,9 @@ static bool opcode_allowed(const uint8_t *cdb) {
 
 // 传输请求描述符（UTRD）和请求 UPIU 的公共部分
 static void build(uint8_t *page, uint64_t page_pa, uint8_t type, uint8_t flags, uint8_t lun, uint32_t length, bool write) {
-  fill(page, 0, UFS_PAGE_SIZE);
+  // 描述符 32 字节，它后面是列表里其他槽的位置，可能正在使用，不能清除
+  fill(page, 0, 32);
+  fill(page + UFS_REQUEST_OFFSET, 0, UFS_PAGE_SIZE - UFS_REQUEST_OFFSET);
   uint32_t direction = !length ? DIRECTION_NONE : write ? DIRECTION_TO_DEVICE : DIRECTION_FROM_DEVICE;
   put_le32(page + 0, 1u << 28 | direction << 25); // UFS 存储命令，不加密，不产生中断
   put_le32(page + 8, OCS_INVALID);
@@ -378,4 +380,16 @@ int ufs_gpt_partition(const struct ufs_gpt *g, const uint8_t *table, uint32_t in
   }
   p->name[n] = 0;
   return p->first >= g->first_usable && p->first <= p->last && p->last <= g->last_usable ? 1 : -1;
+}
+
+bool ufs_gpt_exclusive(const struct ufs_gpt *g, const uint8_t *table, uint32_t index, uint64_t first, uint64_t blocks) {
+  struct ufs_partition own;
+  if (!blocks || ufs_gpt_partition(g, table, index, &own) <= 0 || first < own.first || first > own.last || blocks > own.last - first + 1) return false;
+  for (uint32_t i = 0; i < g->entry_count; i++) {
+    struct ufs_partition p;
+    // 越界的分区也算：它声称占用的位置同样不能写
+    if (i == index || !ufs_gpt_partition(g, table, i, &p)) continue;
+    if (p.first > p.last || (p.first < first + blocks && p.last >= first)) return false;
+  }
+  return true;
 }

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 // 重启前的最后记录。真机没有串口，冷重启又会清掉内存里的控制台日志，所以由内核在重启前的一刻
-// 把控制台的末尾直接写进闪存，存在 /private/var/gts7l-last.txt。取回后有三种情况：
+// 把控制台的末尾写进闪存。
+//
+// 位置是 ipados-hashes 分区末尾的 64 块（Gts7lUfs 的 prepareRecord）。它们不属于任何文件系统，写错了也碰不到别的文件。
+// 写入用自己的一份内存和请求槽，panic 时别的核心停在半路上的读写不受影响；控制器已经停下时放弃，不强行接管。
+// 用 src/remote/record.py 从 TWRP 取回，有两种情况：
 //   开头是 “restart type …”    内核自己重启的，后面是 panic 信息和控制台日志
 //   开头是 “no record”         没有经过内核就停了，也就是硬件复位或断电
-//   文件不是这次启动写的       启动得太短，还没有准备好
-//
-// panic 时文件系统不能用，所以先建好文件、查出每一块在分区里的位置，从分区读回来核对无误才启用。
-// 写入由 Gts7lUfs 完成，范围仍然只限 ipados-data 分区。
+// 每次开机先把上一次的记录存成普通文件 /private/var/gts7l-last.txt，再清掉。
 //
 // 启动参数
 //   gts7l-last=1        启用
@@ -18,26 +19,26 @@ extern "C" {
 #include <sys/fcntl.h>
 #include <sys/proc.h>
 #include <sys/vnode.h>
-#include <sys/vnode_if.h>
 vm_offset_t ml_io_map_wcomb (vm_offset_t physical, vm_size_t size);
 extern char  *debug_buf_base, *debug_buf_ptr;  // osfmk/kern/debug.h，panic 信息
-bool gts7l_ufs_read_data_block (uint64_t block, void *bytes);
-bool gts7l_ufs_write_last (const uint64_t *blocks, unsigned count, void (*fill)(uint8_t *bytes, size_t length));
+size_t gts7l_ufs_record_size (void);
+bool   gts7l_ufs_record_read (void *bytes);
+bool   gts7l_ufs_record_write (void (*fill)(uint8_t *bytes, size_t length), bool panicked);
 }
 
 namespace {
-constexpr unsigned  blockSize = 4096, blockCount = 64;
-
 struct Console {  // 与 patches/xnu/ramoops-console.patch 相同
   uint32_t  signature, start, size;
   uint8_t   data[];
 };
 
-const volatile Console *console;
+constexpr char          written[] = "restart type ";
+const volatile Console  *console;
 uint32_t                capacity;
-uint64_t                blocks[blockCount];
-volatile bool           armed;
+uint32_t                armed;
+uint64_t                boot;
 unsigned                restartType;
+const char              *storageProblem;
 uintptr_t               callers[10];
 
 unsigned seconds ()
@@ -47,53 +48,57 @@ unsigned seconds ()
   return static_cast<unsigned> (nanoseconds / NSEC_PER_SEC);
 }
 
-// 每一块的内容都不同，这样能核对位置
-void emptyBlock (char *block, unsigned index, uint64_t boot)
+void fillEmpty (uint8_t *bytes, size_t length)
 {
-  memset (block, ' ', blockSize);
-  const int  used = scnprintf (block, blockSize, "no record, block %u, boot %llx", index, boot);
-  block[used] = ' ';
-  block[blockSize - 1] = '\n';
+  memset (bytes, '\n', length);
+  const int  used = scnprintf (reinterpret_cast<char *> (bytes), length, "no record, boot %llx", boot);
+  bytes[used] = '\n';
 }
 
-bool arm (char *wrote, char *read)
+// 上一次的记录存成普通文件。数据分区由 launchd 启动前的补丁挂载，之前打不开这个文件
+void save (uint8_t *bytes, size_t length)
 {
-  vfs_context_t   context = vfs_context_kernel ();
-  const uint64_t  boot = mach_absolute_time ();
-  vnode_t         file = nullptr;
-  if (vnode_open ("/private/var/gts7l-last.txt", O_CREAT | FREAD | FWRITE, 0644, VNODE_LOOKUP_NOFOLLOW, &file, context)) { return false; }
-
-  bool  good = true;
-  for (unsigned i = 0; good && i < blockCount; i++) {
-    int  left = 0;
-    emptyBlock (wrote, i, boot);
-    good = vn_rdwr (UIO_WRITE, file, wrote, blockSize, static_cast<off_t> (i) * blockSize, UIO_SYSSPACE, IO_NODELOCKED | IO_SYNC, vfs_context_ucred (context),
-                    &left, vfs_context_proc (context)) == 0 && left == 0;
+  vfs_context_t  context = vfs_context_kernel ();
+  vnode_t        file = nullptr;
+  while (length > 1 && bytes[length - 1] == '\n' && bytes[length - 2] == '\n') { length--; }
+  for (unsigned attempt = 0; vnode_open ("/private/var/gts7l-last.txt", O_CREAT | O_TRUNC | FWRITE, 0644, VNODE_LOOKUP_NOFOLLOW, &file, context); attempt++) {
+    if (attempt == 240) { return; }
+    IOSleep (500);
   }
-  good = good && VNOP_IOCTL (file, F_FULLFSYNC, nullptr, 0, context) == 0;
-  for (unsigned i = 0; good && i < blockCount; i++) {
-    daddr64_t  block = -1;
-    size_t     run = 0;
-    const int  error = VNOP_BLOCKMAP (file, static_cast<off_t> (i) * blockSize, blockSize, &block, &run, nullptr, VNODE_READ, context);
-    emptyBlock (wrote, i, boot);
-    good = !error && block > 0 && run >= blockSize && gts7l_ufs_read_data_block (static_cast<uint64_t> (block), read) && memcmp (wrote, read, blockSize) == 0;
-    if (!good) { IOLog ("Gts7lPlatform: last record: block %u is not at %lld (error %d, run %lu)\n", i, block, error, run); }
-    blocks[i] = static_cast<uint64_t> (block);
-  }
+  int        left = 0;
+  const int  error = vn_rdwr (UIO_WRITE, file, reinterpret_cast<caddr_t> (bytes), static_cast<int> (length), 0, UIO_SYSSPACE, IO_NODELOCKED,
+                              vfs_context_ucred (context), &left, vfs_context_proc (context));
   vnode_close (file, FWRITE, context);
-  armed = good;
-  IOLog ("Gts7lPlatform: last record %s, first block %llu\n", good ? "ready" : "unavailable", blocks[0]);
-  return true;
+  IOLog ("Gts7lPlatform: last record of the previous start saved, %lu bytes (%d)\n", length, error);
 }
 
 void prepare (void *mode, wait_result_t)
 {
-  char  *wrote = static_cast<char *> (IOMallocData (blockSize)), *read = static_cast<char *> (IOMallocData (blockSize));
-  // 数据分区由 launchd 启动前的补丁挂载，之前打不开这个文件
-  for (unsigned attempt = 0; wrote && read && attempt < 240 && !arm (wrote, read); attempt++) { IOSleep (500); }
-  if (wrote) { IOFreeData (wrote, blockSize); }
-  if (read) { IOFreeData (read, blockSize); }
-  if (mode && armed) {
+  const size_t  size = gts7l_ufs_record_size ();
+  auto          *bytes = size ? static_cast<uint8_t *> (IOMallocData (size)) : nullptr;
+  auto          *check = size ? static_cast<uint8_t *> (IOMallocData (size)) : nullptr;
+  bool          good = false, previous = false;
+  if (bytes && check && gts7l_ufs_record_read (bytes)) {
+    previous = memcmp (bytes, written, sizeof (written) - 1) == 0;
+    // 用将来写记录的同一条路写一次，再从平时的路读回来核对
+    boot = mach_absolute_time ();
+    good = gts7l_ufs_record_write (fillEmpty, false) && gts7l_ufs_record_read (check);
+    if (good && previous) {
+      // bytes 里是上一次的记录，不能覆盖，所以只比较开头的一行
+      char  line[48] = {};
+      scnprintf (line, sizeof (line), "no record, boot %llx\n", boot);
+      good = memcmp (check, line, strlen (line)) == 0;
+    } else if (good) {
+      fillEmpty (bytes, size);
+      good = memcmp (check, bytes, size) == 0;
+    }
+  }
+  __atomic_store_n (&armed, good, __ATOMIC_SEQ_CST);
+  IOLog ("Gts7lPlatform: last record %s, previous start %s\n", good ? "ready" : "unavailable", previous ? "left one" : "left none");
+  if (previous) { save (bytes, size); }
+  if (bytes) { IOFreeData (bytes, size); }
+  if (check) { IOFreeData (check, size); }
+  if (mode && good) {
     IOSleep (10000);
     panic ("gts7l-last=2: test");
   }
@@ -105,9 +110,9 @@ void fill (uint8_t *bytes, size_t length)
   char    name[33] = {};
   size_t  used = 0;
   proc_selfname (name, sizeof (name));
-  used += scnprintf (text, length, "restart type %u after %u s, process %s, called from", restartType, seconds (), name);
+  used += scnprintf (text, length, "%s%u after %u s, process %s, called from", written, restartType, seconds (), name);
   for (uintptr_t caller : callers) { used += scnprintf (text + used, length - used, " %lx", caller); }
-  used += scnprintf (text + used, length - used, "\n---- panic\n");
+  used += scnprintf (text + used, length - used, "\nstorage: %s\n---- panic\n", storageProblem ? storageProblem : "everything written");
 
   size_t  panicked = debug_buf_base && debug_buf_ptr > debug_buf_base ? static_cast<size_t> (debug_buf_ptr - debug_buf_base) : 0;
   if (panicked > length / 4) { panicked = length / 4; }
@@ -124,12 +129,12 @@ void fill (uint8_t *bytes, size_t length)
 }
 }
 
-// 由 haltRestart 调用，之后不再返回到系统
-extern "C" void gts7l_last_write (unsigned type)
+// 切断电源之前调用，之后不再返回到系统。problem 是闪存没有写完的原因，panicked 时没有收尾，也不能睡眠
+extern "C" void gts7l_last_write (unsigned type, const char *problem, bool panicked)
 {
-  if (!armed) { return; }
-  armed = false;
+  if (!__atomic_exchange_n (&armed, 0, __ATOMIC_SEQ_CST)) { return; }
   restartType = type;
+  storageProblem = panicked ? "not closed, the kernel stopped by itself" : problem;
   auto  *frame = static_cast<uintptr_t *> (__builtin_frame_address (0));
   for (uintptr_t &caller : callers) {
     if (!frame || (reinterpret_cast<uintptr_t> (frame) & 15)) { break; }
@@ -138,7 +143,7 @@ extern "C" void gts7l_last_write (unsigned type)
     if (next <= frame) { break; }
     frame = next;
   }
-  gts7l_ufs_write_last (blocks, blockCount, fill);
+  gts7l_ufs_record_write (fill, panicked);
 }
 
 extern "C" void gts7l_last_start (void)

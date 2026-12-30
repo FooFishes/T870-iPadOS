@@ -62,7 +62,7 @@ uint32_t ufs_smmu_bank_offset(uint32_t id1, unsigned bank);
 bool ufs_smmu_bank_exclusive(const uint32_t *smr, const uint32_t *s2cr, unsigned count, unsigned bank);
 
 // ---- 请求 ----
-// 命令页（4 KiB，物理连续，非缓存）的布局，只用 0 号槽
+// 命令页（4 KiB，物理连续，非缓存）的布局。开头是请求描述符，用法见 UfsPort.h
 enum {
   UFS_PAGE_SIZE = 4096,
   UFS_REQUEST_OFFSET = 0x400,  // 请求 UPIU，要求 128 字节对齐
@@ -104,7 +104,7 @@ bool ufs_cmd_read(struct ufs_command *c, uint64_t lba, uint32_t blocks, uint32_t
 bool ufs_cmd_write(struct ufs_command *c, uint64_t lba, uint32_t blocks, uint32_t block_size, uint64_t lu_blocks);
 void ufs_cmd_synchronize_cache(struct ufs_command *c);
 
-// 在命令页里填好 0 号槽。返回 false 时没有生成可以发出的请求
+// 在命令页里填好一个请求。返回 false 时没有生成可以发出的请求
 bool ufs_prepare_nop(void *page, uint64_t page_pa);
 bool ufs_prepare(void *page, uint64_t page_pa, const struct ufs_command *c, uint8_t lun, uint64_t data_pa, const struct ufs_window *writable);
 // 敲门铃之前的最后一道检查：重新读取命令页，只放行上面列出的请求，写入必须整个落在 writable 里
@@ -147,6 +147,8 @@ bool ufs_gpt_header(const uint8_t *header, uint32_t block_size, uint64_t lu_bloc
 bool ufs_gpt_table_valid(const struct ufs_gpt *g, const uint8_t *table, size_t length);
 // 1 有效分区，0 空项，-1 越界
 int ufs_gpt_partition(const struct ufs_gpt *g, const uint8_t *table, uint32_t index, struct ufs_partition *p);
+// 从 first 起的 blocks 块整个在第 index 项里，并且不与其他任何一项重叠
+bool ufs_gpt_exclusive(const struct ufs_gpt *g, const uint8_t *table, uint32_t index, uint64_t first, uint64_t blocks);
 
 #ifdef __cplusplus
 }

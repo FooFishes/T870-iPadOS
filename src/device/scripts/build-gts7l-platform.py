@@ -47,12 +47,13 @@ def main():
         check_object(target.read_bytes(), target.name)
         objects.append(target)
     # 不接触硬件的 C 代码，在电脑上也能测试
-    target = out / 'CpuGovernor.o'
-    subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-std=c11', '-Os', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
-                    '-mgeneral-regs-only', '-mkernel', '-Wall', '-Wextra', '-Werror', '-Wno-incompatible-sysroot',
-                    '-c', ROOT / 'kits/gts7lwifi/Gts7lPlatform/CpuGovernor.c', '-o', target], check=True)
-    check_object(target.read_bytes(), target.name)
-    objects.append(target)
+    for name in ('CpuGovernor', 'ShutdownLogic'):
+        target = out / f'{name}.o'
+        subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-std=c11', '-Os', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
+                        '-mgeneral-regs-only', '-mkernel', '-Wall', '-Wextra', '-Werror', '-Wno-incompatible-sysroot',
+                        '-c', ROOT / f'kits/gts7lwifi/Gts7lPlatform/{name}.c', '-o', target], check=True)
+        check_object(target.read_bytes(), target.name)
+        objects.append(target)
     archive = out / 'libGts7lPlatform.a'
     archive.unlink(missing_ok=True)
     subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects], check=True)

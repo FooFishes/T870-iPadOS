@@ -221,7 +221,7 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     recipe = platform_recipe()
     driver, reference = OUT / 'Gts7lUfs.o', OUT / 'IOBlockStorageDevice-reference.o'
-    core = [OUT / f'{name}.o' for name in ('UfsCore', 'RootPolicy')]
+    core = [OUT / f'{name}.o' for name in ('UfsCore', 'UfsPort', 'RootPolicy')]
     for target in core:
         compile_core(SOURCE / f'{target.stem}.c', target)
     compile_object(recipe, SOURCE / 'Gts7lUfs.cpp', driver, '-I', str(SOURCE))

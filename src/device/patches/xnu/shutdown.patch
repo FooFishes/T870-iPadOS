@@ -36,3 +36,63 @@
  		printf("unmount(%d) %s skipped\n", uip->u_only_non_system, mntname);
  		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
  	} else {
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -173,6 +173,9 @@
+ extern int vm_swapfile_gc_thread_running;
+ extern uint32_t cl_sparse_push_error;
+ 
++/* package/Gts7lPlatform/Shutdown.cpp: remembers whether this is a restart, and where a shutdown stopped that does not finish */
++extern void gts7l_shutdown_stage(int howto, const char *name);
++
+ int
+ reboot_kernel(int howto, char *message)
+ {
+@@ -190,6 +193,7 @@
+ 		return EBUSY;
+ 	}
+ 
++	gts7l_shutdown_stage(howto, "waiting for the swap files");
+ 	lck_mtx_lock(&vm_swap_data_lock);
+ 
+ 	/* Turn OFF future swapfile reclaimation / compaction etc.*/
+@@ -222,6 +226,7 @@
+ 		int iter, nbusy;
+ 
+ 		printf("syncing disks... ");
++		gts7l_shutdown_stage(howto, "ending programs");
+ 
+ 		/*
+ 		 * Release vnodes held by texts before sync.
+@@ -268,6 +273,7 @@
+ 		if (!(howto & RB_PANIC) || !kdp_has_polled_corefile())
+ #endif /* DEVELOPMENT || DEBUG */
+ 		{
++			gts7l_shutdown_stage(howto, "unmounting volumes");
+ 			startTime = mach_absolute_time();
+ 			vfs_unmountall(TRUE);
+ 			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
+@@ -275,6 +281,7 @@
+ 
+ 		IOSystemShutdownNotification(howto, kIOSystemShutdownNotificationTerminateDEXTs);
+ 
++		gts7l_shutdown_stage(howto, "ending launchd");
+ 		startTime = mach_absolute_time();
+ 		proc_shutdown(FALSE);
+ 		halt_log_enter("proc_shutdown", 0, mach_absolute_time() - startTime);
+@@ -283,6 +290,7 @@
+ 		if (!(howto & RB_PANIC) || !kdp_has_polled_corefile())
+ #endif /* DEVELOPMENT || DEBUG */
+ 		{
++			gts7l_shutdown_stage(howto, "unmounting the system volumes");
+ 			startTime = mach_absolute_time();
+ 			vfs_unmountall(FALSE);
+ 			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
+@@ -319,6 +327,7 @@
+ #endif /* NETWORKING */
+ 
+ force_reboot:
++	gts7l_shutdown_stage(howto, "notifying drivers");
+ 
+ 	if (howto & RB_PANIC) {
+ 		panic_kernel(howto, message);

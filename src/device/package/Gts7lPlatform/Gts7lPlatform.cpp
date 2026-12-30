@@ -50,25 +50,33 @@ static void spin (unsigned milliseconds)
   while (__builtin_arm_rsr64 ("CNTVCT_EL0") - start < frequency / 1000 * milliseconds) { __asm__ volatile ("isb"); }
 }
 
-extern "C" void gts7l_last_write (unsigned type);  // LastLog.cpp
+extern "C" void gts7l_last_write (unsigned type, const char *problem, bool panicked);  // LastLog.cpp
 extern "C" void gts7l_last_start (void);
-extern "C" void gts7l_power_off (bool halt);  // package/Gts7lPower
+extern "C" int gts7l_finish (unsigned type, const char *who);  // Shutdown.cpp
 
-static int haltRestart (unsigned int type)
+// 只切断电源或复位，不管数据有没有写完。除了 panic，只能由 gts7l_finish 调用
+extern "C" void gts7l_cut_power (bool restart)
 {
-  const bool restart = type == kPERestartCPU || type == kPEPanicRestartCPU;
-  if (!restart && type != kPEHaltCPU) { return 0; }
-  if (type != kPEPanicRestartCPU) { gts7l_power_off (!restart); }
-  gts7l_last_write (type);
   __asm__ volatile ("dsb sy");
   if (restart && psHold) {
     *psHold = 0;
     __asm__ volatile ("dsb sy");
     spin (2000);
   }
-  psci (restart ? 0x84000009 : 0x84000008);  // SYSTEM_RESET : SYSTEM_OFF
-  spin (2000);
-  return -1;
+  for (int i = 0; i < 3; i++) {
+    psci (restart ? 0x84000009 : 0x84000008);  // SYSTEM_RESET : SYSTEM_OFF
+    spin (2000);
+  }
+}
+
+static int haltRestart (unsigned int type)
+{
+  if (type == kPEPanicRestartCPU) {
+    gts7l_last_write (type, nullptr, true);
+    gts7l_cut_power (true);
+    return -1;
+  }
+  return type == kPERestartCPU || type == kPEHaltCPU ? gts7l_finish (type, "the system") : 0;
 }
 
 extern "C" void gts7l_gpu_stop (void);  // package/Gts7lGpu
@@ -99,7 +107,7 @@ static void autoReset (thread_call_param_t, thread_call_param_t)
 {
   IOLog ("Gts7lPlatform: autoreset\n");
   gts7l_gpu_stop ();
-  haltRestart (kPERestartCPU);
+  gts7l_finish (kPERestartCPU, "autoreset");
 }
 
 // AMFI 等待 ApplePMGRNub 服务，然后读写它的 AON 寄存器。没有绑定 ApplePMGR 的 nub 读出 0xffffffff，
@@ -192,10 +200,11 @@ static bool publishFactoryData ()
 extern "C" void gts7l_cpufreq_log (void);  // CpuFrequency.cpp
 extern "C" void gts7l_performance_start (void);  // Performance.cpp
 
-// 在单独的线程里等其他核心都启动之后再读，不影响自动重启
+// 在单独的线程里等其他核心都启动，不影响自动重启
 static void LogCores (void *, wait_result_t)
 {
-  IOSleep (10000);
+  // 后面的调频和分配线程都要知道有哪些核心。等另外 7 个都启动，最多 10 秒
+  for (unsigned waited = 0; waited < 10000 && armcpu_smp_running < 7; waited += 100) { IOSleep (100); }
   LogCoreStartup ();
   gts7l_cpufreq_log ();
   cpu_broadcast_xcall_simple (TRUE, ReadCore, nullptr);
@@ -254,7 +263,6 @@ static void startLate (void *seconds, wait_result_t)
   IOSleep ((unsigned)(uintptr_t)seconds * 1000);
   IOLog ("Gts7lPlatform: starting the late drivers\n");
   gts7l_pen_start ();
-  IOSleep (6000);
   gts7l_audio_start ();
 }
 
