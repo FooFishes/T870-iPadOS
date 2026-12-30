@@ -11,7 +11,8 @@ size_t settings_put(uint8_t *data, size_t size, size_t room, const char *key, ui
 enum { SETTINGS_ABSENT = -1, SETTINGS_OTHER = -2, SETTINGS_UNKNOWN = -3 };
 int settings_get(const uint8_t *data, size_t size, const char *key);
 
-// 开机时要不要把「格式」改成 wanted。now 是现在的值；recorded：以前改过（或者看到过它已经是 wanted），有记录。
-// 有记录之后再出现的别的值是用户自己选的，不能改回去；整项消失则是设置被还原，要重新改
-enum settings_step { SETTINGS_KEEP, SETTINGS_CHANGE, SETTINGS_CHOSEN };          // 已经是；要改；用户另有选择
-enum settings_step settings_decide(int now, bool recorded, uint8_t wanted);
+// 开机时要不要把「格式」改成 wanted。now 是现在的值。以前改过（或者看到过它已经是 wanted）时留有记录，record 是打开记录文件的结果：
+// 0 表示有，ENOENT 表示没有，其他错误表示这次读不到。
+// 有记录之后再出现的别的值是用户自己选的，不能改回去；整项消失则是设置被还原，要重新改。读不到时不能当成没有，否则会改掉用户选的
+enum settings_step { SETTINGS_KEEP, SETTINGS_CHANGE, SETTINGS_CHOSEN, SETTINGS_WAIT };          // 已经是；要改；用户另有选择；不知道，这次什么也不改
+enum settings_step settings_decide(int now, int record, uint8_t wanted);

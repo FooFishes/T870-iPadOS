@@ -15,7 +15,8 @@ KEY = 'CAMUserPreferenceCaptureEncodingBehavior'
 SECOND = 'CAMUserPreferenceDidPerformSpatialOverCaptureHighEfficiencyUpgrade'
 GUARD = b'\xa5' * 64
 ABSENT, OTHER, UNKNOWN = -1, -2, -3
-KEEP, CHANGE, CHOSEN = range(3)
+KEEP, CHANGE, CHOSEN, WAIT = range(4)
+RECORDED, MISSING = 0, 2                    # 打开记录文件的结果；2 是 ENOENT
 
 
 def build(folder):
@@ -24,7 +25,7 @@ def build(folder):
     put, get, decide = (getattr(ctypes.CDLL(str(library)), f'settings_{name}') for name in ('put', 'get', 'decide'))
     put.restype, put.argtypes = ctypes.c_size_t, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_uint8]
     get.restype, get.argtypes = ctypes.c_int, [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
-    decide.argtypes = [ctypes.c_int, ctypes.c_bool, ctypes.c_uint8]
+    decide.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint8]
     return put, get, decide
 
 
@@ -86,8 +87,10 @@ def main():
             for result in filter(None, (new, both)):
                 assert change(put, result) == result and get(result, len(result), KEY.encode()) == 1 and len(plistlib.loads(result)) == count + 1 + (result is both)
         # 开机时的取舍：没有记录时改一次；有了记录，别的值都是用户选的；整项消失是还原了设置
-        assert [decide(now, False, 1) for now in (1, 0, 2, OTHER, ABSENT)] == [KEEP, CHANGE, CHANGE, CHANGE, CHANGE]
-        assert [decide(now, True, 1) for now in (1, 0, 2, OTHER, ABSENT)] == [KEEP, CHOSEN, CHOSEN, CHOSEN, CHANGE]
+        assert [decide(now, MISSING, 1) for now in (1, 0, 2, OTHER, ABSENT)] == [KEEP, CHANGE, CHANGE, CHANGE, CHANGE]
+        assert [decide(now, RECORDED, 1) for now in (1, 0, 2, OTHER, ABSENT)] == [KEEP, CHOSEN, CHOSEN, CHOSEN, CHANGE]
+        # 记录读不出来不等于没有（EPERM、EIO、ENOMEM、EACCES……）：这次什么也不改
+        assert all(decide(now, error, 1) == WAIT for now in (1, 0, 2, OTHER, ABSENT) for error in (1, 5, 12, 13, 20, 60, -1))
         # 键也可以存成 UTF-16。认不出时会多出一个同名的键，系统用哪一个就不一定了
         data = plistlib.dumps({KEY[:-1] + '名': 0, 'a': 1}, fmt=plistlib.FMT_BINARY)
         wide = data.replace((KEY[:-1] + '名').encode('utf-16-be'), KEY.encode('utf-16-be'))

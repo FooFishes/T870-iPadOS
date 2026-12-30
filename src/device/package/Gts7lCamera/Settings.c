@@ -100,8 +100,10 @@ int settings_get(const uint8_t *data, size_t size, const char *key) {
   return value;
 }
 
-enum settings_step settings_decide(int now, bool recorded, uint8_t wanted) {
-  return now == wanted ? SETTINGS_KEEP : recorded && now != SETTINGS_ABSENT ? SETTINGS_CHOSEN : SETTINGS_CHANGE;
+enum settings_step settings_decide(int now, int record, uint8_t wanted) {
+  enum { Missing = 2 };                        // ENOENT
+  if (record && record != Missing) return SETTINGS_WAIT;
+  return now == wanted ? SETTINGS_KEEP : !record && now != SETTINGS_ABSENT ? SETTINGS_CHOSEN : SETTINGS_CHANGE;
 }
 
 size_t settings_put(uint8_t *data, size_t size, size_t room, const char *key, uint8_t value) {

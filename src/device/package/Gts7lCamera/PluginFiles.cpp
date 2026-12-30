@@ -118,11 +118,20 @@ int replace(Steps *steps, const char *path, const uint8_t *data, size_t size, ui
   return file_replace(&all, &f);
 }
 
-bool exists(const char *path, vfs_context_t context) {
+// 0 表示有这个文件，否则是打开时的错误
+int look(const char *path, vfs_context_t context) {
   vnode_t node = nullptr;
-  if (vnode_open(path, FREAD, 0, 0, &node, context)) return false;
+  if (const int error = vnode_open(path, FREAD, 0, 0, &node, context)) return error;
   vnode_close(node, FREAD, context);
-  return true;
+  return 0;
+}
+
+struct Text { char text[12]; };
+Text described(int value) {                             // settings_get 的结果
+  Text t;
+  if (value >= 0) snprintf(t.text, sizeof(t.text), "%d", value);
+  else snprintf(t.text, sizeof(t.text), "%s", value == SETTINGS_ABSENT ? "not set" : "other");
+  return t;
 }
 
 // 返回值与 file_replace 相同。jpeg：之后照片用 JPEG
@@ -153,10 +162,14 @@ int choose_formats(Steps *steps, bool *jpeg) {
     }
   }
   if (node) vnode_close(node, FREAD, context);
-  const bool recorded = exists(chosen, context);
+  const int record = look(chosen, context);
   const int before = error ? static_cast<int>(SETTINGS_UNKNOWN) : settings_get(data, size, choices[0]);
-  if (before != SETTINGS_UNKNOWN && settings_decide(before, recorded, 1) == SETTINGS_CHOSEN) {
-    LOG("camera formats: the user chose %d, photos will FAIL until it is Most Compatible again", before);
+  const int second = error ? static_cast<int>(SETTINGS_UNKNOWN) : settings_get(data, size, choices[1]);
+  const settings_step step = before == SETTINGS_UNKNOWN ? SETTINGS_CHANGE : settings_decide(before, record, 1);      // 格式不认识时，下面也不会改
+  if (step == SETTINGS_CHOSEN || step == SETTINGS_WAIT) {
+    if (step == SETTINGS_CHOSEN) LOG("camera formats: the user chose %s, photos will FAIL until it is Most Compatible again", described(before).text);
+    else LOG("camera formats: the record cannot be read (%d), so the setting (%s) is left alone this time", record, described(before).text);
+    *jpeg = before == 1;
     IOFreeData(data, room);
     return FILE_UNCHANGED;
   }
@@ -167,11 +180,12 @@ int choose_formats(Steps *steps, bool *jpeg) {
   if (!error) error = !changed ? EFTYPE : changed > most ? EFBIG : changed == size ? static_cast<int>(FILE_UNCHANGED) : replace(steps, settings, data, changed, 0600, 501);
   if (data) IOFreeData(data, room);
   *jpeg = error <= 0;
-  if (*jpeg && !recorded) {                              // 改成之后才记。反过来的话，没有改成时会以为现在的值是用户选的
-    char text[48];
-    const int length = before == SETTINGS_ABSENT ? snprintf(text, sizeof(text), "format before: not set\n") : snprintf(text, sizeof(text), "format before: %d\n", before);
+  if (*jpeg && record) {                                 // 改成之后才记。反过来的话，没有改成时会以为现在的值是用户选的
+    const Text was = described(before), wasSecond = described(second);          // 第二项也改了，要能恢复，所以也记下
+    char text[80];
+    const int length = snprintf(text, sizeof(text), "format before: %s\nupgrade before: %s\n", was.text, wasSecond.text);
     const int result = replace(steps, chosen, reinterpret_cast<const uint8_t *>(text), static_cast<size_t>(length), 0644, 0);
-    LOG("camera formats: %.*s, record %s (%d)", length - 1, text, result > 0 ? "NOT written, a later choice will be changed back once" : "written", result);
+    LOG("camera formats: before %s, upgrade before %s, record %s (%d)", was.text, wasSecond.text, result > 0 ? "NOT written, a later choice will be changed back once" : "written", result);
   }
   return error;
 }
