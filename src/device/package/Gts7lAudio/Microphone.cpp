@@ -364,6 +364,13 @@ void rehearse() {
     measure("both microphones stopped", &mic_codec_silence[0], 1);
   }
   undo(MIC_RUN);
+
+  // 系统会反复开始和停止，所以再来一次
+  if (!advance(MIC_RUN)) return;
+  clearLevel();
+  IOSleep(1000);
+  logStream("second recording");
+  undo(MIC_RUN);
 }
 
 // 等系统改变主意。录音的前 30 秒每 5 秒记一次音量
