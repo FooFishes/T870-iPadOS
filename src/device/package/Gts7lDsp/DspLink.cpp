@@ -49,7 +49,7 @@ bool Link::openStates() {
   // 编号的含义见设备树的 qcom,smp2p-dsps 和 qcom,smp2p-lpass
   smp2p_prepare(item, localHost, facts->host);
   smp2p_add(item, "master-kernel");
-  if (facts->sensorSupply) smp2p_add(item, "sleepstate"); else smp2p_add(item, "rdbg");
+  if (facts->sensorSupply) smp2p_set(item, smp2p_add(item, "sleepstate"), SMP2P_AWAKE); else smp2p_add(item, "rdbg");
   smp2p_publish(item);
   stateOut = item;
   dsp::listen(facts->client, signalState);
