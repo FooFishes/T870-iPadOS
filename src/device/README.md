@@ -16,6 +16,7 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `package/Gts7lPcie` | 0 号 PCIe 控制器，另一端是 Wi‑Fi 芯片 QCA6390：经 RPMh 供电，打开时钟和 PHY，建立链路。`PcieDevice.h` 是给网卡驱动用的接口 |
 | `package/Gts7lWifi` | Wi‑Fi 驱动里属于本机的部分：给网卡划定 96 MiB 内存窗口、接收中断、启动 Linux 的 ath11k；`WifiStation.c` 和 `WifiKeys.c` 负责选择网络和 WPA2 握手；`WifiInterface.cpp` 和 `NetworkStack.cpp` 向 iPadOS 提供网卡 `en0`，`WifiSystem.c` 回答系统的查询、扫描和连接请求。正在开发，默认关闭 |
 | `package/Gts7lBluetooth` | 蓝牙驱动：经串口启动 QCA6390、装入固件和设置，再用内核控制接口 `com.apple.uart.sk.bluetooth` 交给 iPadOS 的 `bluetoothd`。博通专用的命令由驱动回答“不支持”。协议部分是纯 C，在 `tests/` 里有电脑上的测试 |
+| `package/Gts7lDsp` | 启动传感器处理器（SLPI）和音频处理器（ADSP），经公共内存和它们通信，给前者提供配置文件，读出加速度、陀螺仪、磁场和光线。`RemoteProcessor.h` 是给其他驱动用的接口。协议部分是纯 C，在 `tests/` 里有电脑上的测试。还没有在平板上运行过，默认关闭 |
 | `package/Gts7lGpu` | Adreno 650 驱动：供电、GMU、GPU 的 SMMU、命令处理器、中断。内存管理、进程隔离和用户接口用上游的 `drivers/Adreno740`，命令环和 SMMU 上下文是自己写的。硬件之外的计算是纯 C，在 `tests/` 里有电脑上的测试 |
 | `package/Common` | 各驱动共用的寄存器访问函数 |
 | `scripts/` | 编译上面各部分，并对照内核缓存核对苹果驱动的布局 |
@@ -34,6 +35,8 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `gts7l-wifi-only=名称` | 测试用：只列出并只允许加入这一个网络，无人值守时不会误连别人的网络 |
 | `gts7l-wifi-log=掩码` | 打开 ath11k 的调试日志，数值是它的 `ath11k_debug_mask` |
 | `gts7l-bluetooth=N` | 1 只启动蓝牙芯片；2 另外交给 iPadOS 使用；0 关闭（默认） |
+| `gts7l-dsp=N` | 协处理器启动到第几步：1 只读状态，2 供电，3 装载固件并启动，4 等它就绪，5 GLINK 通道，6 消息网络和服务列表，7 给传感器进程提供文件，8 读传感器，9 另外每秒把读数写进日志；0 关闭（默认） |
+| `gts7l-dsp-use=N` | 开机时启动哪一颗：1 传感器处理器（默认），2 音频处理器，3 两颗，0 等别的驱动需要时才启动 |
 | `gts7l-health=1` | 定时把温度、电量和频率记进 `gts7l-health.txt` |
 | `gts7l-trace=N` | 记录进程号不大于 N 的进程的系统调用 |
 | `gts7l-stuck=名称/名称` | 报告这些程序里停住超过 10、30、90、270 秒的线程和调用栈，用 `src/system/stuck.py` 换成函数名 |
@@ -67,6 +70,10 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 ## 蓝牙固件
 
 固件 `htbtfw20.tlv` 和设置 `htnv20.bin` 取自平板自己的分区备份，放在 `t870/firmware/bt`，不在仓库里；没有它们时照样能编译，只是没有蓝牙。协议部分用 `package/Gts7lBluetooth/tests/run.sh` 检查。
+
+## 协处理器
+
+固件 `slpi.*` 和 `adsp.*` 取自平板自己的分区备份，放在 `t870/firmware/slpi` 和 `t870/firmware/adsp`；传感器配置 `sns_reg_config` 和 `config/*.json` 取自 vendor 分区的 `etc/sensors`，放在 `t870/firmware/dsp`。都不在仓库里；没有它们时照样能编译，驱动在需要它们之前停下。三者使 boot 镜像增加约 15 MB。传感器的出厂校准在 `persist` 分区，这里不读取，所以读数未经校准。协议部分用 `package/Gts7lDsp/tests/run.sh` 在电脑上检查。
 
 ## GPU 固件
 
