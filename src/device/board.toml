@@ -17,7 +17,7 @@ include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot",
 defconfig = "gts7lwifi_defconfig"
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8250.config", "os:configs/ipados.config"]
 patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "device:patches/xnu/upstream-deps.series", "os:patches/xnu/series", "device:patches/xnu/series"]
-# 数组会整体替换继承值：component:AppleKeyStoreState 和最后六项是本机的，其余与上游 arm64 配置相同
+# 数组会整体替换继承值：component:AppleKeyStoreState 和最后七项是本机的，其余与上游 arm64 配置相同
 archives = [
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
@@ -32,6 +32,7 @@ archives = [
   "build-gts7l-platform.py",
   "build-gts7l-ufs.py",
   "build-gts7l-touch.py",
+  "build-gts7l-power.py",
   "build-gts7l-gpu.py",
   "build-gts7l-display.py",
 ]

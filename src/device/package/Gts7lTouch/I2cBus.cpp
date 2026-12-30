@@ -2,22 +2,20 @@
 #include <IOKit/IOLib.h>
 #include "../Gts7lUfs/UfsCore.h"
 
-#define LOG(format, ...) IOLog("Gts7lTouch: " format "\n", ##__VA_ARGS__)
+#define LOG(format, ...) IOLog("Gts7lI2c: " format "\n", ##__VA_ARGS__)
 
 namespace {
 // 地址写在这里而不在设备树里：上游生成系统用的设备树时，不接受 16 MiB 以下的寄存器地址
-constexpr uint64_t engineBase = 0x994000;
 constexpr uint64_t gccClocks = 0x117000, gccCore = 0x123000, gccVote = 0x152000;
-constexpr unsigned voteRegister = 0x008, sourceConfig = 0x604;
+constexpr unsigned voteRegister = 0x008;
 struct Clock { const char *name; bool core; unsigned status, vote; };
-constexpr Clock clocks[] = {
-  {"core 2x", true, 0x008, 9}, {"core", true, 0x000, 8}, {"m-ahb", false, 0x004, 6}, {"s-ahb", false, 0x008, 7}, {"engine", false, 0x5fc, 15},
+constexpr Clock sharedClocks[] = {
+  {"core 2x", true, 0x008, 9}, {"core", true, 0x000, 8}, {"m-ahb", false, 0x004, 6}, {"s-ahb", false, 0x008, 7},
 };
 constexpr uint32_t clockOff = 1u << 31, clockHardwareGated = 1u << 1;
 
 // 引脚控制器的北区，每个引脚一页
 constexpr uint64_t pins = 0xf900000;
-constexpr unsigned busPins[] = {12, 13}, pinInterrupt = 15;   // 数据、时钟；芯片的中断输出
 enum PinRegister : unsigned { pinControl = 0, pinLevel = 4, pinInterruptConfig = 8, pinInterruptStatus = 12 };
 
 constexpr uint64_t smmuBase = 0x15000000, smmuSize = 0x100000;
@@ -45,15 +43,17 @@ bool I2cBus::openClocks() {
   Registers main, core, vote;
   bool ok = main.adopt(mapPhysical(gccClocks, 0x1000)) && core.adopt(mapPhysical(gccCore, 0x1000)) && vote.adopt(mapPhysical(gccVote, 0x1000, 0));
   // 时钟源要是 19.2 MHz 的晶振，不分频；引导程序留下的就是这样
-  if (ok && (main.read(sourceConfig) & 0x71f) > 1) { LOG("unexpected clock source %08x", main.read(sourceConfig)); ok = false; }
-  for (const Clock &c : clocks) {
-    if (!ok) break;
+  if (ok && (main.read(settings.sourceConfig) & 0x71f) > 1) { LOG("unexpected clock source %08x", main.read(settings.sourceConfig)); ok = false; }
+  auto open = [&](const Clock &c) {
+    if (!ok) return;
     uint32_t value = 0;
     vote.write(voteRegister, vote.read(voteRegister) | 1u << c.vote);
     // 硬件自动开关的时钟空闲时显示为关闭，不用等
     for (int i = 0; i < 200 && ((value = (c.core ? core : main).read(c.status)) & clockOff) && !(value & clockHardwareGated); i++) IODelay(5);
     if ((value & clockOff) && !(value & clockHardwareGated)) { LOG("clock %s did not start (%08x)", c.name, value); ok = false; }
-  }
+  };
+  for (const Clock &c : sharedClocks) open(c);
+  open({"engine", false, settings.clockStatus, settings.clockVote});
   main.release(); core.release(); vote.release();
   return ok;
 }
@@ -97,7 +97,7 @@ bool I2cBus::openStream() {
 }
 
 bool I2cBus::configurePins() {
-  for (unsigned pin : busPins) {
+  for (unsigned pin : settings.pins) {
     Registers p;
     if (!p.adopt(mapPhysical(pins + 0x1000 * pin, 0x1000, 0))) return false;
     uint32_t before = p.read(pinControl);
@@ -105,7 +105,8 @@ bool I2cBus::configurePins() {
     LOG("pin %u: %08x -> %08x, level %u", pin, before, p.read(pinControl), p.read(pinLevel) & 1);
     p.release();
   }
-  if (!interruptPin.adopt(mapPhysical(pins + 0x1000 * pinInterrupt, 0x1000, 0))) return false;
+  if (settings.interrupt < 0) return true;
+  if (!interruptPin.adopt(mapPhysical(pins + 0x1000 * static_cast<unsigned>(settings.interrupt), 0x1000, 0))) return false;
   interruptPin.write(pinControl, 0);           // 普通输入
   // 只让硬件记住下降沿（RAW_STATUS_EN），不向 CPU 发中断
   interruptPin.write(pinInterruptConfig, (interruptPin.read(pinInterruptConfig) & ~0x1fu) | 1u << 4 | 2u << 2 | 1u << 1);
@@ -119,12 +120,21 @@ bool I2cBus::takeInterrupt() {
   return true;
 }
 
-bool I2cBus::start() {
-  if (!openClocks() || !engine.adopt(mapPhysical(engineBase, 0x4000, 0))) return false;
+bool I2cBus::prepare() {
+  if (!openClocks() || !engine.adopt(mapPhysical(settings.engine, 0x4000, 0))) return false;
   uint32_t revision = engine.read(firmwareRevision);
-  LOG("engine firmware %08x, register access %s", revision, engine.read(fifoDisabled) & 1 ? "disabled" : "available");
+  LOG("engine %llx firmware %08x, register access %s", settings.engine, revision, engine.read(fifoDisabled) & 1 ? "disabled" : "available");
   if ((revision >> 8 & 0xff) != protocolI2c) { LOG("engine is not configured for I2C"); return false; }
-  if (!openStream() || !configurePins()) return false;
+  return openStream() && configurePins();
+}
+
+bool I2cBus::start() {
+  // 时钟和 SMMU 是各条总线共用的，两个线程同时登记会产生重复的 SMMU 项
+  static bool busy;
+  while (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) IOSleep(1);
+  const bool prepared = prepare();
+  __atomic_clear(&busy, __ATOMIC_RELEASE);
+  if (!prepared) return false;
 
   // 引擎不与 CPU 缓存保持一致，所以用非缓存映射
   buffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,

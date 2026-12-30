@@ -5,7 +5,7 @@ CONFIG_XNU_DT_PANIC_REGION=y
 CONFIG_XNU_ARM64_16K_PAGES=y
 CONFIG_XNU_NATIVE_CS_HASH_CACHE=n
 # 本机没有提供的可选接口（scripts/build-absent-symbols.py）和本机的内核模块（package/）
-CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/absent-symbols/libAbsentSymbols.a {tree}/build/gts7l-platform/libGts7lPlatform.a {tree}/build/gts7l-ufs/libGts7lUfs.a {tree}/build/gts7l-touch/libGts7lTouch.a {tree}/build/gts7l-gpu/libGts7lGpu.a {tree}/build/apple-key-store-state/libAppleKeyStoreState.a"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/absent-symbols/libAbsentSymbols.a {tree}/build/gts7l-platform/libGts7lPlatform.a {tree}/build/gts7l-ufs/libGts7lUfs.a {tree}/build/gts7l-touch/libGts7lTouch.a {tree}/build/gts7l-power/libGts7lPower.a {tree}/build/gts7l-gpu/libGts7lGpu.a {tree}/build/apple-key-store-state/libAppleKeyStoreState.a"
 # 从我们自己的 UFS 驱动启动系统卷。驱动逐块校验（package/Gts7lUfs/RootPolicy.h），内核据此接受根卷，
 # 再把 SystemOS 卷以 union 方式叠加到根目录
 CONFIG_XNU_BOARD_VERIFIED_STORAGE=y

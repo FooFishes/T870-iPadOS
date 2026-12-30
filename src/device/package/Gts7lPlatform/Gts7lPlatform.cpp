@@ -205,6 +205,7 @@ extern "C" void gts7l_cpufreq_start (void);  // CpuFrequency.cpp
 extern "C" void gts7l_ufs_start (void);  // package/Gts7lUfs
 extern "C" void gts7l_touch_start (void);  // package/Gts7lTouch
 extern "C" void gts7l_gpu_start (void);  // package/Gts7lGpu
+extern "C" void gts7l_power_start (void);  // package/Gts7lPower
 
 extern "C" void gts7l_platform_start (void)
 {
@@ -244,6 +245,7 @@ extern "C" void gts7l_platform_start (void)
     thread_deallocate (thread);
   }
 
+  gts7l_power_start ();
   gts7l_ufs_start ();
   gts7l_touch_start ();
   gts7l_gpu_start ();

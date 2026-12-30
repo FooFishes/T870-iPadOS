@@ -102,10 +102,13 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static int
  load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
  {
-@@ -8191,5 +8285,17 @@
+@@ -8191,5 +8285,20 @@
  	boot_progress_stage("SystemOS mount returned");
  	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
  #endif
++	/* The platform expert reports no time, so the calendar still starts in 1970 here. */
++	extern void gts7l_clock_start(void);
++	gts7l_clock_start();
 +	/* Weather, Notes, Calendar and the other removable apps ship in the system volume's own /private/var, which the data
 +	 * volume is about to cover. A restore copies them into the data volume and installs them during the first setup, which
 +	 * is skipped here. As built-in apps they need no copy and no installation. gts7l-apps=0 leaves them out. */

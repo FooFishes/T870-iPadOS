@@ -19,6 +19,7 @@ enum : unsigned { State = 0x20, Control = 0xb0, Table = 0x100, Request = 0x320, 
 
 unsigned  mMode;
 unsigned  mMeasured[8];  // MHz
+unsigned  mLast[3];      // 各域的最高一档，0 表示没有接管
 
 // 频率表的一行：[31:30] 为 0 时固定用 300 MHz，否则是 19.2 MHz 的倍数
 unsigned Megahertz (uint32_t row) { return (row >> 30) == 0 ? 300 : (row & 0xff) * 192 / 10; }
@@ -57,6 +58,7 @@ void LogDomain (const Domain &domain)
     // 控制寄存器的最低位表示每个核心有自己的请求
     unsigned  requests = (registers.read (Control) & 1) != 0 ? domain.Cpus : 1;
     for (unsigned i = 0; i < requests; i++) { registers.write (Request + 4 * i, last); }
+    mLast[&domain - mDomains] = last;
   }
   registers.release ();
 }
@@ -69,6 +71,21 @@ extern "C" void gts7l_cpufreq_start (void)
   int  cpu = cpu_number ();
   IOLog ("Gts7lCpuFrequency: cpu %d runs at %u MHz\n", cpu, (cpu >= 0) && (cpu < 8) ? mMeasured[cpu] : 0);
   for (const Domain &domain : mDomains) { LogDomain (domain); }
+}
+
+// 每个域都比最高一档低 rows 档，不低于表里的第二行。返回最多能降几档
+extern "C" int gts7l_cpufreq_reduce (int rows)
+{
+  static Registers  registers[3];
+  unsigned          limit = 0;
+  for (unsigned d = 0; d < 3; d++) {
+    if ((mLast[d] == 0) || ((registers[d].base == nullptr) && !registers[d].adopt (mapPhysical (mDomains[d].Address, 0x1000, 0)))) { continue; }
+    unsigned  row = mLast[d] > (unsigned)rows + 1 ? mLast[d] - (unsigned)rows : 1;
+    unsigned  requests = (registers[d].read (Control) & 1) != 0 ? mDomains[d].Cpus : 1;
+    for (unsigned i = 0; i < requests; i++) { registers[d].write (Request + 4 * i, row); }
+    limit = max (limit, mLast[d] - 1);
+  }
+  return static_cast<int> (limit);
 }
 
 // 所有核心都启动之后调用

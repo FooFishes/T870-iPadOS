@@ -11,6 +11,7 @@
 //       t秒               只截图
 //       t秒:横.纵          点一下
 //       t秒:横.纵.横.纵[.毫秒]   从一处划到另一处，默认 200 毫秒
+//       t秒:k按键          按一下实体按键：1 主屏幕，2 电源，4 音量上，8 音量下
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOCatalogue.h>
 #include <IOKit/IOLib.h>
@@ -182,6 +183,11 @@ void demonstrate() {
   slide(move.x0, move.y0, move.x1, move.y1, 192);
 }
 
+}  // namespace
+
+extern "C" void gts7l_buttons(uint8_t pressed) { if (buttons) buttons->send(&pressed, 1); }
+
+namespace {
 // 参数 gts7l-script 的内容，边走边读
 class Script {
   char text[640] = {};
@@ -203,9 +209,11 @@ public:
   void run(uint32_t now) {
     if (shotDue && now >= shotDue) { shotDue = 0; gts7l_screenshot(++shots); }
     if (!due || now < due || shotDue) return;
-    uint32_t v[5] = {}, count = 0;
+    uint32_t v[5] = {}, count = 0, key = 0;
+    if (*at == ':' && at[1] == 'k') { at += 2; number(&key); }
     if (*at == ':') do at++; while (count < 5 && number(&v[count]) && ++count && *at == '.');
-    LOG("script at %u s, screenshot %u: %u numbers %u %u %u %u", now, shots + 1, count, v[0], v[1], v[2], v[3]);
+    LOG("script at %u s, screenshot %u: key %u, %u numbers %u %u %u %u", now, shots + 1, key, count, v[0], v[1], v[2], v[3]);
+    if (key) { gts7l_buttons(static_cast<uint8_t>(key)); IOSleep(100); gts7l_buttons(0); }
     const bool inside = v[0] < TOUCH_WIDTH && v[2] < TOUCH_WIDTH && v[1] < TOUCH_HEIGHT && v[3] < TOUCH_HEIGHT;
     if (count == 2 && inside) slide(v[0], v[1], v[0], v[1], 72);
     if (count >= 4 && inside) slide(v[0], v[1], v[2], v[3], count == 5 ? v[4] : 200);
@@ -215,7 +223,8 @@ public:
 };
 
 class Nt36523 {
-  I2cBus bus;
+  // 设备树 i2c@994000：第 5 个引擎，引脚 12 和 13，芯片的中断输出接 15 号引脚
+  I2cBus bus{{0x994000, 0x604, 0x5fc, 15, {12, 13}, 15}};
   struct nvt_info info = {};
   bool selectReports() {
     const uint8_t page[] = {0xFF, NVT_REPORT_PAGE >> 16, NVT_REPORT_PAGE >> 8 & 0xFF};
