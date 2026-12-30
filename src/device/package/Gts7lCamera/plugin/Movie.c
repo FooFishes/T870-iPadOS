@@ -1,6 +1,8 @@
 // 录像经过 CMCapture 的三处：麦克风节点（取声音）、声音转换节点（编成 AAC）、文件节点（写进 MOV）。出错时系统会写断言，
 // 但一切正常而没有声音、或者声音和画面错开时，它什么也不说。这里在每一处记下数量和时间，只记数字，不记声音和画面。
-// 有麦克风时，整个会话改用声音设备的时钟，画面的时间由系统换算过去，所以两者写进文件的时间可以直接相减
+// 有麦克风时，整个会话改用声音设备的时钟，画面的时间由系统换算过去，所以两者写进文件的时间可以直接相减。
+// 声音的时间戳如果比画面晚很多，停止之后系统会一直等到声音的时间追上来。要分清是时间戳错了还是交得晚，就要知道同一时刻请求、拍摄和交付各在什么时候，
+// 所以在文件协调节点（声音和画面第一次到一处的地方）也看一眼，全部换算到系统的时钟上，见 show_clocks
 #include "Movie.h"
 #include "Link.h"
 #include "Objc.h"
@@ -21,6 +23,12 @@ static bool shared;                                            // 转换节点�
 static Boolean (*open_microphone)(object, selector, object *);
 static void (*convert)(object, selector, CMSampleBufferRef, object);
 static void (*write)(object, selector, CMSampleBufferRef, object);
+static void (*coordinate)(object, selector, CMSampleBufferRef, object);
+static int (*begin)(object, selector, object settings, object video, float rate, const CMTime *stop, const CMTime *after);
+static void (*end)(object, selector, int error);
+static CMClockRef microphone_clock;                            // 有声音时会话用的时钟
+static bool listening;                                         // 麦克风开始了，还没有声音到过协调节点
+static struct { double stamp, came; } passed[2];               // 最近到协调节点的一份画面和声音：时间戳（会话的时钟），到的时候（系统的时钟）。came 为 0：还没有
 
 static struct node *node_of(struct node *list, object self) {
   static uint64_t clock;
@@ -63,8 +71,58 @@ static void show_format(const char *what, CMFormatDescriptionRef format) {
            a->channels, a->bits, a->packet_frames);
 }
 
+static double now(CMClockRef clock) { return seconds(CMClockGetTime(clock)); }
+// 会话的时间换算到系统的时钟：加上此刻两者之差。原来的时间戳 = 写出来的 - 现在 + 会话的时钟。
+// 麦克风关掉以后会话又用回系统的时钟，所以两秒之内有过声音才用它的
+static void show_clocks(const char *what) {
+  CMClockRef host = CMClockGetHostTimeClock(), session = host;
+  double taken[2], came[2];
+  const double at = now(host);
+  pthread_mutex_lock(&lock);
+  if (microphone_clock && passed[1].came && at - passed[1].came < 2) session = (CMClockRef)CFRetain(microphone_clock);
+  for (int i = 0; i < 2; i++) { taken[i] = passed[i].stamp; came[i] = passed[i].came; }
+  pthread_mutex_unlock(&lock);
+  const double shown = now(session), behind = now(host) - shown;
+  if (session != host) CFRelease(session);
+  link_log("movie: %s at %.3f s, session clock %.3f s; last picture taken at %.3f s, came at %.3f s; last sound taken at %.3f s, came at %.3f s", what, at, shown,
+           came[0] ? taken[0] + behind : 0, came[0], came[1] ? taken[1] + behind : 0, came[1]);
+}
+
+static void show_passing(object self, selector name, CMSampleBufferRef buffer, object input) {
+  const uint32_t type = (uint32_t)(uintptr_t)send(input, "mediaType");
+  // 命令也是一份「样本」，里面一个也没有
+  if (buffer && (type == PICTURE || type == SOUND) && CMSampleBufferGetNumSamples(buffer) > 0) {
+    const bool is_sound = type == SOUND;
+    const double stamp = seconds(CMSampleBufferGetPresentationTimeStamp(buffer)), at = now(CMClockGetHostTimeClock());
+    pthread_mutex_lock(&lock);
+    passed[is_sound].stamp = stamp;
+    passed[is_sound].came = at;
+    const bool first = is_sound && listening;
+    if (first) listening = false;
+    pthread_mutex_unlock(&lock);
+    if (first) show_clocks("first sound came");
+  }
+  coordinate(self, name, buffer, input);
+}
+static int show_begin(object self, selector name, object settings, object video, float rate, const CMTime *stop, const CMTime *after) {
+  show_clocks("recording asked for");
+  return begin(self, name, settings, video, rate, stop, after);
+}
+static void show_stop(object self, selector name, int error) {
+  char what[40];
+  snprintf(what, sizeof(what), "stop asked for (%d)", error);
+  show_clocks(what);
+  end(self, name, error);
+}
+
 static Boolean show_microphone(object self, selector name, object *error) {
   const Boolean opened = open_microphone(self, name, error);
+  CMClockRef clock = opened ? (CMClockRef)send(self, "clock") : NULL, old = NULL;
+  if (clock) CFRetain(clock);
+  pthread_mutex_lock(&lock);
+  if (opened) { old = microphone_clock; microphone_clock = clock; listening = true; }
+  pthread_mutex_unlock(&lock);
+  if (old) CFRelease(old);
   if (opened) show_format("movie: microphone started", send(send(send(self, "output"), "format"), "formatDescription"));
   else link_log("movie: the microphone did NOT start (%d)", error ? (int)(intptr_t)send(*error, "code") : 0);
   return opened;
@@ -135,7 +193,11 @@ static void show_written(object self, selector name, CMSampleBufferRef buffer, o
       if (trim) link_log("movie: the first %d us of the sound are padding", (int)(padding * 1000000));
     }
     char action[24] = "", what[96];
-    if (wanted) text_of(wanted, action, sizeof(action));
+    if (wanted) {
+      text_of(wanted, action, sizeof(action));
+      snprintf(what, sizeof(what), "%s reaches the %s of the file", action, is_sound ? "sound" : "picture");
+      show_clocks(what);
+    }
     if (ended.buffers) show_end(is_sound ? "sound" : "picture", &ended, action);
     if (silent) link_log("movie: NO encoded sound until %s", action);
     snprintf(what, sizeof(what), "sound before encoding%s%s", ended.buffers ? "" : ", nothing encoded,", together ? ", all recordings together," : "");
@@ -152,5 +214,8 @@ void movie_start(void) {
   const bool a = replace_method("BWAudioSourceNode", "start:", (void *)show_microphone, (void **)&open_microphone);
   const bool b = replace_method("BWAudioConverterNode", "renderSampleBuffer:forInput:", (void *)show_plain, (void **)&convert);
   const bool c = replace_method("BWQuickTimeMovieFileSinkNode", "renderSampleBuffer:forInput:", (void *)show_written, (void **)&write);
-  if (!a || !b || !c) link_log("recordings will not be logged completely (%d, %d, %d)", a, b, c);
+  const bool d = replace_method("BWFileCoordinatorNode", "renderSampleBuffer:forInput:", (void *)show_passing, (void **)&coordinate);
+  const bool e = replace_method("BWFileCoordinatorNode", "startRecordingWithSettings:videoSettings:maxFrameRate:stopAtPTS:startAfterPTS:", (void *)show_begin, (void **)&begin);
+  const bool f = replace_method("BWFileCoordinatorNode", "stopRecordingWithErrorCode:", (void *)show_stop, (void **)&end);
+  if (!a || !b || !c || !d || !e || !f) link_log("recordings will not be logged completely (%d, %d, %d, %d, %d, %d)", a, b, c, d, e, f);
 }

@@ -303,9 +303,18 @@ static void encoders(void) {
 static unsigned written;
 static void plain_write(const void *self, const void *name, CMSampleBufferRef s, const void *input) { (void)self; (void)name; (void)s; (void)input; written++; }
 static Boolean plain_microphone(const void *self, const void *name, const void **error) { (void)self; (void)name; (void)error; return true; }
-struct method methods[4] = {{"BWAudioSourceNode", "start:", (void *)plain_microphone}, {"BWAudioConverterNode", "renderSampleBuffer:forInput:", (void *)plain_write},
+static int plain_begin(const void *self, const void *name, const void *settings, const void *video, float rate, const CMTime *stop, const CMTime *after) {
+  (void)self; (void)name; (void)settings; (void)video;
+  written += rate == 30 && stop->value == 7 && after->value == 8;
+  return -5;
+}
+static void plain_end(const void *self, const void *name, int error) { (void)self; (void)name; written += error == 3; }
+struct method methods[7] = {{"BWFileCoordinatorNode", "renderSampleBuffer:forInput:", (void *)plain_write},
+                            {"BWFileCoordinatorNode", "startRecordingWithSettings:videoSettings:maxFrameRate:stopAtPTS:startAfterPTS:", (void *)plain_begin},
+                            {"BWFileCoordinatorNode", "stopRecordingWithErrorCode:", (void *)plain_end},
+                            {"BWAudioSourceNode", "start:", (void *)plain_microphone}, {"BWAudioConverterNode", "renderSampleBuffer:forInput:", (void *)plain_write},
                             {"BWQuickTimeMovieFileSinkNode", "renderSampleBuffer:forInput:", (void *)plain_write}};
-enum { MICROPHONE, CONVERTER, FILES };
+enum { COORDINATOR, BEGIN, END, MICROPHONE, CONVERTER, FILES };
 static void feed(int which, const void *self, uint32_t type, CMSampleBufferRef s) {
   ((void (*)(const void *, const void *, CMSampleBufferRef, const void *))methods[which].code)(self, "renderSampleBuffer:forInput:", s, &type);
   CFRelease(s);
@@ -377,6 +386,49 @@ static void unencoded(void) {
   CHECK(logged("sound before encoding until Stop: 6 buffers, 6000 samples") == 1 && logged("all recordings together") == together, "");
 }
 
+// 请求、画面和声音的时间都换到系统的时钟上。会话的时钟慢 20 秒；声音的时间戳又多减了一次，就能看出它晚了 20 秒，而画面没有
+static double now(void) { return (double)mach_absolute_time() / 1e9; }
+static void clocks(const char *what, double *at, double *session, double *picture, double *picture_came, double *sound, double *sound_came) {
+  char line[400] = "";
+  last_line(what, line, sizeof(line));
+  const char *a = strstr(line, " at ");
+  CHECK(a && sscanf(a, " at %lf s, session clock %lf s; last picture taken at %lf s, came at %lf s; last sound taken at %lf s, came at %lf s", at, session, picture, picture_came, sound, sound_came) == 6,
+        "%s: %s", what, line);
+}
+static bool near(double a, double b) { return a - b < 1 && b - a < 1; }              // 电脑忙时会耽搁，所以要分辨的都差几秒
+static void timing(void) {
+  static const int coordinator, file;
+  const struct { uint32_t type; CFTypeRef clock; } microphone = {0, CFSTR("audio device")};
+  int (*const begin)(const void *, const char *, const void *, const void *, float, const CMTime *, const CMTime *) = (void *)methods[BEGIN].code;
+  double at, session, picture, picture_came, sound, sound_came;
+  const CMTime until = {7, 1, 1, 0}, after = {8, 1, 1, 0};
+  written = 0;
+  // 没有麦克风：会话用的就是系统的时钟。请求照样传下去，结果也不变
+  feed(COORDINATOR, &coordinator, 'vide', sample(now() - 5, 1 / 30.0, 1, NULL, 0));
+  double asked = now();
+  CHECK(begin(&coordinator, "start", NULL, NULL, 30, &until, &after) == -5 && written == 2, "%u", written);
+  clocks("recording asked for", &at, &session, &picture, &picture_came, &sound, &sound_came);
+  CHECK(near(at, asked) && near(session, asked) && near(picture, asked - 5) && near(picture_came, asked) && !sound_came, "%f %f %f %f", at - asked, session - asked, picture - asked, sound_came);
+
+  session_behind = 20;
+  CHECK(((Boolean (*)(const void *, const char *, const void **))methods[MICROPHONE].code)(&microphone, "start:", NULL), "");
+  feed(COORDINATOR, &coordinator, 'vide', sample(now() - 25, 1 / 30.0, 1, NULL, 0));
+  feed(COORDINATOR, &coordinator, 'vide', sample(0, 0, 0, "Start", 0));                                   // 只有命令，不算画面
+  feed(COORDINATOR, &coordinator, 'soun', sample(now() - 40, 0.02, 1024, NULL, 0));
+  asked = now();
+  clocks("first sound", &at, &session, &picture, &picture_came, &sound, &sound_came);
+  CHECK(near(at, asked) && near(session, asked - 20) && near(picture, asked - 5) && near(sound, asked - 20) && near(sound_came, asked), "%f %f %f", session - asked, picture - asked, sound - asked);
+  feed(COORDINATOR, &coordinator, 'soun', sample(now() - 40, 0.02, 1024, NULL, 0));
+  CHECK(logged("first sound came") == 1, "%u", logged("first sound came"));
+  ((void (*)(const void *, const char *, int))methods[END].code)(&coordinator, "stop", 3);
+  clocks("stop asked for (3)", &at, &session, &picture, &picture_came, &sound, &sound_came);
+  CHECK(near(at, asked) && near(session, asked - 20) && near(picture, asked - 5) && near(sound, asked - 20) && near(sound_came, asked), "%f %f %f", session - asked, picture - asked, sound - asked);
+  feed(FILES, &file, 'soun', sample(0, 0, 0, "Stop", 0));
+  clocks("Stop reaches the sound of the file", &at, &session, &picture, &picture_came, &sound, &sound_came);
+  CHECK(written == 8, "%u", written);
+  session_behind = 0;
+}
+
 int main(void) {
   // 插件可能在内核核对文件之前就连上。那时记下的结果是旧的，再问一次才知道
   kernel_publish();
@@ -395,6 +447,7 @@ int main(void) {
   encoders();
   movies();
   unencoded();
+  timing();
   CFRelease(stream);
   CHECK(!logged("NOT given back") && !logged("does NOT start") && !logged("map buffer"), "");
   printf("%s\n", failures ? "FAILED" : "all checks passed");

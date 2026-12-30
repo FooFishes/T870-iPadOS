@@ -163,6 +163,10 @@ const CMBaseVTable *CMBaseObjectGetVTable(CMBaseObjectRef o) { return o->table; 
 unsigned long FigCaptureStreamGetClassID(void) { return 1; }
 unsigned long VTVideoEncoderGetClassID(void) { return 2; }
 CMTime CMClockMakeHostTimeFromSystemUnits(uint64_t at) { return (CMTime){(int64_t)at, 1000000000, 1, 0}; }
+double session_behind;
+static CFTypeRef host_clock(void) { static CFTypeRef clock; if (!clock) clock = CFStringCreateWithCString(NULL, "host", 0); return clock; }
+CMClockRef CMClockGetHostTimeClock(void) { return (CMClockRef)host_clock(); }
+CMTime CMClockGetTime(CMClockRef clock) { return (CMTime){(int64_t)mach_absolute_time() - (clock == (CMClockRef)host_clock() ? 0 : (int64_t)(session_behind * 1e9)), 1000000000, 1, 0}; }
 CMTime CMTimeMakeFromDictionary(CFDictionaryRef d) { double s = 0; CFNumberGetValue(CFDictionaryGetValue(d, CFSTR("seconds")), kCFNumberDoubleType, &s); return (CMTime){(int64_t)(s * 1e6), 1000000, 1, 0}; }
 OSStatus CMVideoFormatDescriptionCreate(CFAllocatorRef a, uint32_t type, int32_t w, int32_t h, CFDictionaryRef e, CMFormatDescriptionRef *out) {
   (void)a; (void)type; (void)w; (void)h; (void)e;
