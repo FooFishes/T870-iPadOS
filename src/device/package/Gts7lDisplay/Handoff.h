@@ -45,6 +45,9 @@ struct Screen {
   int spare(uint64_t first, uint64_t second) const { return !used(second, second - first) ? 1 : !used(first, second - first) ? 0 : -1; }
 };
 
+// 显示一帧时每行的字节数：装得下引导程序那样的一整行，是整数个像素，而且写得进 16 位的寄存器
+inline bool usableRow(uint64_t row, uint64_t least) { return row >= least && row <= 0xffff && !(row & 3); }
+
 // 直接显示用的四个窗口，数量和大小由显示组件规定。从开始改映射，到硬件确认同步，中间的窗口不能显示，也不能再给别人改：
 // 里面可能一半是新画面一半是旧画面，也可能指着已经还给系统的内存。
 // UniXNU 的 NativeLegacyDisplay.cpp 现在只提交窗口的起点（flip 的参数是 directSlots[].iova），而且换画面、改映射和释放都在它的

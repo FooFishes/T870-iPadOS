@@ -101,6 +101,8 @@ void flips() {
 void windows() {
   handoff::Windows w = {};
   constexpr uint64_t size = 6400 * 2560;
+  expect(handoff::usableRow(6400, 6400) && handoff::usableRow(6656, 6400), "每行可以更长");
+  for (uint32_t row : {0u, 1u, 6396u, 6399u, 6401u, 0x10000u}) expect(!handoff::usableRow(row, 6400), "每行太短、不是整数个像素或者太长");
   expect(!w.usable(0x40000000, size) && w.usable(first, size) && w.usable(0x48000000, size) && w.usable(0x40000000 - size, size), "窗口要先准备好，其他内存不管");
   w.change(1);
   expect(w.changing == 2 && !w.usable(0x42000000, size), "正在改");

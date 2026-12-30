@@ -226,7 +226,7 @@ bool backendStart(void *, uint32_t width, uint32_t height, uint32_t) {
 // 组件只交来铺满屏幕的一层 BGRA。回到引导程序的内存时也走这里。
 // 系统的画面带透明度，不用处理：引导程序把混合器设成了固定的不透明（读到的混合方式是 0x400，透明度 0x00ff0000）
 bool backendPresent(void *, const native_dpu::LayerDesc *layer, uint32_t count, bool, uint64_t *) {
-  bool usable = count == 1 && layer && layer->active && layer->format == native_dpu::kFmtBgra8 && !layer->ubwc.active && layer->stride && layer->stride <= 0xffff;
+  bool usable = count == 1 && layer && layer->active && layer->format == native_dpu::kFmtBgra8 && !layer->ubwc.active && handoff::usableRow(layer->stride, firstRow);
   // 不能用的画面：返回 false 组件会按别的芯片的位置写寄存器，所以只能说接受了。组件以为原来的画面不再显示，随后会把那块内存还给系统，
   // 因此不能停在原来的画面上，要换到引导程序留下的内存，它一直有效
   IOLockLock(lock);

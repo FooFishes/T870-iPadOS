@@ -174,11 +174,11 @@ void drawFrame(uint64_t number) {
   if (lcd.scanning == block[0]) lcd.onScreen = number;
   gts7l_scanout_show_first();
 }
-void present(uint64_t at) {
+void present(uint64_t at, uint32_t row = 6400) {
   native_dpu::LayerDesc layer = {};
   layer.active = true;
   layer.format = native_dpu::kFmtBgra8;
-  layer.stride = 6400;
+  layer.stride = row;
   layer.iova = static_cast<uint32_t>(at);
   check(ops->present(nullptr, &layer, 1, false, nullptr), "不能让组件自己写寄存器");
 }
@@ -538,8 +538,25 @@ IOReturn component_gop_handoff_call(uint32_t method, task_t, const void *in, siz
 }
 }
 
+// 复核里的情况：每行的长度不对，换成引导程序的那一块，并且记下来
+void rows() {
+  boot(3);
+  for (uint32_t row : {1u, 6396u, 6399u, 6401u}) {
+    present(window[0]);
+    settleAll();
+    const uint64_t before = unusable;
+    present(window[0], row);
+    settleAll();
+    check(lcd.scanning == base && unusable == before + 1, "不显示每行长度不对的画面");
+  }
+  present(window[0]);
+  settleAll();
+  check(lcd.scanning == window[0], "下一帧正常");
+}
+
 int main() {
   steady();
+  rows();
   parity();
   refusals();
   replaced();
