@@ -96,7 +96,7 @@ void voteMemory(thread_call_param_t, thread_call_param_t) {
   const unsigned failures = bandwidth.failures;
   if (before && !failures) LOG("memory bandwidth: %s after %u failures", memoryState(), before);
   if (!before && failures) LOG("memory bandwidth: the request was not confirmed, trying again");
-  if (before < failures && failures == GOVERNOR_MEMORY_TRIES) LOG("memory bandwidth: gave up after %u failures until the load changes", failures);
+  if (before < failures && failures == GOVERNOR_MEMORY_TRIES) LOG("memory bandwidth: %u failures in a row, asking again every %u s", failures, GOVERNOR_MEMORY_PROBE / 1000);
   if (next) timer_call_enter(&memoryTimer, next, TIMER_CALL_SYS_BACKGROUND);
 }
 void memoryDue(timer_call_param_t, timer_call_param_t) { if (!governor_memory_settled(&bandwidth)) thread_call_enter(memoryCall); }

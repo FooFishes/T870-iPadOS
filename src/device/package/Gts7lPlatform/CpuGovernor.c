@@ -145,7 +145,7 @@ uint64_t governor_memory_run(struct governor_memory *m) {
     // 20、80、320、1280，然后一直是 2000 毫秒
     m->retry = m->clock() + (m->failures < 4 ? 20u << 2 * m->failures : 2000) * m->millisecond;
     if (m->failures < GOVERNOR_MEMORY_TRIES) m->failures++;
-    return m->failures < GOVERNOR_MEMORY_TRIES ? m->retry : 0;
+    return m->failures < GOVERNOR_MEMORY_TRIES ? m->retry : m->clock() + GOVERNOR_MEMORY_PROBE * m->millisecond;
   }
   return 0;
 }

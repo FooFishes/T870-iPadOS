@@ -48,9 +48,10 @@ bool governor_wants_memory(unsigned mhz);
 unsigned governor_row(const uint16_t *table, unsigned rows, unsigned mhz);
 
 // 内存带宽分两档。请求要等硬件确认，可能失败：失败后隔一段时间再试，间隔逐次变长。
-// 连续失败 GOVERNOR_MEMORY_TRIES 次后不再主动试，需要改变时才再试，仍然不比最长的间隔更密
+// 连续失败 GOVERNOR_MEMORY_TRIES 次后，每 GOVERNOR_MEMORY_PROBE 毫秒才试一次：负载不变时也要能发现硬件恢复了，又不能一直密集地请求。
+// 这期间需要改变时提前再试，仍然不比最长的间隔更密
 enum governor_memory_level { GOVERNOR_MEMORY_UNKNOWN, GOVERNOR_MEMORY_SLOW, GOVERNOR_MEMORY_FAST };
-enum { GOVERNOR_MEMORY_TRIES = 8 };
+enum { GOVERNOR_MEMORY_TRIES = 8, GOVERNOR_MEMORY_PROBE = 30000 };
 struct governor_memory {
   enum governor_memory_level confirmed;   // 硬件最后确认的。请求失败后是 UNKNOWN：可能一部分已经改变
   bool unusable;
