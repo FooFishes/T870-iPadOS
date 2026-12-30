@@ -36,9 +36,9 @@ struct Kind {
   const char *uid, *name, *direction;
   uint32_t terminal;          // USB 音频规范之外的四字符类型，系统用它区分麦克风和扬声器
   uint32_t latency, offset;   // 单位是帧
-  uint32_t source;            // 声音来源，系统据此知道是哪一个麦克风；0 表示没有这个选项
+  uint32_t source;            // 声音来源；0 表示没有这个选项。录音之前 VirtualAudio 会选 imi1（第一个内置麦克风），选不上就不录
 };
-constexpr Kind microphone = {"Digital Mic", "Tab S7 Microphone", "input", fourcc("micr"), 48, 960, fourcc("imic")},
+constexpr Kind microphone = {"Digital Mic", "Tab S7 Microphone", "input", fourcc("micr"), 48, 960, fourcc("imi1")},
   speaker = {"Speaker", "Tab S7 Speaker", "output", fourcc("spkr"), 48, 480, 0};
 }  // namespace
 
@@ -69,11 +69,11 @@ public:
     LOG("%s stream %u %s", kind->uid, stream, active ? "active" : "inactive");
     return kIOReturnSuccess;
   }
-  // 来源只有一个，系统选它时回答成功
+  // 来源只有一个：不管系统选哪个都算成功，并回答实际在用的是哪个
   IOReturn setControlValue(uint32_t control, uint32_t value, uint32_t *result) override {
-    LOG("%s control %u set to %x", kind->uid, control, value);
-    if (control != SOURCE || !kind->source || value != kind->source) return kIOReturnBadArgument;
-    if (result) *result = value;
+    LOG("%s control %u set to %x, is %x", kind->uid, control, value, kind->source);
+    if (control != SOURCE || !kind->source) return kIOReturnBadArgument;
+    if (result) *result = kind->source;
     return kIOReturnSuccess;
   }
 
