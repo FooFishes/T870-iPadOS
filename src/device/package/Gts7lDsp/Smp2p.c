@@ -5,6 +5,11 @@
 enum { marker, format, sides, counts, flags, entries, entryWords = 5, nameWords = 4, mostEntries = 16 };
 static const uint32_t magic = 0x504d5324, version = 1, restartFeature = 1 << 8, restarted = 1, answered = 2;   /* $SMP */
 
+uint32_t smp2p_item(unsigned from, unsigned to) {
+  static const uint16_t first[6] = {427, 435, 443, 481, 0, 94};
+  return from < 6 && to < 6 && from != to && first[from] && first[to] ? first[from] + to : 0;
+}
+
 /* 名字按 32 位字比较，不足 16 字节的部分为零 */
 static uint32_t nameWord(const char *name, unsigned word) {
   uint32_t value = 0, length = 0;
@@ -45,10 +50,24 @@ void smp2p_set(volatile uint32_t *out, int entry, uint32_t value) {
   dsp_barrier();
 }
 
-int smp2p_read(const volatile uint32_t *in, const char *name, uint32_t *value) {
+static uint32_t entryCount(const volatile uint32_t *in) {
   if (in[marker] != magic || (in[format] & 0xff) != version) return 0;
-  uint32_t count = in[counts] >> 16;
-  if (count > mostEntries) count = mostEntries;
+  const uint32_t both = in[counts], room = both & 0xffff, count = both >> 16 < room ? both >> 16 : room;
+  return count < mostEntries ? count : mostEntries;
+}
+int smp2p_entry(const volatile uint32_t *in, unsigned index, char *name, uint32_t *value) {
+  if (index >= entryCount(in)) return 0;
+  const volatile uint32_t *entry = in + entries + index * entryWords;
+  for (unsigned i = 0; i < 4 * nameWords; i++) {
+    const char c = (char)(entry[i / 4] >> 8 * (i & 3));
+    name[i] = c && (c < 32 || c > 126) ? '?' : c;
+  }
+  name[4 * nameWords] = 0;
+  *value = entry[nameWords];
+  return 1;
+}
+int smp2p_read(const volatile uint32_t *in, const char *name, uint32_t *value) {
+  const uint32_t count = entryCount(in);
   for (uint32_t i = 0; i < count; i++) {
     unsigned same = 0;
     for (unsigned w = 0; w < nameWords; w++) same += in[entries + i * entryWords + w] == nameWord(name, w);

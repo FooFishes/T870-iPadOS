@@ -167,6 +167,14 @@ static void states(void) {
   CHECK(smp2p_answer_restart(ours, theirs) && ours[4] == 2 && !smp2p_answer_restart(ours, theirs));
   theirs[4] = 0;
   CHECK(smp2p_answer_restart(ours, theirs) && ours[4] == 0);
+  char name[17];
+  CHECK(smp2p_entry(ours, 1, name, &value) && !strcmp(name, "sleepstate") && value == 5 && !smp2p_entry(ours, 2, name, &value));
+  // 编号的方向：平板的设备树 qcom,smp2p-dsps 是 <481 430>，qcom,smp2p-adsp 是 <443 429>，先列对方写的
+  CHECK(smp2p_item(3, 0) == 481 && smp2p_item(0, 3) == 430 && smp2p_item(2, 0) == 443 && smp2p_item(0, 2) == 429);
+  CHECK(smp2p_item(5, 0) == 94 && smp2p_item(0, 5) == 432 && !smp2p_item(0, 0) && !smp2p_item(4, 0) && !smp2p_item(0, 9));
+  // 写的一方说自己只有两格时，不去读后面的内容
+  theirs[3] = 2 | 9 << 16;
+  CHECK(smp2p_entry(theirs, 1, name, &value) && !smp2p_entry(theirs, 2, name, &value));
   for (int i = 2; i < 16; i++) CHECK(smp2p_add(ours, "x") == i);
   CHECK(smp2p_add(ours, "y") == -1);
 }
