@@ -39,7 +39,8 @@ constexpr unsigned gdscUfs = 0x04, axiClock = 0x10, ahbClock = 0x18, uniproClock
 // UFS 控制器和它的内联加密引擎各用一个 stream
 constexpr uint16_t streams[] = {0x0e0, 0x4e0};
 constexpr unsigned transferSize = UFS_MAX_TRANSFER;
-constexpr unsigned commandTimeoutMs = 2000;
+// 真机的闪存最多等 2 秒。QEMU 的磁盘在电脑忙的时候会停顿几秒，等不到就停用驱动会让整次测试作废
+constexpr unsigned commandTimeoutMs = 2000, emulatorTimeoutMs = 60000;
 
 void sha256(const void *bytes, size_t length, uint8_t digest[ROOT_DIGEST]) {
   SHA256_CTX context;
@@ -59,6 +60,7 @@ class Gts7lUfsController : public IOService {
   uint64_t commandPhysical = 0, dataPhysical = 0;
   IOLock *gate = nullptr;
   bool online = false;
+  unsigned commandTimeout = commandTimeoutMs;
   volatile bool closing = false;  // 即将重启，控制器只留给 writeLast
   struct ufs_capacity dataCapacity = {};
 
@@ -192,6 +194,7 @@ IOReturn Gts7lUfsDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block
 
 bool Gts7lUfsController::adoptFirmwareState(bool sm8250) {
   struct ufs_snapshot s = {};
+  if (!sm8250) commandTimeout = emulatorTimeoutMs;
   if (sm8250) {
     Registers gcc;
     if (!gcc.adopt(mapPhysical(gccPage, 0x1000))) { LOG("cannot map GCC"); return false; }
@@ -318,7 +321,7 @@ enum ufs_status Gts7lUfsController::ring(struct ufs_result *result) {
   barrier();
   host.write(UFS_REG_UTRLDBR, 1);
   uint64_t deadline, now = mach_absolute_time(), poll;
-  clock_interval_to_deadline(commandTimeoutMs, kMillisecondScale, &deadline);
+  clock_interval_to_deadline(commandTimeout, kMillisecondScale, &deadline);
   clock_interval_to_deadline(500, kMicrosecondScale, &poll);
   while (host.read(UFS_REG_UTRLDBR) & 1) {
     if (host.read(UFS_REG_IS) & UFS_IS_FATAL) break;
