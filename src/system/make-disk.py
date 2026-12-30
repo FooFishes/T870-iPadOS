@@ -4,6 +4,9 @@
 用法：make-disk.py <userdata-root.img> <userdata-root.json> <输出文件>
       make-disk.py --data <磁盘> <数据卷镜像>    给已有的磁盘加上 ipados-data 分区，或换掉其中的内容
 
+先写同目录的临时文件，全部成功才换掉原来的输出；出错时原来的文件不变。--data 直接改磁盘文件，但会先检查完镜像；
+中途失败时磁盘里没有 ipados-data，重新运行即可。
+
 原始的 OS 镜像自带一层 512 字节扇区的 GPT，里面的 APFS 没有按 4 KiB 对齐，不能直接放在 UFS 上。
 这里取出容器本身，每个容器占一个类型为 Apple_APFS 的分区，由系统自己的分区和 APFS 驱动识别。
 另外生成 ipados-hashes 分区，并打印要写进 board.toml 的 gts7l-root-policy，格式见 package/Gts7lUfs/RootPolicy.h。
@@ -23,23 +26,39 @@ HASHES = uuid.UUID('5B0F2D0A-6F0E-4C57-9E0B-6774376C6873')  # 本项目自己的
 VOLUMES = {'OS': '04769D26-2CA0-4825-B443-E2E5F88300F2', 'SystemOS': '8846FE78-2910-4297-AF97-D59BB6F8FC16'}
 
 
-def container(image, offset):
-    """返回容器在镜像里的字节偏移和长度。"""
+def read(image, offset, size):
+    """读满 size 字节。少一个字节也不行：后面的内容会错位，或者被当成空白。"""
     image.seek(offset)
-    head = image.read(BLOCK)
+    data = image.read(size)
+    if len(data) != size:
+        sys.exit(f'{image.name} 不完整：{offset} 字节处应当有 {size} 字节，只有 {len(data)} 字节')
+    return data
+
+
+def container(image, offset):
+    """返回容器在镜像里的字节偏移和长度。整个容器都要在文件里。"""
+    head = read(image, offset, BLOCK)
     if head[512:520] == b'EFI PART':
         table, = struct.unpack_from('<Q', head, 512 + 72)
-        image.seek(offset + table * 512)
-        entry = image.read(128)
+        entry = read(image, offset + table * 512, 128)
         if entry[:16] != APFS.bytes_le:
             sys.exit('第一个分区不是 APFS')
         offset += struct.unpack_from('<Q', entry, 32)[0] * 512
-        image.seek(offset)
-        head = image.read(BLOCK)
+        head = read(image, offset, BLOCK)
     magic, size, count = struct.unpack_from('<4sIQ', head, 32)
-    if magic != b'NXSB' or size != BLOCK:
+    if magic != b'NXSB' or size != BLOCK or not count:
         sys.exit(f'{offset:#x} 处不是 4 KiB 块的 APFS 容器')
+    length = os.fstat(image.fileno()).st_size
+    if offset + count * size > length:
+        sys.exit(f'{image.name} 不完整：容器到 {offset + count * size} 字节为止，文件只有 {length} 字节')
     return offset, count * size
+
+
+def separate(output, *inputs):
+    """输出不能是任何一个输入，换个写法、符号链接和硬链接也不行。"""
+    for path in inputs:
+        if os.path.realpath(output) == os.path.realpath(path) or os.path.exists(output) and os.path.samefile(output, path):
+            sys.exit(f'输出 {output} 和输入 {path} 是同一个文件')
 
 
 def pages(data):
@@ -76,27 +95,68 @@ def write_table(disk, entries, total):
 
 
 def add_data(output, source):
+    separate(output, source)
     with open(output, 'r+b') as disk, open(source, 'rb') as image:
-        disk.seek(BLOCK)
-        if disk.read(8) != b'EFI PART':
+        offset, size = container(image, 0)
+        if read(disk, BLOCK, 8) != b'EFI PART':
             sys.exit(f'{output} 没有 GPT')
-        disk.seek(2 * BLOCK)
-        table = disk.read(128 * 128)
+        table = read(disk, 2 * BLOCK, 128 * 128)
         entries = [table[i:i + 128] for i in range(0, len(table), 128) if table[i:i + 16] != bytes(16)]
         entries = [e for e in entries if e[56:128].decode('utf-16-le').rstrip('\0') != 'ipados-data']
+        if not entries:
+            sys.exit(f'{output} 里没有别的分区')
         at = (max(struct.unpack_from('<Q', e, 40)[0] for e in entries) + ALIGN) // ALIGN * ALIGN
-        _, size = container(image, 0)
-        blocks = size // BLOCK
-        disk.truncate(at * BLOCK)          # 去掉旧的备份分区表和旧数据
-        disk.truncate((at + blocks) * BLOCK)
-        for n in range(0, size, 1 << 20):  # 只写不为零的部分，保持稀疏
-            image.seek(n)
-            data = image.read(min(1 << 20, size - n))
-            if data.count(0) != len(data):
-                disk.seek(at * BLOCK + n)
-                disk.write(data)
-        write_table(disk, b''.join(entries) + entry(APFS, 'ipados-data', at, blocks), (at + blocks + ALIGN - 1) // ALIGN * ALIGN + ALIGN)
+        blocks, kept = size // BLOCK, b''.join(entries)
+
+        def without():      # 去掉旧数据，磁盘变成没有 ipados-data 的样子
+            disk.truncate(at * BLOCK)
+            write_table(disk, kept, at + ALIGN)
+
+        without()           # 内容写完才把 ipados-data 加进分区表，半成品不会被当成数据卷
+        try:
+            disk.truncate(at * BLOCK)
+            disk.truncate((at + blocks) * BLOCK)
+            for n in range(0, size, 1 << 20):  # 只写不为零的部分，保持稀疏
+                data = read(image, offset + n, min(1 << 20, size - n))
+                if data.count(0) != len(data):
+                    disk.seek(at * BLOCK + n)
+                    disk.write(data)
+            write_table(disk, kept + entry(APFS, 'ipados-data', at, blocks), (at + blocks + ALIGN - 1) // ALIGN * ALIGN + ALIGN)
+        except BaseException:
+            without()
+            raise
     print(f'ipados-data: 第 {at} 块起，{blocks} 块')
+
+
+def make(image, windows, disk):
+    """把各个容器写进新的磁盘，返回 gts7l-root-policy 的内容。"""
+    entries, at, tables, policy = b'', ALIGN, b'', b''
+    for window in windows:
+        offset, size = container(image, window['offset'])
+        if offset + size > window['offset'] + window['size']:
+            sys.exit(f'{window["name"]} 的容器超出镜像')
+        blocks, name = size // BLOCK, 'ipados-' + window['name'].lower()
+        entries += entry(APFS, name, at, blocks)
+        hashes = []
+        disk.seek(at * BLOCK)
+        for n in range(0, size, 16 << 20):
+            data = read(image, offset + n, min(size - n, 16 << 20))
+            disk.write(data)
+            hashes.append(digests(data))
+        leaves = pages(b''.join(hashes))
+        directory = pages(digests(leaves))
+        tables += directory + leaves
+        policy += (name.encode().ljust(24, b'\0') + uuid.UUID(VOLUMES[window['name']]).bytes + struct.pack('<Q', blocks)
+                   + hashlib.sha256(directory).digest())
+        print(f'{name}: 第 {at} 块起，{blocks} 块')
+        at = (at + blocks + ALIGN - 1) // ALIGN * ALIGN
+    blocks = len(tables) // BLOCK
+    entries += entry(HASHES, 'ipados-hashes', at, blocks)
+    disk.seek(at * BLOCK)
+    disk.write(tables)
+    print(f'ipados-hashes: 第 {at} 块起，{blocks} 块')
+    write_table(disk, entries, (at + blocks + ALIGN - 1) // ALIGN * ALIGN + ALIGN)
+    return policy
 
 
 def main():
@@ -105,41 +165,25 @@ def main():
     if sys.argv[1] == '--data':
         return add_data(*sys.argv[2:])
     source, report, output = sys.argv[1:]
-    windows = json.load(open(report, encoding='utf-8'))['windows']
-    with open(source, 'rb') as image, open(output, 'wb') as disk:
-        entries, at, tables, policy = b'', ALIGN, b'', b''
-        for window in windows:
-            offset, size = container(image, window['offset'])
-            if offset + size > window['offset'] + window['size']:
-                sys.exit(f'{window["name"]} 的容器超出镜像')
-            blocks, name = size // BLOCK, 'ipados-' + window['name'].lower()
-            entries += entry(APFS, name, at, blocks)
-            hashes = []
-            image.seek(offset)
-            disk.seek(at * BLOCK)
-            while size:
-                data = image.read(min(size, 16 << 20))
-                if not data:
-                    sys.exit('镜像不完整')
-                disk.write(data)
-                hashes.append(digests(data))
-                size -= len(data)
-            leaves = pages(b''.join(hashes))
-            directory = pages(digests(leaves))
-            tables += directory + leaves
-            policy += (name.encode().ljust(24, b'\0') + uuid.UUID(VOLUMES[window['name']]).bytes + struct.pack('<Q', blocks)
-                       + hashlib.sha256(directory).digest())
-            print(f'{name}: 第 {at} 块起，{blocks} 块')
-            at = (at + blocks + ALIGN - 1) // ALIGN * ALIGN
-        blocks = len(tables) // BLOCK
-        entries += entry(HASHES, 'ipados-hashes', at, blocks)
-        disk.seek(at * BLOCK)
-        disk.write(tables)
-        print(f'ipados-hashes: 第 {at} 块起，{blocks} 块')
-        total = (at + blocks + ALIGN - 1) // ALIGN * ALIGN + ALIGN
-        write_table(disk, entries, total)
+    separate(output, source, report)
+    with open(report, encoding='utf-8') as f:
+        windows = json.load(f)['windows']
+    if not windows:
+        sys.exit(f'{report} 里没有分区')
+    target = os.path.realpath(output)
+    part = f'{target}.part{os.getpid()}'
+    try:
+        with open(source, 'rb') as image, open(part, 'xb') as disk:
+            policy = make(image, windows, disk)
+            disk.flush()
+            os.fsync(disk.fileno())
+        os.replace(part, target)
+    finally:
+        if os.path.exists(part):
+            os.unlink(part)
     print(f'{output}：{os.path.getsize(output)} 字节')
     print(f'gts7l-root-policy = "{policy.hex()}"')
 
 
-main()
+if __name__ == '__main__':
+    main()
