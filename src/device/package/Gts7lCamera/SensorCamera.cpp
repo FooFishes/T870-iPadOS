@@ -9,13 +9,14 @@ extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t, void *,
 
 namespace {
 constexpr uint8_t untouched = 0xee;                    // 开始前写进缓冲区的内容，用来看出硬件写了哪些地方
-constexpr unsigned startupFrames = 1;                  // 第一帧可能不完整
 IOLock *lock;                                          // 保护下面四项
 bool running, finished = true;
 uint32_t wantedLines, wantedGain;
 const sensor *active;
 ReceiverInput input;
 uint32_t rowBytes, bufferBytes;
+bool begun;                                            // 可能已经上电，见 end
+unsigned frameMs;                                      // 停止时最多等多久，见 receiver_stop
 IOBufferMemoryDescriptor *const *memory;
 
 uint32_t padded(uint32_t width) { return (width / 4 * 5 + 15) & ~15u; }
@@ -58,17 +59,22 @@ void clearBuffers() {
 // 从断电到画面开始。s 为空时用 CSID 自带的测试数据
 bool begin(const sensor *s, uint32_t width, uint32_t height, unsigned pattern) {
   if (!receiver_memory(memory, CAMERA_BUFFERS)) { LOG("no memory the camera can reach"); return false; }
+  begun = true;
   if (!power_open() || !cci_open()) return false;
   if (!power_memory_ready()) { LOG("no path to memory, not receiving"); return false; }
   clearBuffers();
   rowBytes = 0;
+  frameMs = 40;
   input = {width, height, s ? s->phy : 0u, s ? s->lanes : 4u, s ? s->settle : 0u, !s};
   if (s && (!sensor_supply(*s, true) || !identify(*s) || !configure(*s, pattern))) return false;
   return receiver_start(input, 0, 1) && (!s || sensor_write_table(*s, s->start, s->start_count));
 }
+// 可以重复调用：放弃之后已经断过电，使用者来停止时不再做一遍
 void end(const sensor *s) {
+  if (!begun) return;
+  begun = false;
   if (s) sensor_write_table(*s, s->stop, s->stop_count);
-  receiver_stop(input);
+  receiver_stop(input, frameMs);
   if (s) sensor_supply(*s, false);
   cci_close();
   power_close();
@@ -91,50 +97,58 @@ void describe(camera_info *info) {
   for (uint32_t i = 0; i < info->streams; i++) info->stream[i].buffer_bytes = bufferBytes;
 }
 
+// 让接收端重新开始，缓冲区也重新排队。复位没有得到确认时，硬件可能还在写旧的地址，不能重新开始
+enum Restart { restarted, notStarted, notStopped };
+Restart restart(const sensor &s, frame_queue *queue) {
+  sensor_write_table(s, s.stop, s.stop_count);
+  if (!receiver_stop(input, frameMs)) return notStopped;
+  const int first = camera_next_buffer(-1), other = camera_next_buffer(first);
+  *queue = {static_cast<int8_t>(first), static_cast<int8_t>(other)};
+  return receiver_start(input, first, other) && sensor_write_table(s, s.start, s.start_count) ? restarted : notStarted;
+}
+
+uint64_t nanoseconds() {
+  uint64_t now;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+  return now;
+}
+
 void receive(void *, wait_result_t) {
   const sensor &s = *active;
   frame_queue queue = {0, 1};
   struct { uint32_t lines, gain; } history[3];                             // 写入的曝光要两帧之后才出现在画面里
   uint32_t lines = wantedLines, gain = wantedGain, count = 0, restarts = 0;
   for (auto &h : history) h = {lines, gain};
-  const uint64_t readout = static_cast<uint64_t>(s.line_ns) * s.height;
-  uint64_t last = mach_absolute_time(), readoutTicks, second;
-  nanoseconds_to_absolutetime(readout, &readoutTicks);
-  nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
+  uint64_t readoutTicks;
+  nanoseconds_to_absolutetime(static_cast<uint64_t>(s.line_ns) * s.height, &readoutTicks);
+  recovery state = {};
+  recovery_started(&state, nanoseconds(), true);
+  bool over = false;                                                       // 放弃了，只等使用者来停止
   IOLockLock(lock);
   while (running) {
     uint64_t wake;
-    clock_interval_to_deadline(1, kMillisecondScale, &wake);
+    clock_interval_to_deadline(over ? 100 : 1, kMillisecondScale, &wake);
     IOLockSleepDeadline(lock, &running, wake, THREAD_UNINT);
     if (!running) break;
+    if (over) continue;
     const uint32_t newLines = exposure_limit(wantedLines, min(2u * s.frame_lines_30, 0xffffu), s.margin), newGain = max(32u, min(wantedGain, static_cast<uint32_t>(s.gain_max)));
     IOLockUnlock(lock);
-    const uint64_t now = mach_absolute_time();
-    const bool done = receiver_frame_done();
-    if (!done && now - last > second) { receiver_log("no frame for a second"); last = now; }
+    const uint64_t now = mach_absolute_time(), nowNs = nanoseconds();
     uint32_t longest = frameLines(s, lines);                               // 刚写入的曝光何时生效不确定，按最近几帧里最长的算
     for (const auto &h : history) longest = max(longest, frameLines(s, h.lines));
-    uint64_t period;
-    nanoseconds_to_absolutetime(static_cast<uint64_t>(s.line_ns) * longest, &period);
-    // 晚了一帧以上，就不知道硬件已经用掉了几个地址，重新开始
-    if (done && count && now - last > period * 8 / 5 && now - last < second) {
-      if (restarts++ < 5) LOG("frame %u came late, restarting the receiver", count);
-      sensor_write_table(s, s.stop, s.stop_count);
-      receiver_stop(input);
-      const int first = camera_next_buffer(-1), other = camera_next_buffer(first);
-      queue = {static_cast<int8_t>(first), static_cast<int8_t>(other)};
-      if (!receiver_start(input, first, other) || !sensor_write_table(s, s.start, s.start_count)) LOG("the receiver does not restart");
-      last = mach_absolute_time();
-    } else if (done) {
-      last = now;
+    const uint64_t period = static_cast<uint64_t>(s.line_ns) * longest, waited = nowNs - state.last;
+    frameMs = static_cast<unsigned>(period / NSEC_PER_MSEC) + 8;
+    const bool done = receiver_frame_done();
+    const recovery_step step = recovery_look(&state, nowNs, done, period);
+    if (step == RECOVERY_DELIVER || step == RECOVERY_SKIP) {
       const int buffer = frame_done(&queue);
-      if (buffer >= 0) {
+      if (buffer >= 0 && step == RECOVERY_DELIVER) {
         refresh(buffer);
-        if (!rowBytes && count >= startupFrames) {
+        if (!rowBytes) {
           rowBytes = received_row(bytes(buffer), s.width, s.height, untouched);
           LOG("%s: rows of %u bytes", s.name, rowBytes);
         }
-        if (rowBytes) camera_frame_done(static_cast<uint32_t>(buffer), now - readoutTicks, history[0].lines, history[0].gain, rowBytes);
+        camera_frame_done(static_cast<uint32_t>(buffer), now - readoutTicks, history[0].lines, history[0].gain, rowBytes);
       }
       queue.next = static_cast<int8_t>(camera_next_buffer(queue.writing));
       receiver_queue(queue.next);
@@ -143,10 +157,25 @@ void receive(void *, wait_result_t) {
       if (newLines != lines || newGain != gain) { if (setExposure(s, newLines, newGain)) { lines = newLines; gain = newGain; } }
       history[2] = {lines, gain};
       if (++count == 30) receiver_log("30 frames");
+    } else if (step != RECOVERY_WAIT) {
+      LOG("%s after %llu ms, period %llu ms, %u frames, restart %u", done ? "a frame came late" : "no frame", waited / NSEC_PER_MSEC, period / NSEC_PER_MSEC, count, state.tries);
+      receiver_log("lost");
+      const Restart result = step == RECOVERY_GIVE_UP ? notStarted : restart(s, &queue);
+      over = step == RECOVERY_GIVE_UP || result == notStopped;
+      if (over) {
+        LOG("%s: giving up, %s", s.name, result == notStopped ? "the receiver does NOT stop" : "too many restarts");
+        end(&s);                                                           // 使用者来停止之前不必一直通电
+        camera_source_failed();
+      } else {
+        restarts++;
+        if (result == notStarted) LOG("the receiver does NOT restart");
+        for (auto &h : history) h = {lines, gain};
+        recovery_started(&state, nanoseconds(), result == restarted);
+      }
     }
     IOLockLock(lock);
   }
-  LOG("%s: %u frames received, %u restarts", s.name, count, restarts);
+  LOG("%s: %u frames received, %u restarts%s", s.name, count, restarts, over ? ", gave up" : "");
   finished = true;
   IOLockWakeup(lock, &finished, false);
   IOLockUnlock(lock);

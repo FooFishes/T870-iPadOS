@@ -26,13 +26,15 @@ constexpr uint32_t tableBytes = 0x40000;
 constexpr unsigned firstBank = 12, addressSpaceId = 0x1d;
 // 设备树给 IFE 四个编号，各自连同加 0x400 的一个（掩码 0x400），没有写明 IFE-lite 用哪一个。
 // 平板的固件只接受末位是 0 的两个（v145），另外两个各试一次。硬件用了没登记的编号时，receiver_log 会写出它是哪一个
-constexpr uint16_t streams[] = {0x800, 0x840, 0x801, 0x841}, eitherHalf = 0x400;
-constexpr unsigned neededStreams = 2;
+constexpr uint16_t eitherHalf = 0x400;
+stream_claim claims[] = {{0x800, true, false, false}, {0x840, true, false, false}, {0x801, false, false, false}, {0x841, false, false, false}};
 
 Registers lite, phy;
 SmmuBank bank;
-IOBufferMemoryDescriptor *tableMemory;
-bool mapped, live;                                     // live：接收端的时钟开着，可以访问它的寄存器
+IOBufferMemoryDescriptor *tableMemory;                 // 建好之后一直留着：bank 启用以后硬件随时会读它
+bool bankReady, mapped;
+unsigned bankTries;
+bool live;                                             // 接收端的时钟开着，可以访问它的寄存器
 
 uint32_t csid(unsigned offset) { return lite.read(decoder + offset); }
 void csid(unsigned offset, uint32_t value) { lite.write(decoder + offset, value); }
@@ -44,7 +46,7 @@ template <typename Test> bool until(Test test, unsigned microseconds) {
 
 // ---- 内存映射 ----
 
-bool registerOne(uint16_t stream, uint16_t mask, int attempts) {
+bool registerOne(void *, uint16_t stream, uint16_t mask, int attempts) {
   for (unsigned i = 0; i < bank.entries; i++)
     if (gpu_smr_overlaps(bank.smr[i], stream, mask)) { LOG("SMMU stream %x/%x already used by entry %u: %08x %08x", stream, mask, i, bank.smr[i], bank.s2cr[i]); return false; }
   int tried = 0;
@@ -55,37 +57,34 @@ bool registerOne(uint16_t stream, uint16_t mask, int attempts) {
     const bool placed = bank.attach(static_cast<unsigned>(entry), match);
     LOG("SMMU entry %d: stream %x/%x -> bank %u %s", entry, stream, mask, bank.number, placed ? "accepted" : "refused");
     if (placed) { bank.smr[entry] = match; bank.s2cr[entry] = gpu_s2cr(bank.number); return true; }
+    // 被拒绝后要恢复成原样。没有恢复时按实际内容记下来，免得以后把它当成空的
+    const uint32_t nowMatch = bank.smmu.read(smmuMatch + 4 * static_cast<unsigned>(entry)), nowTarget = bank.smmu.read(smmuTarget + 4 * static_cast<unsigned>(entry));
+    if (nowMatch != bank.smr[entry] || nowTarget != bank.s2cr[entry]) {
+      LOG("SMMU entry %d NOT restored: %08x %08x instead of %08x %08x", entry, nowMatch, nowTarget, bank.smr[entry], bank.s2cr[entry]);
+      bank.smr[entry] = nowMatch;
+      bank.s2cr[entry] = nowTarget;
+    }
   }
   return false;
 }
-bool registerStreams() {
-  bool ok = true;
-  for (unsigned i = 0; i < sizeof(streams) / sizeof(*streams); i++) {
-    const bool needed = i < neededStreams;
-    bool placed = registerOne(streams[i], eitherHalf, needed ? 4 : 1);
-    // 合在一项里被拒绝时，两个编号分开登记（v146 接受过 0x840 和 0xc40）
-    if (needed && !placed) {
-      const bool lower = registerOne(streams[i], 0, 2), upper = registerOne(streams[i] | eitherHalf, 0, 2);
-      placed = lower && upper;
-    }
-    if (needed) ok &= placed;
-  }
-  return ok;
-}
-
 // SMMU 记下的上一次没有匹配任何登记的访问，编号在最后一个数的低 15 位。cr0 的第 10 位为 0 时，这样的访问会不经映射直接通过
 void logUnmatched(const char *when) {
   LOG("%s: SMMU cr0 %08x, unmatched access %08x at %08x%08x, details %08x %08x", when, bank.smmu.read(0x00), bank.smmu.read(0x48), bank.smmu.read(0x44), bank.smmu.read(0x40),
       bank.smmu.read(0x50), bank.smmu.read(0x54));
 }
 
+// 分两步，各自只做一次：启用映射表；登记使用它的设备编号。登记可能只成功一部分，下次只补剩下的（v146 接受过分开的 0x840 和 0xc40）
 bool openBank(const ArmSmmu4KConfig *config, const ArmSmmu4KResult *tables) {
   if (!bank.readTable()) return false;
-  const bool ready = bank.program(config, tables, firstBank, addressSpaceId);
-  const ArmSmmu4KProgramResult &r = bank.result;
-  LOG("SMMU bank %u: status %d phase %u, sctlr %08x tcr %08x ttbr %llx", bank.number, bank.status, r.phase, r.readback.sctlr, r.readback.tcr, r.readback.ttbr0);
+  if (!bankReady) {
+    if (bankTries++ >= 3) return false;                                    // 每次失败可能占掉一张表，不能一直试下去
+    bankReady = bank.program(config, tables, firstBank, addressSpaceId);
+    const ArmSmmu4KProgramResult &r = bank.result;
+    LOG("SMMU bank %u: status %d phase %u, sctlr %08x tcr %08x ttbr %llx", bank.number, bank.status, r.phase, r.readback.sctlr, r.readback.tcr, r.readback.ttbr0);
+    if (!bankReady) return false;
+  }
   logUnmatched("before");
-  return ready && registerStreams();
+  return claim_streams(claims, sizeof(claims) / sizeof(*claims), eitherHalf, registerOne, nullptr);
 }
 
 // ---- 各个部件 ----
@@ -192,43 +191,53 @@ void startWriter(const ReceiverInput &in, int first, int second) {
 }
 }  // namespace
 
-bool receiver_memory(IOBufferMemoryDescriptor *const *buffers, unsigned count) {
-  static ArmSmmu4KConfig config;
-  static ArmSmmu4KResult result;
-  if (mapped) return true;
+// 把缓冲区的地址写成映射表。失败时不留下任何东西：这时硬件还不知道这张表
+static bool buildTables(IOBufferMemoryDescriptor *const *buffers, unsigned count, ArmSmmu4KConfig *config, ArmSmmu4KResult *result) {
   size_t most = 0, ranges = 0;
   for (unsigned i = 0; i < count; i++) {
     if (buffers[i]->getLength() > addressStep) return false;
     most += buffers[i]->getLength() / PAGE_SIZE;
   }
   auto *list = static_cast<ArmSmmu4KRange *>(IOMallocZeroData(most * sizeof(ArmSmmu4KRange)));
-  for (unsigned i = 0; list && i < count; i++)
-    for (IOByteCount at = 0, length = 0; at < buffers[i]->getLength(); at += length) {
+  bool ok = list;
+  for (unsigned i = 0; ok && i < count; i++)
+    for (IOByteCount at = 0, length = 0; ok && at < buffers[i]->getLength(); at += length) {
       const uint64_t physical = buffers[i]->getPhysicalSegment(at, &length, kIOMemoryMapperNone);
-      if (!physical || !length || ranges == most) { IOFreeData(list, most * sizeof(ArmSmmu4KRange)); return false; }
+      ok = physical && length && ranges < most;
+      if (!ok) break;
       length = min(length, buffers[i]->getLength() - at);
       // 与显示控制器一样不经过处理器的缓存，读取之前由 SensorCamera 清理缓存
       list[ranges++] = {firstAddress + i * addressStep + at, physical, length, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 2};
     }
-  tableMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-    static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) | kIOMapWriteCombineCache, tableBytes, PAGE_SIZE);
+  auto *memory = ok ? IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+    static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) | kIOMapWriteCombineCache, tableBytes, PAGE_SIZE) : nullptr;
   IOByteCount length = 0;
-  const uint64_t tables = tableMemory ? tableMemory->getPhysicalSegment(0, &length) : 0;
-  bool ok = list && tables && length >= tableBytes;
+  const uint64_t tables = memory ? memory->getPhysicalSegment(0, &length) : 0;
+  ok = tables && length >= tableBytes;
   if (ok) {
-    config = {32, 36, tables, count * addressStep / 4096};
-    auto *words = static_cast<uint64_t *>(tableMemory->getBytesNoCopy());
+    *config = {32, 36, tables, count * addressStep / 4096};
+    auto *words = static_cast<uint64_t *>(memory->getBytesNoCopy());
     for (uint32_t i = 0; i < tableBytes / 8; i++) const_cast<volatile uint64_t *>(words)[i] = 0;
-    const ArmSmmu4KStatus status = ArmSmmu4KBuild(&config, list, ranges, words, tableBytes / 4096, &result);
+    const ArmSmmu4KStatus status = ArmSmmu4KBuild(config, list, ranges, words, tableBytes / 4096, result);
     barrier();
-    LOG("%u buffers in %zu pieces, tables status %d, %zu tables", count, ranges, status, result.table_pages);
+    LOG("%u buffers in %zu pieces, tables status %d, %zu tables", count, ranges, status, result->table_pages);
     ok = status == ArmSmmu4KSuccess;
-  }
+  } else LOG("no memory for the address tables");
   if (list) IOFreeData(list, most * sizeof(ArmSmmu4KRange));
-  if (!ok) return false;
+  if (ok) tableMemory = memory; else OSSafeReleaseNULL(memory);
+  return ok;
+}
+
+bool receiver_memory(IOBufferMemoryDescriptor *const *buffers, unsigned count) {
+  static ArmSmmu4KConfig config;                       // bank 一直引用这两个
+  static ArmSmmu4KResult result;
+  if (mapped) return true;
+  if (!tableMemory && !buildTables(buffers, count, &config, &result)) return false;
   gts7l_smmu_lock();
   mapped = openBank(&config, &result);
   gts7l_smmu_unlock();
+  if (!mapped) LOG("the camera cannot reach memory: bank %s, streams %d%d %d%d %d%d %d%d", bankReady ? "ready" : "NOT ready", claims[0].lower, claims[0].upper,
+                   claims[1].lower, claims[1].upper, claims[2].lower, claims[2].upper, claims[3].lower, claims[3].upper);
   return mapped;
 }
 
@@ -249,19 +258,23 @@ bool receiver_start(const ReceiverInput &in, int first, int second) {
   return true;
 }
 
-void receiver_stop(const ReceiverInput &in) {
+bool receiver_stop(const ReceiverInput &in, unsigned frameMs) {
+  bool quiet = true;
   if (live && lite.base) {
     csid(streamControl, 0);
     csid(generatorControl, 0);
-    IOSleep(40);                                       // 让正在写的一帧结束
+    // 先清掉以前的完成信号，再等正在写的一帧。传感器已经停在两帧之间时不会再有信号，所以最多等一帧
+    receiver_frame_done();
+    for (unsigned ms = 0; ms < frameMs && !receiver_frame_done(); ms++) IOSleep(1);
     csid(streamConfig0, 0);
     lite.write(writerConfig, 0);
     lite.write(liteUpdate, 1);
-    resetWriter();
+    quiet = resetWriter();
   }
   if (phy.base) { if (live) { phy.write(0x814, 0); phy.write(0x818, 0); } phy.release(); }
   live = false;
   receiver_clocks(in.phy, false);
+  return quiet;
 }
 
 bool receiver_frame_done() {

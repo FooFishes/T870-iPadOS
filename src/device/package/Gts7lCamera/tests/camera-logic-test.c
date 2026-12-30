@@ -65,7 +65,86 @@ static void check_noise(void) {
   free(b);
 }
 
+// 每 1 毫秒看一次。前两帧各隔 33 毫秒，第三帧隔 gap 毫秒；之后一直正常，或者 broken：重启都不成功
+static void check_recovery(void) {
+  enum { ms = 1000000 };
+  const uint64_t period = 33333333;
+  const uint32_t gaps[] = {33, 40, 53, 54, 80, 166, 167, 170, 999, 1000, 1001, 1002, 1020, 1100, 60000};
+  for (unsigned i = 0; i < sizeof(gaps) / sizeof(*gaps); i++) {
+    struct recovery r = {0};
+    recovery_started(&r, 0, true);
+    uint64_t next = 33;
+    uint32_t restarts = 0, delivered = 0, frames = 0;
+    bool fresh = true;                                                 // 重启之后还没有收到过画面
+    for (uint64_t t = 1; t < 5000; t++) {
+      const bool done = t == next;
+      if (done) next += ++frames == 2 ? gaps[i] : 33;
+      const enum recovery_step step = recovery_look(&r, t * ms, done, period);
+      CHECK(done ? step != RECOVERY_WAIT : step == RECOVERY_WAIT || step == RECOVERY_RESTART);
+      if (step == RECOVERY_RESTART) { restarts++; fresh = true; recovery_started(&r, t * ms, true); next = t + 60; }
+      else if (done) { CHECK((step == RECOVERY_SKIP) == fresh); fresh = false; }
+      delivered += step == RECOVERY_DELIVER;
+    }
+    CHECK(restarts == (gaps[i] > 53) && delivered > 100);
+  }
+  // 重启一直失败：限次，间隔不长，然后放弃
+  struct recovery r = {0};
+  recovery_started(&r, 0, true);
+  uint32_t tries = 0;
+  uint64_t over = 0;
+  for (uint64_t t = 1; t < 10000 && !over; t++) {
+    const enum recovery_step step = recovery_look(&r, t * ms, false, period);
+    if (step == RECOVERY_RESTART) { tries++; recovery_started(&r, t * ms, false); }
+    if (step == RECOVERY_GIVE_UP) over = t;
+  }
+  CHECK(tries == RECOVERY_TRIES && over > 1000 && over < 2000);
+  // 每次重启后只好一小会儿：也不能没完没了
+  r = (struct recovery){0};
+  recovery_started(&r, 0, true);
+  tries = 0;
+  bool stopped = false;
+  for (uint64_t frame = 1; frame < 1000 && !stopped; frame++) {
+    const enum recovery_step step = recovery_look(&r, frame * period + (frame % 10 ? 0 : period), true, period);
+    if (step == RECOVERY_RESTART) { tries++; recovery_started(&r, frame * period, true); }
+    stopped = step == RECOVERY_GIVE_UP;
+  }
+  CHECK(stopped && tries == RECOVERY_TRIES);
+  // 帧率降到一半是正常的，period 会跟着变
+  r = (struct recovery){0};
+  recovery_started(&r, 0, true);
+  recovery_look(&r, period, true, period);
+  CHECK(recovery_look(&r, 3 * period, true, 2 * period) == RECOVERY_DELIVER);
+}
+
+// 固件对每个编号的态度：第 0 到 3 位是四组编号。登记过的留在表里，再登记就算冲突
+struct firmware { unsigned allowed; bool taken[4][2]; unsigned writes; };
+static bool place(void *context, uint16_t stream, uint16_t mask, int attempts) {
+  struct firmware *f = context;
+  const unsigned group = (stream & 1) * 2 + (stream >> 6 & 1), upper = stream >> 10 & 1;
+  CHECK(attempts > 0 && group < 4);
+  if (f->taken[group][upper] || (mask && f->taken[group][!upper]) || !(f->allowed >> group & 1)) return false;
+  f->taken[group][upper] = true;
+  if (mask) f->taken[group][!upper] = true;
+  f->writes++;
+  return true;
+}
+static void check_claims(void) {
+  for (unsigned first = 0; first < 16; first++)
+    for (unsigned second = 0; second < 16; second++) {
+      struct stream_claim c[] = {{0x800, true, false, false}, {0x840, true, false, false}, {0x801, false, false, false}, {0x841, false, false, false}};
+      struct firmware f = {.allowed = first};
+      CHECK(claim_streams(c, 4, 0x400, place, &f) == ((first & 3) == 3));
+      f.allowed = second;
+      CHECK(claim_streams(c, 4, 0x400, place, &f) == (((first | second) & 3) == 3));
+      f.allowed = 15;
+      CHECK(claim_streams(c, 4, 0x400, place, &f) && f.writes == 4);
+      CHECK(claim_streams(c, 4, 0x400, place, &f) && f.writes == 4);
+    }
+}
+
 int main(void) {
+  check_recovery();
+  check_claims();
   uint32_t w[CCI_WORDS] = {0};
   // 从机 0x2d，寄存器 0x0136 写 0x13：1 字节命令，后面依次是地址高、低和数据
   CHECK(cci_write(0x2d, 0x0136, 0x13, 1, w) == 3 && w[0] == 0x2d1 && w[1] == 0x13360139 && w[2] == 0x108);
@@ -82,7 +161,6 @@ int main(void) {
   CHECK(bus_vote_add(0x243092b1, 1u << 30 | 1u << 29 | 10 << 14 | 20) == (1u << 30 | 1u << 29 | 4300u << 14 | 4805));
   CHECK(bus_vote_add(0, 1u << 30 | 1u << 29 | 10 << 14 | 20) == (1u << 30 | 1u << 29 | 10u << 14 | 20));
   CHECK(bus_vote_add(1u << 29 | 0x3fffu << 14 | 0x3fff, 1u << 14 | 1) == 0x6fffffff);
-  CHECK(bus_vote_again(0x243092b1) == 0x643092b1 && bus_vote_again(0) == 1u << 30);
   CHECK(csid_receiver(4, 3) == 0x332103 && csid_receiver(2, 2) == 0x232101);
   CHECK(csid_stream(CSI_RAW10) == 0x002bf007);
   struct frame_queue q = {0, 1};

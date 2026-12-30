@@ -62,6 +62,43 @@ int frame_done(struct frame_queue *q) {
   return finished;
 }
 
+void recovery_started(struct recovery *r, uint64_t now, bool ok) {
+  r->last = now;
+  r->good = 0;
+  r->first = true;
+  r->failed = !ok;
+}
+
+enum recovery_step recovery_look(struct recovery *r, uint64_t now, bool done, uint64_t period) {
+  const uint64_t passed = now - r->last;
+  if (done && r->first) {
+    r->last = now;
+    r->first = r->failed = false;
+    return RECOVERY_SKIP;
+  }
+  if (done && passed <= period * 8 / 5) {
+    r->last = now;
+    if (r->good < RECOVERY_GOOD && ++r->good == RECOVERY_GOOD) r->tries = 0;
+    return RECOVERY_DELIVER;
+  }
+  // 传感器从启动到第一帧要几百毫秒；启动失败时不用等那么久
+  if (!done && passed <= (r->failed ? 100000000ull : r->first ? 1000000000ull : 5 * period)) return RECOVERY_WAIT;
+  r->last = now;
+  return r->tries++ < RECOVERY_TRIES ? RECOVERY_RESTART : RECOVERY_GIVE_UP;
+}
+
+bool claim_streams(struct stream_claim *claims, unsigned count, uint16_t half, claim_place place, void *context) {
+  bool ok = true;
+  for (struct stream_claim *c = claims; c < claims + count; c++) {
+    if (!c->lower && !c->upper) c->lower = c->upper = place(context, c->stream, half, c->needed ? 4 : 1);
+    if (!c->needed) continue;
+    if (!c->lower) c->lower = place(context, c->stream, 0, 2);
+    if (!c->upper) c->upper = place(context, c->stream | half, 0, 2);
+    ok &= c->lower && c->upper;
+  }
+  return ok;
+}
+
 uint32_t received_row(const uint8_t *data, uint32_t width, uint32_t height, uint8_t fill) {
   const uint32_t plain = width / 4 * 5, padded = (plain + 15) & ~15u;
   for (uint32_t at = plain * height; at < padded * height; at++)

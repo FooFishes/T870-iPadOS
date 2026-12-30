@@ -1,6 +1,7 @@
 // 相机硬件的寄存器数值怎样算，不接触硬件，在 tests/ 里有电脑上的测试。
 // 位的含义来自 Linux：i2c-qcom-cci.c、clk-rcg2.c、camss-csid-gen2.c、camss-csiphy-3ph-1-0.c（v6.12）
 #pragma once
+#include <stdbool.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -32,6 +33,23 @@ uint32_t csid_stream(unsigned data_type);                   // 虚拟通道 0，
 struct frame_queue { int8_t writing, next; };
 // 写完一帧。返回写好的缓冲区，next 空出来等待补充
 int frame_done(struct frame_queue *q);
+
+// ---- 断流之后的恢复。时间都是纳秒 ----
+// 晚了一帧以上，或者一直不来，都不知道硬件已经用掉了几个地址，只能让接收端重新开始。每次重启后的第一帧可能不完整，不能交出去。
+// 重启的次数有限，连续 RECOVERY_GOOD 帧正常之后重新计数；到头了就放弃，由使用者重新打开相机
+enum recovery_step { RECOVERY_WAIT, RECOVERY_SKIP, RECOVERY_DELIVER, RECOVERY_RESTART, RECOVERY_GIVE_UP };
+enum { RECOVERY_TRIES = 5, RECOVERY_GOOD = 30 };
+struct recovery { uint64_t last; uint32_t tries, good; bool first, failed; };
+void recovery_started(struct recovery *r, uint64_t now, bool ok);                // 开始之后，以及每次重启之后。ok 为假表示没有启动成功
+// done：刚写完一帧；period：一帧最长需要多久
+enum recovery_step recovery_look(struct recovery *r, uint64_t now, bool done, uint64_t period);
+
+// ---- 在 SMMU 登记设备编号 ----
+// 每个编号有上下两半，相差 half，可以合成一项，也可以分成两项。平板的固件会拒绝其中一些，所以可能只成功一部分。
+// 已经登记的要记着：硬件里它们还在，再试时会被当成别人的
+struct stream_claim { uint16_t stream; bool needed, lower, upper; };
+typedef bool (*claim_place)(void *context, uint16_t stream, uint16_t mask, int attempts);
+bool claim_streams(struct stream_claim *claims, unsigned count, uint16_t half, claim_place place, void *context);      // 需要的都登记好了
 
 // ---- 检查收到的数据 ----
 // 开始前缓冲区填满 fill。每行可能连续存放，也可能补齐到 16 字节，看超出连续长度的部分有没有被写过。返回每行的字节数
