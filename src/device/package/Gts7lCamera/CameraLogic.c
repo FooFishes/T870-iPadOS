@@ -49,18 +49,37 @@ uint32_t bus_vote_add(uint32_t before, uint32_t ours) {
 
 bool bus_vote_same(uint32_t a, uint32_t b) { return !((a ^ b) & ~voteNow); }
 
-uint32_t bus_share_add(struct bus_share *s, uint32_t now, uint32_t wanted) {
-  const uint32_t command = bus_vote_add(now, wanted), old = now & voteValid ? now & (voteValid - 1) : 0;
-  *s = (struct bus_share){now, (command & (voteValid - 1)) - old, true};         // 到了上限时实际加上的比 wanted 少，按实际的记
-  return command;
+void loan_try(struct loan *l, bool take, uint32_t now, uint32_t then) { *l = (struct loan){take ? now : then, take ? then : now, LOAN_UNKNOWN}; }
+void loan_tried(struct loan *l, bool take, bool confirmed) { l->state = !confirmed ? LOAN_UNKNOWN : take ? LOAN_HELD : LOAN_NONE; }
+
+bool loan_settle(struct loan *l, bool read, uint32_t now) {
+  if (l->state != LOAN_NONE && read && now == l->without) l->state = LOAN_NONE;           // 以为有的，读回来没有，也以硬件为准
+  else if (l->state == LOAN_UNKNOWN && read && now == l->with) l->state = LOAN_HELD;
+  return l->state != LOAN_UNKNOWN;
 }
 
-bool bus_share_remove(const struct bus_share *s, uint32_t now, uint32_t *command) {
-  if (bus_vote_same(now, s->before) || !(now & voteValid)) return false;
+enum share_step bus_share_add(struct bus_share *s, bool read, uint32_t now, uint32_t wanted, uint32_t *command) {
+  now &= ~voteNow;
+  if (!loan_settle(&s->loan, read, now)) return SHARE_STUCK;
+  if (s->loan.state == LOAN_HELD) return SHARE_DONE;
+  if (!read) return SHARE_STUCK;
+  *command = bus_vote_add(now, wanted);
+  s->ours = (*command & (voteValid - 1)) - (now & voteValid ? now & (voteValid - 1) : 0);  // 到了上限时实际加上的比 wanted 少，按实际的记
+  loan_try(&s->loan, true, now, *command & ~voteNow);
+  return SHARE_WRITE;
+}
+
+enum share_step bus_share_remove(struct bus_share *s, bool read, uint32_t now, uint32_t *command) {
+  now &= ~voteNow;
+  if (s->loan.state == LOAN_NONE) return SHARE_DONE;
+  if (!read || !loan_settle(&s->loan, read, now)) return SHARE_STUCK;
+  if (!(now & voteValid)) s->loan.state = LOAN_NONE;                                       // 整张票都没有了
+  if (s->loan.state == LOAN_NONE) return SHARE_DONE;
   const uint32_t average = now >> 14 & VOTE_FIELD, peak = now & VOTE_FIELD, ourAverage = s->ours >> 14 & VOTE_FIELD, ourPeak = s->ours & VOTE_FIELD;
   const uint32_t rest = (average > ourAverage ? average - ourAverage : 0) << 14 | (peak > ourPeak ? peak - ourPeak : 0);
   *command = rest ? voteNow | voteValid | rest : voteNow;
-  return true;
+  loan_try(&s->loan, false, now, *command & ~voteNow);
+  return SHARE_WRITE;
 }
 
 uint32_t csid_receiver(unsigned lanes, unsigned phy) { return (lanes - 1) | 0x3210u << 4 | phy << 20; }

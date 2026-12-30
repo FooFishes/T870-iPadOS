@@ -23,12 +23,18 @@ int level_index(const uint8_t *table, uint32_t length, uint32_t least);
 // 总线上已经有屏幕的票，相机的加在上面，不能取代它。每一项最多 14 位；第 30 位立刻生效，第 29 位有效
 uint32_t bus_vote_add(uint32_t before, uint32_t ours);
 bool bus_vote_same(uint32_t a, uint32_t b);                 // 只比较内容，不看第 30 位
-// 一段总线上相机自己的份额。写入可能得不到确认，那时不知道硬件有没有收到，所以份额要一直记着，直到确认撤回：
-// 再打开时不能在残留的值上又加一次，再关闭时要重试
-struct bus_share { uint32_t before, ours; bool added; };
-uint32_t bus_share_add(struct bus_share *s, uint32_t now, uint32_t wanted);      // 返回要写的值。写完不论有没有确认，都算加上了
-// 返回真表示要写 *command；返回假表示 now 里已经没有相机的份额，不用写
-bool bus_share_remove(const struct bus_share *s, uint32_t now, uint32_t *command);
+// 相机借用的一份：总线带宽或供电档位。写入可能得不到确认，那时不知道硬件有没有收到。猜「有」，再打开时可能少了带宽；
+// 猜「没有」，会在残留的值上又加一次。所以把有和没有时各是什么值都记下，下次先读回来对照。两个都对不上，说明别人也改过，只能不动
+enum loan_state { LOAN_NONE, LOAN_HELD, LOAN_UNKNOWN };
+struct loan { uint32_t without, with; uint8_t state; };
+void loan_try(struct loan *l, bool take, uint32_t now, uint32_t then);           // 马上要把 now 改成 then。写完之前算不知道
+void loan_tried(struct loan *l, bool take, bool confirmed);
+bool loan_settle(struct loan *l, bool read, uint32_t now);                       // read 为假：读不到。返回假：还是不知道，不能借也不能还
+
+struct bus_share { struct loan loan; uint32_t ours; };
+enum share_step { SHARE_DONE, SHARE_WRITE, SHARE_STUCK };                       // 不用写；要写 *command，写完调用 loan_tried；不知道现状，不能写
+enum share_step bus_share_add(struct bus_share *s, bool read, uint32_t now, uint32_t wanted, uint32_t *command);
+enum share_step bus_share_remove(struct bus_share *s, bool read, uint32_t now, uint32_t *command);
 
 // ---- CSID ----
 enum { CSI_RAW10 = 0x2b };
