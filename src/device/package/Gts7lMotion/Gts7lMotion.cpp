@@ -116,7 +116,7 @@ constexpr Gts7lMotionService::Kind facingKind = {"Tab S7 Orientation", 0x20, 0x8
   lightKind = {"Tab S7 Light Sensor", 0xFF00, 4, 200000};
 Gts7lMotionService *facing, *vectors[3], *light;
 IOLock *lock;              // 保护下面的状态。样本可能来自几个线程
-bool ready;
+bool ready, simulated;      // simulated：gts7l-motion=2
 struct motion_detector detector;
 uint32_t sequence[MOTION_KINDS];
 uint64_t facingSent, realSample;   // 毫秒
@@ -184,7 +184,7 @@ bool publish() {
 }
 
 void run(void *parameter, wait_result_t) {
-  const bool simulated = parameter != nullptr;
+  simulated = parameter != nullptr;
   uint32_t period = 20;
   PE_parse_boot_argn("gts7l-motion-period", &period, sizeof(period));
   if (!publish()) return;
@@ -206,7 +206,8 @@ void run(void *parameter, wait_result_t) {
 
 extern "C" void gts7l_motion_sample(enum motion_kind kind, const uint32_t value[3], uint64_t time) {
   int32_t fixed[3];
-  if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE) || kind >= MOTION_KINDS) return;
+  // 模拟时不收真正的读数，否则两种方向混在一起
+  if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE) || simulated || kind >= MOTION_KINDS) return;
   if (kind == MOTION_ACCELEROMETER) realSample = milliseconds(mach_absolute_time());
   motion_convert(kind, value, fixed);
   deliver(kind, fixed, time);
