@@ -18,20 +18,30 @@ struct qrtr_packet {
 int qrtr_read(const uint8_t *message, size_t bytes, struct qrtr_packet *p);
 size_t qrtr_write(uint8_t *message, size_t room, const struct qrtr_packet *p);   // 返回长度，放不下时返回 0
 
-struct qrtr_service { uint32_t service, instance, node, port; };
+struct qrtr_service { uint32_t service, instance, node, port, serial; };         // serial 每次出现都不同，用来看出它是不是重新启动过
+struct qrtr_offer { uint32_t service, instance, port; int told; };               // 我们提供的服务，told 表示对方已经知道
+struct qrtr_flow { uint32_t node, ours, theirs; };
+enum { QRTR_OFFERS = 2, QRTR_FLOWS = 8 };
 struct qrtr {
   void *context;
-  void (*send)(void *context, const uint8_t *message, size_t bytes);
+  int (*send)(void *context, const uint8_t *message, size_t bytes);             // 返回有没有发出去
   void (*receive)(void *context, const struct qrtr_packet *p);                  // 发给本机某个端口的数据
   void (*changed)(void *context, const struct qrtr_service *s, int present);    // 服务出现或消失
-  uint32_t remote, greeted, sent, lost;
-  uint32_t count;
+  uint32_t remote, greeted, sent, lost;                                         // greeted：问候已经发出去
+  uint32_t offered, owed;
+  struct qrtr_offer offers[QRTR_OFFERS];
+  struct qrtr_flow flows[QRTR_FLOWS];                                           // 还没有发出去的确认
+  uint32_t count, appearances;
   struct qrtr_service services[QRTR_SERVICES];
 };
-void qrtr_hello(struct qrtr *q);
-void qrtr_announce(struct qrtr *q, uint32_t service, uint32_t instance, uint32_t port);   // 告诉对方我们提供一项服务
+// 问候、宣布服务、确认都不能丢：少一个问候或者确认，对方就不再发数据。没有发出去的都记着，返回是否全部发出去了；
+// 之后收到消息时会再试，没有消息来时由调用者隔一会儿调用 qrtr_settle
+int qrtr_hello(struct qrtr *q);
+int qrtr_announce(struct qrtr *q, uint32_t service, uint32_t instance, uint32_t port);    // 告诉对方我们提供一项服务
+int qrtr_settle(struct qrtr *q);
 void qrtr_handle(struct qrtr *q, const uint8_t *message, size_t bytes);
 const struct qrtr_service *qrtr_find(const struct qrtr *q, uint32_t service);
+// 返回有没有发出去，没有时由调用者决定要不要再发
 int qrtr_send(struct qrtr *q, uint32_t node, uint32_t port, uint32_t fromPort, const uint8_t *data, size_t bytes);
 
 // QMI：一条消息由若干个“编号、长度、内容”组成

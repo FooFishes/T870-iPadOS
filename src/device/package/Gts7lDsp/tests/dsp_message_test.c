@@ -5,8 +5,17 @@
 #include "../SensorMessages.h"
 #include "check.h"
 
-struct seen { unsigned sent, received, appeared, gone; uint8_t last[4096]; size_t bytes; struct qrtr_packet p; };
-static void onSend(void *c, const uint8_t *m, size_t n) { struct seen *s = c; s->sent++; s->bytes = n; CHECK(n && n <= sizeof s->last); memcpy(s->last, m, n); }
+struct seen { unsigned sent, received, appeared, gone; uint8_t last[4096]; size_t bytes; struct qrtr_packet p; unsigned broken, tried, types[8]; };
+// broken：接下来有几条发不出去
+static int onSend(void *c, const uint8_t *m, size_t n) {
+  struct seen *s = c;
+  CHECK(n && n <= sizeof s->last);
+  s->tried++;
+  if (s->broken) { s->broken--; return 0; }
+  s->sent++; s->types[dsp_get32(m + 4) & 7]++; s->bytes = n;
+  memcpy(s->last, m, n);
+  return 1;
+}
 static void onReceive(void *c, const struct qrtr_packet *p) { struct seen *s = c; s->received++; s->p = *p; }
 static void onChange(void *c, const struct qrtr_service *v, int present) { struct seen *s = c; (void)v; if (present) s->appeared++; else s->gone++; }
 
@@ -59,6 +68,57 @@ static void network(void) {
   CHECK(q.count == QRTR_SERVICES);
   qrtr_handle(&q, m, control(m, QRTR_BYE, 0, 0, 0, 0, 0));
   CHECK(!q.count && !q.greeted);
+}
+
+// 有些消息发不出去：问候、宣布、确认之后都要补上，而且只补一次；数据由调用者决定
+static void undelivered(void) {
+  struct seen s = {.broken = 1};
+  struct qrtr q = {.context = &s, .send = onSend, .receive = onReceive, .changed = onChange, .remote = 9};
+  uint8_t m[256];
+  CHECK(!qrtr_settle(&q) && !s.tried);                       // 还没有开始
+  CHECK(!qrtr_hello(&q) && s.types[QRTR_HELLO] == 0);
+  s.broken = 1;
+  CHECK(!qrtr_announce(&q, 64, 1, 0x4020) && !s.sent);       // 问候没有发出去之前不说别的
+  CHECK(qrtr_settle(&q) && s.types[QRTR_HELLO] == 1 && s.types[QRTR_NEW_SERVER] == 1 && s.sent == 2);
+  CHECK(qrtr_settle(&q) && s.sent == 2);
+  // 确认：同一对端口只补一次，不同的都要补
+  const uint8_t first[24] = {3, 1, 1, 0, 5, 0, 0, 0, 9, 0, 77, 0, 1, 0, 0, 0x40, 'a', 'b', 'c', 'd', 'e'};
+  uint8_t second[24];
+  memcpy(second, first, sizeof second);
+  second[14] = 1;
+  s.broken = 3;
+  qrtr_handle(&q, first, sizeof first);
+  qrtr_handle(&q, first, sizeof first);
+  qrtr_handle(&q, second, sizeof second);
+  CHECK(s.received == 3 && s.types[QRTR_RESUME] == 0 && q.owed == 2);
+  qrtr_handle(&q, m, control(m, QRTR_NEW_SERVER, 400, 1, 9, 77, 0));
+  CHECK(s.types[QRTR_RESUME] == 2 && !q.owed && dsp_get32(s.last + 12) == 0x4001 && dsp_get32(s.last + 28) == 77);
+  // 数据没有发出去就说没有，而且不影响隔几条要一次确认
+  unsigned confirms = 0;
+  for (int i = 0; i < 20; i++) {
+    s.broken = i % 4 == 0;
+    const int lost = (int)s.broken;
+    CHECK(qrtr_send(&q, 9, 77, 0x4000, (const uint8_t *)"abcde", 5) == !lost);
+    if (!lost) confirms += dsp_get32(s.last + 16);
+  }
+  CHECK(confirms == 3 && s.types[QRTR_DATA] == 15);
+  // 对方说再见又回来：重新问候，再宣布一次；服务换了一个号
+  const uint32_t before = qrtr_find(&q, 400)->serial;
+  s.broken = 1;
+  qrtr_handle(&q, first, sizeof first);
+  s.broken = 0;
+  qrtr_handle(&q, m, control(m, QRTR_BYE, 0, 0, 0, 0, 0));
+  const unsigned resumes = s.types[QRTR_RESUME];
+  qrtr_handle(&q, m, control(m, QRTR_HELLO, 0, 0, 0, 0, 0));
+  qrtr_handle(&q, m, control(m, QRTR_NEW_SERVER, 400, 1, 9, 77, 0));
+  CHECK(s.types[QRTR_HELLO] == 2 && s.types[QRTR_NEW_SERVER] == 2 && s.types[QRTR_RESUME] == resumes && qrtr_find(&q, 400)->serial != before);
+  // 服务自己重新启动，端口可能相同；重复的宣布不算
+  const uint32_t again = qrtr_find(&q, 400)->serial;
+  qrtr_handle(&q, m, control(m, QRTR_NEW_SERVER, 400, 1, 9, 77, 0));
+  CHECK(qrtr_find(&q, 400)->serial == again);
+  qrtr_handle(&q, m, control(m, QRTR_DEL_SERVER, 400, 1, 9, 77, 0));
+  qrtr_handle(&q, m, control(m, QRTR_NEW_SERVER, 400, 1, 9, 77, 0));
+  CHECK(qrtr_find(&q, 400)->serial != again);
 }
 
 static void qmi(void) {
@@ -232,4 +292,4 @@ static void numbers(void) {
   CHECK(sensor_milli(0) == 0 && sensor_milli(0x80000000) == 0 && sensor_milli(0x7f800000) == 0x7fffffff && sensor_milli(0xff800000) == -0x7fffffff);
 }
 
-int main(void) { network(); qmi(); processes(); requests(); rates(); reports(); attributes(); numbers(); PASS("message"); }
+int main(void) { network(); undelivered(); qmi(); processes(); requests(); rates(); reports(); attributes(); numbers(); PASS("message"); }

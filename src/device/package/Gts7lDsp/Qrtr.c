@@ -3,6 +3,7 @@
 #include "DspWords.h"
 
 enum { shortHeader = 16, mostData = 0x4000 };
+enum { greetingOwed = 1, greetingSent = 2 };
 
 int qrtr_read(const uint8_t *m, size_t bytes, struct qrtr_packet *p) {
   size_t header;
@@ -32,21 +33,49 @@ size_t qrtr_write(uint8_t *m, size_t room, const struct qrtr_packet *p) {
   return QRTR_HEADER + padded;
 }
 
-static void control(struct qrtr *q, uint32_t type, const uint32_t *values, unsigned count, uint32_t fromPort, uint32_t toPort) {
+static int control(struct qrtr *q, uint32_t type, const uint32_t *values, unsigned count, uint32_t fromPort, uint32_t toPort) {
   uint8_t body[QRTR_CONTROL] = {0}, message[QRTR_HEADER + QRTR_CONTROL];
   dsp_put32(body, type);
   for (unsigned i = 0; i < count; i++) dsp_put32(body + 4 + 4 * i, values[i]);
   const struct qrtr_packet p = {type, QRTR_LOCAL_NODE, fromPort, q->remote, toPort, 0, QRTR_CONTROL, body};
-  q->send(q->context, message, qrtr_write(message, sizeof message, &p));
-}
-void qrtr_hello(struct qrtr *q) {
-  q->greeted = 1;
-  control(q, QRTR_HELLO, NULL, 0, qrtr_control_port, qrtr_control_port);
+  return q->send(q->context, message, qrtr_write(message, sizeof message, &p));
 }
 
-void qrtr_announce(struct qrtr *q, uint32_t service, uint32_t instance, uint32_t port) {
-  const uint32_t values[4] = {service, instance, QRTR_LOCAL_NODE, port};
-  control(q, QRTR_NEW_SERVER, values, 4, qrtr_control_port, qrtr_control_port);
+/* 先问候再说别的。一条发不出去，后面的多半也一样，留到下一次 */
+int qrtr_settle(struct qrtr *q) {
+  if (!q->greeted) return 0;
+  if (q->greeted == greetingOwed) {
+    if (!control(q, QRTR_HELLO, NULL, 0, qrtr_control_port, qrtr_control_port)) return 0;
+    q->greeted = greetingSent;
+  }
+  while (q->owed) {
+    const struct qrtr_flow f = q->flows[0];
+    const uint32_t client[2] = {f.node, f.ours};
+    if (!control(q, QRTR_RESUME, client, 2, f.ours, f.theirs)) return 0;
+    q->owed--;
+    for (uint32_t i = 0; i < q->owed; i++) q->flows[i] = q->flows[i + 1];
+  }
+  for (uint32_t i = 0; i < q->offered; i++) {
+    struct qrtr_offer *o = &q->offers[i];
+    const uint32_t values[4] = {o->service, o->instance, QRTR_LOCAL_NODE, o->port};
+    if (!o->told && !(o->told = control(q, QRTR_NEW_SERVER, values, 4, qrtr_control_port, qrtr_control_port))) return 0;
+  }
+  return 1;
+}
+int qrtr_hello(struct qrtr *q) {
+  q->greeted = greetingOwed;
+  return qrtr_settle(q);
+}
+int qrtr_announce(struct qrtr *q, uint32_t service, uint32_t instance, uint32_t port) {
+  if (q->offered == QRTR_OFFERS) return 0;
+  q->offers[q->offered++] = (struct qrtr_offer){service, instance, port, 0};
+  return qrtr_settle(q);
+}
+/* 确认说的是“到现在为止的都收到了”，所以同一对端口欠几次都只要发一次 */
+static void confirm(struct qrtr *q, uint32_t node, uint32_t ours, uint32_t theirs) {
+  for (uint32_t i = 0; i < q->owed; i++) if (q->flows[i].node == node && q->flows[i].ours == ours && q->flows[i].theirs == theirs) return;
+  if (q->owed == QRTR_FLOWS) { q->lost++; return; }
+  q->flows[q->owed++] = (struct qrtr_flow){node, ours, theirs};
 }
 
 static void forget(struct qrtr *q, uint32_t i) {
@@ -60,12 +89,13 @@ static void learn(struct qrtr *q, const struct qrtr_service *s, int present) {
     const struct qrtr_service *o = &q->services[i];
     if (o->service != s->service || o->instance != s->instance || o->node != s->node) continue;
     if (!present) forget(q, i);
-    else if (o->port != s->port) { q->services[i] = *s; q->changed(q->context, s, 1); }
+    else if (o->port != s->port) { q->services[i] = *s; q->services[i].serial = ++q->appearances; q->changed(q->context, s, 1); }
     return;
   }
   if (!present) return;
   if (q->count == QRTR_SERVICES) { q->lost++; return; }
-  q->services[q->count++] = *s;
+  q->services[q->count] = *s;
+  q->services[q->count++].serial = ++q->appearances;
   q->changed(q->context, s, 1);
 }
 
@@ -73,16 +103,22 @@ void qrtr_handle(struct qrtr *q, const uint8_t *message, size_t bytes) {
   struct qrtr_packet p;
   if (!qrtr_read(message, bytes, &p)) { q->lost++; return; }
   /* 对方每发几条就要一次确认，得不到会停下来 */
-  if (p.confirm) { const uint32_t client[2] = {p.toNode, p.toPort}; control(q, QRTR_RESUME, client, 2, p.toPort, p.fromPort); }
+  if (p.confirm) confirm(q, p.toNode, p.toPort, p.fromPort);
+  qrtr_settle(q);
   if (p.type == QRTR_DATA) { q->receive(q->context, &p); return; }
   if (p.type == QRTR_HELLO) {
     q->remote = p.fromNode;
     if (!q->greeted) qrtr_hello(q);
     return;
   }
-  if (p.type == QRTR_BYE) { while (q->count) forget(q, q->count - 1); q->greeted = 0; return; }
+  if (p.type == QRTR_BYE) {                    /* 它重新启动以后什么都不记得 */
+    while (q->count) forget(q, q->count - 1);
+    q->greeted = q->owed = 0;
+    for (uint32_t i = 0; i < q->offered; i++) q->offers[i].told = 0;
+    return;
+  }
   if ((p.type != QRTR_NEW_SERVER && p.type != QRTR_DEL_SERVER) || p.size < QRTR_CONTROL) return;
-  const struct qrtr_service s = {dsp_get32(p.data + 4), dsp_get32(p.data + 8), dsp_get32(p.data + 12), dsp_get32(p.data + 16)};
+  const struct qrtr_service s = {dsp_get32(p.data + 4), dsp_get32(p.data + 8), dsp_get32(p.data + 12), dsp_get32(p.data + 16), 0};
   learn(q, &s, p.type == QRTR_NEW_SERVER);
 }
 
@@ -93,10 +129,11 @@ const struct qrtr_service *qrtr_find(const struct qrtr *q, uint32_t service) {
 int qrtr_send(struct qrtr *q, uint32_t node, uint32_t port, uint32_t fromPort, const uint8_t *data, size_t bytes) {
   uint8_t message[QRTR_HEADER + 2048];
   if (bytes > 2048) return 0;
-  const struct qrtr_packet p = {QRTR_DATA, QRTR_LOCAL_NODE, fromPort, node, port, ++q->sent % 5 == 0, (uint32_t)bytes, data};
+  const struct qrtr_packet p = {QRTR_DATA, QRTR_LOCAL_NODE, fromPort, node, port, (q->sent + 1) % 5 == 0, (uint32_t)bytes, data};
   const size_t length = qrtr_write(message, sizeof message, &p);
-  if (length) q->send(q->context, message, length);
-  return length != 0;
+  if (!length || !q->send(q->context, message, length)) return 0;
+  q->sent++;
+  return 1;
 }
 
 int qmi_read(const uint8_t *data, size_t bytes, struct qmi_message *m) {

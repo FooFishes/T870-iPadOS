@@ -35,6 +35,7 @@ struct Link {
   struct qrtr network;
   IOLock *networkLock;
   DspChannel *networkChannel;
+  int watchAwake;
   struct Port { uint32_t number; void (*receive)(void *context, const struct qrtr_packet *packet); void *context; } ports[8];
 
   bool openStates();                  // 建立我们的状态位，启动处理器之前调用
@@ -58,6 +59,7 @@ struct Link {
 private:
   void checkState();
   void logTraffic();
+  void watchProcess();
   static void runWatch(void *self, wait_result_t);
   static void processMessage(void *self, const struct qrtr_packet *packet);
   static void locate(void *self, const struct qrtr_packet *packet);

@@ -296,7 +296,12 @@ bool Link::openNetwork() {
   if (!networkLock && !(networkLock = IOLockAlloc())) return false;
   network.context = this;
   network.remote = 0xffffffff;
-  network.send = [](void *context, const uint8_t *message, size_t bytes) { dsp_send(static_cast<Link *>(context)->networkChannel, message, bytes); };
+  network.send = [](void *context, const uint8_t *message, size_t bytes) -> int {
+    auto *link = static_cast<Link *>(context);
+    const bool sent = dsp_send(link->networkChannel, message, bytes);
+    if (!sent) wakeThread(&link->watchAwake);        // 让 runWatch 过一会儿补上
+    return sent;
+  };
   network.receive = [](void *context, const struct qrtr_packet *packet) {
     for (const Port &port : static_cast<Link *>(context)->ports)
       if (port.receive && port.number == packet->toPort) port.receive(port.context, packet);
@@ -312,7 +317,7 @@ bool Link::openNetwork() {
     if (link->networkChannel) qrtr_handle(&link->network, static_cast<const uint8_t *>(data), size);
     IOLockUnlock(link->networkLock);
   }, this);
-  if (networkChannel) { network.remote = facts->node; qrtr_hello(&network); }
+  if (networkChannel) { network.remote = facts->node; if (!qrtr_hello(&network)) LOG("%s: greeting NOT sent, trying again later", facts->name); }
   IOLockUnlock(networkLock);
   if (!networkChannel) return false;
   listen(statePort, processMessage, this);
@@ -321,9 +326,9 @@ bool Link::openNetwork() {
   // 没有回答是否就是收不到音频消息的原因，还没有在平板上证实。SLPI 没有这项服务也能工作，所以不告诉它
   if (facts->locator && listen(locatorPort, locate, this)) {
     IOLockLock(networkLock);
-    qrtr_announce(&network, LOCATOR_SERVICE, LOCATOR_VERSION, locatorPort);
+    const bool told = qrtr_announce(&network, LOCATOR_SERVICE, LOCATOR_VERSION, locatorPort);
     IOLockUnlock(networkLock);
-    LOG("%s: service locator offered", facts->name);
+    LOG("%s: service locator %s", facts->name, told ? "offered" : "NOT offered, trying again later");
   }
   if (!startThread(runWatch, this)) LOG("%s: cannot watch its processes", facts->name);
   return true;
@@ -338,7 +343,8 @@ void Link::processMessage(void *self, const struct qrtr_packet *packet) {
   uint8_t answer[PROCESS_MESSAGE];
   if (!qmi_read(packet->data, packet->size, &m)) return;
   if (m.kind == QMI_INDICATION)
-    if (const size_t bytes = process_acknowledge(answer, sizeof answer, m.transaction, &m)) qrtr_send(&link->network, packet->fromNode, packet->fromPort, statePort, answer, bytes);
+    if (const size_t bytes = process_acknowledge(answer, sizeof answer, m.transaction, &m))
+      if (!qrtr_send(&link->network, packet->fromNode, packet->fromPort, statePort, answer, bytes)) LOG("%s: change of state NOT acknowledged", link->facts->name);
   const uint32_t state = process_state(&m);
   if (state == PROCESS_UNKNOWN) { if (m.id == PROCESS_WATCH) LOG("%s: %s: state refused: %d", link->facts->name, link->facts->processes[0].name, qmi_result(&m)); return; }
   LOG("%s: %s is %s (%08x)", link->facts->name, link->facts->processes[0].name, process_state_name(state), state);
@@ -356,8 +362,25 @@ void Link::locate(void *self, const struct qrtr_packet *packet) {
   const bool sent = bytes && qrtr_send(&link->network, packet->fromNode, packet->fromPort, locatorPort, answer, bytes);
   LOG("%s: port %u asks the locator, message %x: %s %s, %s", link->facts->name, packet->fromPort, m.id, service, reason, sent ? "answered" : "NOT answered");
 }
+// 询问进程的状态，之后留下来补发没有发出去的问候、宣布和确认
 void Link::runWatch(void *self, wait_result_t) {
   auto *link = static_cast<Link *>(self);
+  link->watchProcess();
+  bool before = true;
+  unsigned pause = 1000;
+  for (;;) {
+    IOLockLock(link->networkLock);
+    const bool settled = qrtr_settle(&link->network);
+    IOLockUnlock(link->networkLock);
+    if (settled != before) LOG("%s: %s", link->facts->name, settled ? "the message network caught up" : "some network messages are NOT sent yet");
+    before = settled;
+    if (link->failed) return;
+    if (settled) { pause = 1000; pauseThread(&link->watchAwake, 60000); }
+    else { IOSleep(pause); pause = min(pause * 2, 32000u); }
+  }
+}
+void Link::watchProcess() {
+  Link *link = this;
   const char *name = link->facts->processes[0].name;
   struct qrtr_service service = {};
   uint8_t request[PROCESS_MESSAGE];
