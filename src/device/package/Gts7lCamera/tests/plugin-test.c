@@ -362,6 +362,21 @@ static void movies(void) {
   CHECK(logged("sound before encoding until Stop: 2 buffers, 2000 samples") == 1 && logged("sound before encoding until") == 1 && written == 21, "%u", written);
 }
 
+// 只有原始声音、没有编码输出就停了：单独说明，也不能留给下一次
+static void unencoded(void) {
+  static const int file, converter;
+  const unsigned alone = logged("sound before encoding until"), together = logged("all recordings together");
+  for (int round = 0; round < 2; round++) {
+    feed(FILES, &file, 'soun', sample(0, 0, 0, "Start", 0));
+    for (int i = 0; i < 3 * (round + 1); i++) feed(CONVERTER, &converter, 'soun', sample(300 + i, 1, 1000, NULL, 0));
+    if (round) feed(FILES, &file, 'soun', sample(300, 1, 1, NULL, 0));
+    feed(FILES, &file, 'soun', sample(0, 0, 0, "Stop", 0));
+    CHECK(logged("sound before encoding, nothing encoded, until Stop: 3 buffers, 3000 samples") == 1, "");
+    CHECK(logged("sound before encoding until") == alone + (unsigned)round, "");
+  }
+  CHECK(logged("sound before encoding until Stop: 6 buffers, 6000 samples") == 1 && logged("all recordings together") == together, "");
+}
+
 int main(void) {
   // 插件可能在内核核对文件之前就连上。那时记下的结果是旧的，再问一次才知道
   kernel_publish();
@@ -379,6 +394,7 @@ int main(void) {
   racing();
   encoders();
   movies();
+  unencoded();
   CFRelease(stream);
   CHECK(!logged("NOT given back") && !logged("does NOT start") && !logged("map buffer"), "");
   printf("%s\n", failures ? "FAILED" : "all checks passed");

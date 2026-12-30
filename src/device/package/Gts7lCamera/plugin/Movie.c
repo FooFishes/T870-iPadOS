@@ -94,7 +94,7 @@ static void show_written(object self, selector name, CMSampleBufferRef buffer, o
   if (buffer && (type == PICTURE || type == SOUND)) {
     const bool is_sound = type == SOUND, content = CMSampleBufferGetDataBuffer(buffer) != NULL;
     struct track ended = {0}, both[2] = {{0}}, plain[NODES] = {{0}};
-    bool together = false;
+    bool together = false, silent = false;                       // silent：声音开始过，却没有编码输出
     CFTypeRef wanted = content ? NULL : CMGetAttachment(buffer, CFSTR("FileWriterAction"), NULL);
     CFTypeRef trim = content && is_sound ? CMGetAttachment(buffer, CFSTR("TrimDurationAtStart"), NULL) : NULL;
     bool first = false;
@@ -115,15 +115,17 @@ static void show_written(object self, selector name, CMSampleBufferRef buffer, o
       if (ended.buffers) n->ended[is_sound] = ended;
       if (n->ended[0].buffers && n->ended[1].buffers) { memcpy(both, n->ended, sizeof(both)); memset(n->ended, 0, sizeof(n->ended)); }
       // 转换节点没有自己的开始和停止，也不说声音属于哪个文件。只有这一个录像时就是它的；几个一起时只能给出合计，等都停了才重新算
+      // 没有编码输出的也要清空，否则会算到下一次录像里
       if (is_sound) {
         const bool more = others_open(n);
-        n->open = false;
-        together = shared;
-        for (int i = 0; ended.buffers && i < NODES; i++) {
+        silent = n->open && !ended.buffers;
+        for (int i = 0; (n->open || !more) && i < NODES; i++) {
           plain[i] = converters[i].sound;
           if (!more) converters[i].sound = (struct track){0};
         }
-        if (!more && ended.buffers) shared = false;
+        n->open = false;
+        together = shared;
+        if (!more) shared = false;
       }
     }
     const double padding = t->trim;
@@ -132,12 +134,12 @@ static void show_written(object self, selector name, CMSampleBufferRef buffer, o
       show_format("movie: first sound written", CMSampleBufferGetFormatDescription(buffer));
       if (trim) link_log("movie: the first %d us of the sound are padding", (int)(padding * 1000000));
     }
-    if (ended.buffers) {
-      char action[24] = "";
-      text_of(wanted, action, sizeof(action));
-      show_end(is_sound ? "sound" : "picture", &ended, action);
-      for (int i = 0; i < NODES; i++) if (plain[i].buffers) show_end(together ? "sound before encoding, all recordings together," : "sound before encoding", &plain[i], action);
-    }
+    char action[24] = "", what[96];
+    if (wanted) text_of(wanted, action, sizeof(action));
+    if (ended.buffers) show_end(is_sound ? "sound" : "picture", &ended, action);
+    if (silent) link_log("movie: NO encoded sound until %s", action);
+    snprintf(what, sizeof(what), "sound before encoding%s%s", ended.buffers ? "" : ", nothing encoded,", together ? ", all recordings together," : "");
+    for (int i = 0; i < NODES; i++) if (plain[i].buffers) show_end(what, &plain[i], action);
     if (both[0].buffers)
       link_log("movie: the sound starts %d us after the picture and ends %d us after it", (int)((both[1].first + both[1].trim - both[0].first) * 1000000),
                (int)((both[1].end - both[0].end) * 1000000));
