@@ -116,10 +116,11 @@ def combine(android, stage, firmware, payload, choice, timeout, remember):
     struct.pack_into("<I", out, 0, patched)
     out[at:at + len(stage)] = stage
     out[at + 8:at + 8 + len(info)] = info
+    size = struct.unpack_from("<Q", android, 16)[0]
+    struct.pack_into("<I", out, at + 8 + len(info) + 4, size)      # 中间那一项是 QEMU 测试版的标记，编译时已写好
     out[firmware_at:firmware_at + len(firmware)] = firmware
     out[payload_at:payload_at + len(payload)] = payload
     # 引导器按内核头部的大小检查空间。超出安卓原来的大小时才改它
-    size = struct.unpack_from("<Q", android, 16)[0]
     if total > size:
         struct.pack_into("<Q", out, 16, total)
     return bytes(out)

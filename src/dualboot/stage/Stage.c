@@ -25,9 +25,10 @@ static uint8_t *kernel(void) { return (uint8_t *)&gImage - 8 - gImage.stage; }
 
 static uint64_t start_android(void) {
   volatile uint32_t *first = (volatile uint32_t *)kernel();
-  clean_range((const void *)first, 4);
-  *first = gImage.original;
-  clean_range((const void *)first, 4);
+  clean_range((const void *)first, 64);
+  first[0] = gImage.original;
+  first[4] = gImage.android_room;   // arm64 Image 头部第 16 字节，64 位，高半部分总是 0
+  clean_range((const void *)first, 64);
   return (uint64_t)first;
 }
 

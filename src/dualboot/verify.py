@@ -97,6 +97,7 @@ def main():
     magic, version, own, original, patched, length, firmware, firmware_size, payload, payload_size, choice, wait, remember = struct.unpack_from("<8s12I", image, stage + 8)
     check("选择程序的设置", (magic, version, own, original, patched, length) == (b"GTS7DUAL", 1, stage, was, first, len(kernel)),
           f"默认 {({1: '安卓', 2: 'iPadOS'}).get(choice, '无效')}，等待 {wait / 1000:g} 秒，remember {remember}")
+    check("选择程序记着安卓内核头部原来的大小", struct.unpack_from("<I", image, stage + 68)[0] == size0)
     check("默认项、等待时间、remember 有效", choice in (1, 2) and 1000 <= wait <= 60000 and remember <= 2)
     check("选择程序是真机版，不是 QEMU 测试版", struct.unpack_from("<I", image, stage + 64)[0] == 0)
     check("各部分的位置", stage < firmware < firmware + firmware_size <= payload < payload + payload_size <= len(image) and not (firmware | payload) & 4095,

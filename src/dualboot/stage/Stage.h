@@ -20,7 +20,7 @@ struct image {
   uint32_t timeout;           // 菜单等待的毫秒数
   uint32_t remember;          // 0 不访问闪存，1 读取上次的选择，2 另外保存新的选择
   uint32_t test;              // 1 表示 QEMU 测试版，编译时写入
-  uint32_t reserved;
+  uint32_t android_room;      // 安卓内核头部里原来的大小（含 .bss）。合成的内核更大时，build.py 改过那个字段
 };
 _Static_assert(sizeof(struct image) == 64, "build.py 按这个布局填写");
 extern const struct image gImage;

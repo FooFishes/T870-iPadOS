@@ -19,7 +19,7 @@ gImage:                         // struct image，由 build.py 填写
 #else
   .long 0
 #endif
-  .long 0
+  .long 0                       // android_room，由 build.py 填写
 
 Enter:
   // 缓存关闭时直接写内存。如果缓存里还留着没写回的旧内容，它以后会盖掉我们写的，所以动手之前先清干净
