@@ -8,7 +8,12 @@
 //   gts7l-cpufreq=1  只记录频率表、当前档位和实测频率
 //   gts7l-cpufreq=2  另外把每个核心域切到最高一档
 //   gts7l-cpufreq=3  三级缓存也切到最高一档，并测量切换前后读取数据的延迟
+//   gts7l-cpufreq=4  启动时与 3 相同，所有核心运行后改为处理器跟随负载，见 Performance.cpp
+//   gts7l-cpufreq=5  三级缓存也跟随
+//   gts7l-cpufreq=6  内存带宽也跟随，需要 gts7l-memory-bus=1
+//   gts7l-cpufreq=14 到 16  与 4 到 6 相同，但用平板的频率表模拟，不碰硬件。模拟器只能用这几个
 #include "../Common/Registers.h"
+#include "CpuFrequency.h"
 #include <pexpert/pexpert.h>
 
 extern "C" unsigned int cpu_broadcast_xcall_simple (boolean_t self, void (*function)(void *), void *argument);
@@ -18,11 +23,14 @@ namespace {
 struct Domain { uint32_t Address, FirstCpu, Cpus; };
 constexpr Domain  mDomains[] = { { 0x18591000, 0, 4 }, { 0x18592000, 4, 3 }, { 0x18593000, 7, 1 } };
 constexpr uint32_t mCacheAddress = 0x18590000;  // 三级缓存，Linux 的 sm8250-epss-l3
-enum : unsigned { State = 0x20, Control = 0xb0, Table = 0x100, Request = 0x320, Rows = 40 };
+// 电压表的位置和格式来自 Linux 的 qcom-cpufreq-hw.c：每行 4 字节，低 12 位是毫伏
+enum : unsigned { State = 0x20, Control = 0xb0, Table = 0x100, Voltage = 0x200, Request = 0x320, Rows = 40 };
 
 unsigned  mMode;
 unsigned  mMeasured[8];  // MHz
-unsigned  mLast[3];      // 各域的最高一档，0 表示没有接管
+unsigned  mLast[4];      // 各域的最高一档，0 表示没有接管。最后一个是三级缓存
+Registers mRegisters[4];
+unsigned  mSimulated[4]; // 模拟时的档位
 
 // 频率表的一行：[31:30] 为 0 时固定用 300 MHz，否则是 19.2 MHz 的倍数
 unsigned Megahertz (uint32_t row) { return (row >> 30) == 0 ? 300 : (row & 0xff) * 192 / 10; }
@@ -91,7 +99,10 @@ void RaiseCache ()
   while ((last + 1 < Rows) && (Megahertz (registers.read (Table + 4 * (last + 1))) > Megahertz (registers.read (Table + 4 * last)))) { last++; }
   const uint32_t  enable = registers.read (0), before = registers.read (State), request = registers.read (Request);
   const uint64_t  cache = Latency (1 << 20), memory = Latency (32 << 20);
-  if ((enable & 1) != 0 && last != 0) { registers.write (Request, last); }
+  if ((enable & 1) != 0 && last != 0) {
+    registers.write (Request, last);
+    mLast[cacheDomain] = last;
+  }
   IODelay (500);
   const uint64_t  fastCache = Latency (1 << 20), fastMemory = Latency (32 << 20);
   IOLog ("Gts7lCpuFrequency: cache enable %x, state %x = %u MHz, request %u, %u rows %u to %u MHz\n", enable, before, (before & 0xff) * 192 / 10, request, last + 1,
@@ -100,11 +111,103 @@ void RaiseCache ()
          memory, fastMemory);
   registers.release ();
 }
+
+// SM-T870 的频率表，只在模拟时使用。三级缓存只知道行数和两端，中间的数值是推测的
+constexpr uint16_t mSmall[] = { 300, 403, 518, 614, 691, 787, 883, 979, 1075, 1171, 1248, 1344, 1420, 1516, 1612, 1708, 1804 };
+constexpr uint16_t mBig[] = { 710, 825, 940, 1056, 1171, 1286, 1382, 1478, 1574, 1670, 1766, 1862, 1958, 2054, 2150, 2246, 2342, 2419 };
+constexpr uint16_t mPrime[] = { 844, 960, 1075, 1190, 1305, 1401, 1516, 1632, 1747, 1862, 1977, 2073, 2169, 2265, 2361, 2457, 2553, 2649, 2745, 2841, 3091 };
+constexpr uint16_t mCache[] = { 300, 403, 518, 614, 710, 787, 844, 921, 1017, 1132, 1228, 1324, 1516, 1612 };
+constexpr struct { const uint16_t *Table; unsigned Rows; } mTables[] = { { mSmall, 17 }, { mBig, 18 }, { mPrime, 21 }, { mCache, 14 } };
+
+bool Adopt (unsigned domain)
+{
+  return (mRegisters[domain].base != nullptr) ||
+         mRegisters[domain].adopt (mapPhysical (domain == cacheDomain ? mCacheAddress : mDomains[domain].Address, 0x1000, 0));
+}
+
+// 写入新档位到硬件报告变化之间的微秒数，最多等 5 毫秒
+unsigned Settle (unsigned domain, unsigned row)
+{
+  const uint32_t  before = mRegisters[domain].read (State) & 0xff;
+  const uint64_t  start = __builtin_arm_rsr64 ("CNTVCT_EL0"), rate = __builtin_arm_rsr64 ("CNTFRQ_EL0") / 1000;
+  cpufreqRequest (domain, row);
+  uint64_t  ticks = 0;
+  while (((mRegisters[domain].read (State) & 0xff) == before) && (ticks < 5 * rate)) { ticks = __builtin_arm_rsr64 ("CNTVCT_EL0") - start; }
+  return static_cast<unsigned>(ticks * 1000 / rate);
+}
 }  // namespace
+
+unsigned cpufreqMode ()
+{
+  return mMode > 10 ? mMode - 10 : mMode;
+}
+
+bool cpufreqSimulated ()
+{
+  return mMode > 10;
+}
+
+unsigned cpufreqTable (unsigned domain, uint16_t *mhz)
+{
+  if (cpufreqSimulated ()) {
+    memcpy (mhz, mTables[domain].Table, mTables[domain].Rows * sizeof (*mhz));
+    return mTables[domain].Rows;
+  }
+  if ((mLast[domain] == 0) || !Adopt (domain)) { return 0; }
+  for (unsigned i = 0; i <= mLast[domain]; i++) { mhz[i] = static_cast<uint16_t>(Megahertz (mRegisters[domain].read (Table + 4 * i))); }
+  return mLast[domain] + 1;
+}
+
+void cpufreqRequest (unsigned domain, unsigned row)
+{
+  if (cpufreqSimulated ()) {
+    mSimulated[domain] = row;
+    return;
+  }
+  const Registers  &registers = mRegisters[domain];
+  const unsigned   requests = (domain != cacheDomain) && ((registers.read (Control) & 1) != 0) ? mDomains[domain].Cpus : 1;
+  for (unsigned i = 0; i < requests; i++) { registers.write (Request + 4 * i, row); }
+}
+
+unsigned cpufreqRunning (unsigned domain)
+{
+  return cpufreqSimulated () ? mTables[domain].Table[mSimulated[domain]] : (mRegisters[domain].read (State) & 0xff) * 192 / 10;
+}
+
+extern "C" void gts7l_cpufreq_log (void);
+
+void cpufreqExamine ()
+{
+  if (cpufreqSimulated ()) { return; }
+  static const char  *const names[] = { "cpu 0-3", "cpu 4-6", "cpu 7" };
+  char      text[600];
+  unsigned  down[3] = {}, up[3] = {};
+  for (unsigned d = 0; d < 3; d++) {
+    if ((mLast[d] == 0) || !Adopt (d)) { continue; }
+    int  used = 0;
+    for (unsigned i = 0; i <= mLast[d]; i++) {
+      used += scnprintf (text + used, sizeof (text) - used, " %u:%u", Megahertz (mRegisters[d].read (Table + 4 * i)), mRegisters[d].read (Voltage + 4 * i) & 0xfff);
+    }
+    IOLog ("Gts7lCpuFrequency: %s MHz:mV%s\n", names[d], text);
+    down[d] = Settle (d, 0);
+  }
+  // 最低档的实测值与表一致，说明计时器不受处理器频率影响
+  IOSleep (2);
+  IOLog ("Gts7lCpuFrequency: at the lowest rows\n");
+  gts7l_cpufreq_log ();
+  for (unsigned d = 0; d < 3; d++) {
+    if ((mLast[d] != 0) && (mRegisters[d].base != nullptr)) { up[d] = Settle (d, mLast[d]); }
+  }
+  IOLog ("Gts7lCpuFrequency: a change shows after %u/%u, %u/%u, %u/%u us (down/up)\n", down[0], up[0], down[1], up[1], down[2], up[2]);
+}
 
 extern "C" void gts7l_cpufreq_start (void)
 {
   if (!PE_parse_boot_argn ("gts7l-cpufreq", &mMode, sizeof (mMode)) || (mMode == 0)) { return; }
+  if (cpufreqSimulated ()) {
+    IOLog ("Gts7lCpuFrequency: simulated, level %u\n", cpufreqMode ());
+    return;
+  }
   Measure (nullptr);
   int  cpu = cpu_number ();
   IOLog ("Gts7lCpuFrequency: cpu %d runs at %u MHz\n", cpu, (cpu >= 0) && (cpu < 8) ? mMeasured[cpu] : 0);
@@ -112,16 +215,16 @@ extern "C" void gts7l_cpufreq_start (void)
   if (mMode >= 3) { RaiseCache (); }
 }
 
+bool performanceReduce (unsigned rows);  // Performance.cpp
+
 // 每个域都比最高一档低 rows 档，不低于表里的第二行。返回最多能降几档
 extern "C" int gts7l_cpufreq_reduce (int rows)
 {
-  static Registers  registers[3];
-  unsigned          limit = 0;
+  unsigned    limit = 0;
+  const bool  governed = performanceReduce (static_cast<unsigned>(rows));
   for (unsigned d = 0; d < 3; d++) {
-    if ((mLast[d] == 0) || ((registers[d].base == nullptr) && !registers[d].adopt (mapPhysical (mDomains[d].Address, 0x1000, 0)))) { continue; }
-    unsigned  row = mLast[d] > (unsigned)rows + 1 ? mLast[d] - (unsigned)rows : 1;
-    unsigned  requests = (registers[d].read (Control) & 1) != 0 ? mDomains[d].Cpus : 1;
-    for (unsigned i = 0; i < requests; i++) { registers[d].write (Request + 4 * i, row); }
+    if ((mLast[d] == 0) || !Adopt (d)) { continue; }
+    if (!governed) { cpufreqRequest (d, mLast[d] > (unsigned)rows + 1 ? mLast[d] - (unsigned)rows : 1); }
     limit = max (limit, mLast[d] - 1);
   }
   return static_cast<int> (limit);
@@ -130,7 +233,7 @@ extern "C" int gts7l_cpufreq_reduce (int rows)
 // 所有核心都启动之后调用
 extern "C" void gts7l_cpufreq_log (void)
 {
-  if (mMode == 0) { return; }
+  if ((mMode == 0) || cpufreqSimulated ()) { return; }
   cpu_broadcast_xcall_simple (TRUE, Measure, nullptr);
   IOLog ("Gts7lCpuFrequency: measured %u %u %u %u, %u %u %u, %u MHz\n", mMeasured[0], mMeasured[1], mMeasured[2], mMeasured[3],
          mMeasured[4], mMeasured[5], mMeasured[6], mMeasured[7]);

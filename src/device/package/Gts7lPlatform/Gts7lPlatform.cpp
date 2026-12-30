@@ -188,6 +188,7 @@ static bool publishFactoryData ()
 }
 
 extern "C" void gts7l_cpufreq_log (void);  // CpuFrequency.cpp
+extern "C" void gts7l_performance_start (void);  // Performance.cpp
 
 // 在单独的线程里等其他核心都启动之后再读，不影响自动重启
 static void LogCores (void *, wait_result_t)
@@ -202,6 +203,7 @@ static void LogCores (void *, wait_result_t)
     IOLog ("Gts7lPlatform: cpu %d midr 0x%llx mmfr0 0x%llx, 16K pages %s\n", i, mCores[i].Midr, mCores[i].Mmfr0,
            mCores[i].Midr == 0 ? "unknown (core not running)" : ((mCores[i].Mmfr0 >> 20) & 15) != 0 ? "yes" : "no");
   }
+  gts7l_performance_start ();
 }
 
 extern "C" void gts7l_trace_start (void);  // SyscallTrace.cpp
