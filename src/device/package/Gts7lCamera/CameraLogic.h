@@ -22,7 +22,13 @@ uint32_t source_config(unsigned source, unsigned half_divider);
 int level_index(const uint8_t *table, uint32_t length, uint32_t least);
 // 总线上已经有屏幕的票，相机的加在上面，不能取代它。每一项最多 14 位；第 30 位立刻生效，第 29 位有效
 uint32_t bus_vote_add(uint32_t before, uint32_t ours);
-uint32_t bus_vote_again(uint32_t before);                   // 恢复成 before
+bool bus_vote_same(uint32_t a, uint32_t b);                 // 只比较内容，不看第 30 位
+// 一段总线上相机自己的份额。写入可能得不到确认，那时不知道硬件有没有收到，所以份额要一直记着，直到确认撤回：
+// 再打开时不能在残留的值上又加一次，再关闭时要重试
+struct bus_share { uint32_t before, ours; bool added; };
+uint32_t bus_share_add(struct bus_share *s, uint32_t now, uint32_t wanted);      // 返回要写的值。写完不论有没有确认，都算加上了
+// 返回真表示要写 *command；返回假表示 now 里已经没有相机的份额，不用写
+bool bus_share_remove(const struct bus_share *s, uint32_t now, uint32_t *command);
 
 // ---- CSID ----
 enum { CSI_RAW10 = 0x2b };

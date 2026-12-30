@@ -151,8 +151,11 @@ void lowerLevels() {
   for (unsigned i = sizeof(levels) / sizeof(*levels); i--;) {
     Level &level = levels[i];
     const RpmhCommand command = {level.address, level.before};
-    if (level.raised && !rpmh.write(&command, 1)) LOG("%s does not go back", level.name);
-    level.raised = false;
+    uint32_t now = 0;
+    if (!level.raised) continue;
+    // 没有确认时读回来看。还是没有恢复就留着记录：before 是升高之前的，下次打开时不能把残留的值当成它，下次关闭时再试
+    level.raised = !rpmh.write(&command, 1) && !(rpmh.read(level.address, &now) && now == level.before);
+    if (level.raised) LOG("%s does NOT go back to %u, now %u, next close tries again", level.name, level.before, now);
   }
 }
 bool raiseLevels() {
@@ -171,21 +174,27 @@ bool raiseLevels() {
 }
 
 // 相机写内存经过的几段总线。MM0 和 MM1 上有屏幕的票。每段宽 32 字节，单位 KB/s，按 3264×2448、30 帧的两倍申请
-struct Path { const char *name; uint32_t address, before; bool added; };
-Path paths[] = {{"MM0", 0, 0, false}, {"MM1", 0, 0, false}, {"MM2", 0, 0, false}, {"MM3", 0, 0, false}};
+struct Path { const char *name; bus_share share; };
+Path paths[] = {{"MM0", {}}, {"MM1", {}}, {"MM2", {}}, {"MM3", {}}};
+// 份额的记录见 CameraLogic.h：撤回没有得到确认时留着，下次关闭再撤，再打开时不会重复加
 bool power_memory(bool on) {
   constexpr uint32_t width = 32, average = 600000, peak = 1200000;
   bool ok = true;
   for (Path &path : paths) {
-    if (on == path.added) continue;
+    if (on == path.share.added) continue;
     command_entry entry;
-    if (on && (!rpmh.find(path.name, &entry) || !rpmh.read(entry.address, &path.before))) { LOG("bus %s cannot be read", path.name); ok = false; break; }
-    if (on) path.address = entry.address;
-    const uint32_t ours = on ? bus_vote(&entry, width, average, peak) : 0;
-    const RpmhCommand command = {path.address, on ? bus_vote_add(path.before, ours) : bus_vote_again(path.before)};
-    const bool accepted = (!on || ours) && rpmh.write(&command, 1);
-    if (on || !accepted) LOG("bus %s: %08x, now %08x %s", path.name, path.before, command.value, accepted ? "accepted" : "NOT confirmed");
-    if (on) { path.added = accepted; ok &= accepted; } else path.added = false;
+    uint32_t now = 0, after = 0;
+    if (!rpmh.find(path.name, &entry) || !rpmh.read(entry.address, &now)) { LOG("bus %s cannot be read", path.name); ok = false; if (on) break; continue; }
+    RpmhCommand command = {entry.address, 0};
+    if (on) {
+      const uint32_t wanted = bus_vote(&entry, width, average, peak);
+      if (!wanted) { LOG("bus %s: no vote for this width", path.name); ok = false; continue; }
+      command.value = bus_share_add(&path.share, now, wanted);
+    } else if (!bus_share_remove(&path.share, now, &command.value)) { path.share.added = false; continue; }
+    const bool accepted = rpmh.write(&command, 1) || (rpmh.read(entry.address, &after) && bus_vote_same(after, command.value));
+    if (on || !accepted) LOG("bus %s: %08x, now %08x %s", path.name, now, command.value, accepted ? "accepted" : "NOT confirmed");
+    ok &= accepted;
+    if (!on && accepted) path.share.added = false;
   }
   return ok;
 }
@@ -253,7 +262,7 @@ void power_close() {
   for (unsigned source : sources) select(source, crystal, 2, "idle");
   switchPower(false);
   stopPll();
-  power_memory(false);
+  if (!power_memory(false)) LOG("bandwidth of the camera is NOT given back, next close tries again");
   lowerLevels();
 }
 

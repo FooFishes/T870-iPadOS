@@ -65,6 +65,30 @@ static void check_noise(void) {
   free(b);
 }
 
+// 开关相机三次，第一次撤回失败，硬件保留旧值。最后要回到开始前的值，也不能多加一份
+static void check_shares(void) {
+  const uint32_t start[] = {0x60004002, 0x243092b1, 0, 0x60000000 | 0x3ff0u << 14 | 0x3ff0}, ours = 0x60000000 | 32u << 14 | 64;
+  for (unsigned i = 0; i < sizeof(start) / sizeof(*start); i++)
+    for (unsigned lost = 0; lost < 8; lost++) {                        // 第 lost 位：第几次撤回没有写进去
+      uint32_t hardware = start[i], command;
+      struct bus_share s = {0};
+      const uint32_t opened = bus_vote_add(start[i], ours);
+      for (unsigned round = 0; round < 3; round++) {
+        if (!s.added) hardware = bus_share_add(&s, hardware, ours);
+        CHECK(bus_vote_same(hardware, opened));
+        if (bus_share_remove(&s, hardware, &command)) { if (!(lost >> round & 1)) { hardware = command; s.added = false; } } else s.added = false;
+        CHECK(s.added == (lost >> round & 1));
+      }
+      if (s.added && bus_share_remove(&s, hardware, &command)) hardware = command;
+      CHECK(start[i] ? bus_vote_same(hardware, start[i]) : bus_vote_same(hardware, 0));
+    }
+  // 加的时候没有得到确认，而硬件其实没有收到：撤回时不能从屏幕的份额里减
+  struct bus_share s = {0};
+  uint32_t command = 0;
+  bus_share_add(&s, 0x243092b1, ours);
+  CHECK(s.added && !bus_share_remove(&s, 0x243092b1, &command) && !command);
+}
+
 // 每 1 毫秒看一次。前两帧各隔 33 毫秒，第三帧隔 gap 毫秒；之后一直正常，或者 broken：重启都不成功
 static void check_recovery(void) {
   enum { ms = 1000000 };
@@ -143,6 +167,7 @@ static void check_claims(void) {
 }
 
 int main(void) {
+  check_shares();
   check_recovery();
   check_claims();
   uint32_t w[CCI_WORDS] = {0};

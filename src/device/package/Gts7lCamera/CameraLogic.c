@@ -39,13 +39,28 @@ int level_index(const uint8_t *table, uint32_t length, uint32_t least) {
 
 enum { VOTE_FIELD = 0x3fff };
 static const uint32_t voteNow = 1u << 30, voteValid = 1u << 29;
-uint32_t bus_vote_again(uint32_t before) { return before & voteValid ? (before & (voteValid - 1)) | voteValid | voteNow : voteNow; }
 uint32_t bus_vote_add(uint32_t before, uint32_t ours) {
   if (!(before & voteValid)) before = 0;
   uint32_t average = (before >> 14 & VOTE_FIELD) + (ours >> 14 & VOTE_FIELD), peak = (before & VOTE_FIELD) + (ours & VOTE_FIELD);
   if (average > VOTE_FIELD) average = VOTE_FIELD;
   if (peak > VOTE_FIELD) peak = VOTE_FIELD;
   return voteNow | voteValid | average << 14 | peak;
+}
+
+bool bus_vote_same(uint32_t a, uint32_t b) { return !((a ^ b) & ~voteNow); }
+
+uint32_t bus_share_add(struct bus_share *s, uint32_t now, uint32_t wanted) {
+  const uint32_t command = bus_vote_add(now, wanted), old = now & voteValid ? now & (voteValid - 1) : 0;
+  *s = (struct bus_share){now, (command & (voteValid - 1)) - old, true};         // 到了上限时实际加上的比 wanted 少，按实际的记
+  return command;
+}
+
+bool bus_share_remove(const struct bus_share *s, uint32_t now, uint32_t *command) {
+  if (bus_vote_same(now, s->before) || !(now & voteValid)) return false;
+  const uint32_t average = now >> 14 & VOTE_FIELD, peak = now & VOTE_FIELD, ourAverage = s->ours >> 14 & VOTE_FIELD, ourPeak = s->ours & VOTE_FIELD;
+  const uint32_t rest = (average > ourAverage ? average - ourAverage : 0) << 14 | (peak > ourPeak ? peak - ourPeak : 0);
+  *command = rest ? voteNow | voteValid | rest : voteNow;
+  return true;
 }
 
 uint32_t csid_receiver(unsigned lanes, unsigned phy) { return (lanes - 1) | 0x3210u << 4 | phy << 20; }
