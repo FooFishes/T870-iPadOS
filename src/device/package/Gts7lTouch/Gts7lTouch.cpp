@@ -16,7 +16,7 @@
 //       t秒:n1、t秒:n0      手写笔靠近并停住、离开；靠近时手指不起作用
 //       t秒:n2             手指上滑到一半时手写笔靠近，这次滑动应当取消
 //       t秒:c1、t秒:c0      合上、打开保护壳
-//       t秒:k按键          按一下实体按键：1 主屏幕，2 电源，4 音量上，8 音量下，12 两个一起按（旋转屏幕）
+//       t秒:k按键[.毫秒]   按一下实体按键：1 主屏幕，2 电源，4 音量上，8 音量下，12 两个一起按（旋转屏幕）。默认 100 毫秒，按住电源键 3000 毫秒出现关机滑块
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOCatalogue.h>
 #include <IOKit/IOLib.h>
@@ -271,8 +271,8 @@ public:
   void run(uint32_t now) {
     if (shotDue && now >= shotDue) { shotDue = 0; gts7l_screenshot(++shots); }
     if (!due || now < due || shotDue) return;
-    uint32_t v[5] = {}, count = 0, key = 0;
-    if (*at == ':' && at[1] == 'k') { at += 2; number(&key); }
+    uint32_t v[5] = {}, count = 0, key = 0, hold = 100;
+    if (*at == ':' && at[1] == 'k') { at += 2; number(&key); if (*at == '.') { at++; number(&hold); } }
     if (*at == ':' && at[1] == 'w') { at += 2; LOG("script at %u s, screenshot %u: typing", now, shots + 1); type(); shotDue = now + 5; advance(); return; }
     if (*at == ':' && at[1] == 'c') { at += 2; if (number(&key)) gts7l_cover(key != 0); key = 0; }
     if (*at == ':' && at[1] == 'n') {
@@ -285,7 +285,7 @@ public:
     if (drawing) at++;
     if (drawing || *at == ':') do at++; while (count < 5 && number(&v[count]) && ++count && *at == '.');
     LOG("script at %u s, screenshot %u: key %u, %u numbers %u %u %u %u", now, shots + 1, key, count, v[0], v[1], v[2], v[3]);
-    if (key) { gts7l_buttons(static_cast<uint8_t>(key)); IOSleep(100); gts7l_buttons(0); }
+    if (key) { gts7l_buttons(static_cast<uint8_t>(key)); IOSleep(hold < 20000 ? hold : 20000); gts7l_buttons(0); }
     const bool inside = v[0] < TOUCH_WIDTH && v[2] < TOUCH_WIDTH && v[1] < TOUCH_HEIGHT && v[3] < TOUCH_HEIGHT;
     if (drawing && count >= 4 && inside) { gts7l_pen_stroke(v[0], v[1], v[2], v[3], count == 5 ? v[4] : 400); count = 0; }
     if (drawing && count == 2 && inside) { gts7l_pen_button(v[0], v[1]); count = 0; }

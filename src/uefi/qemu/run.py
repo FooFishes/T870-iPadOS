@@ -60,6 +60,8 @@ def write_png(path, raw, step=1):
 
 
 class Monitor:
+    reason = "停止"
+
     def __init__(self, path):
         self.s = socket.socket(socket.AF_UNIX)
         for _ in range(50):
@@ -79,6 +81,8 @@ class Monitor:
             r = json.loads(self.f.readline())
             if "return" in r or "error" in r:
                 return r
+            if r.get("event") == "SHUTDOWN":
+                self.reason = {"guest-shutdown": "断电", "guest-reset": "重启"}.get(r["data"].get("reason"), "停止")
 
 
 def report_writes(base, overlay):
@@ -318,7 +322,7 @@ def main():
                     previous = raw
             # -no-reboot 加 -no-shutdown：系统请求重启时 QEMU 停住，内存还在，照常收集日志
             if monitor.call("query-status")["return"]["status"] == "shutdown":
-                print("系统请求了重启")
+                print(f"系统请求了{monitor.reason}，启动后 {elapsed:.0f} 秒")
                 break
             # 内核 panic 后一直停在 handle_debugger_trap，连续两次看到就不必再等
             pc = int(re.search(r"PC=([0-9a-f]+)", read_registers(monitor))[1], 16)
