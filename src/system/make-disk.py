@@ -197,15 +197,17 @@ def main():
         sys.exit(f'{report} 里没有分区')
     target = os.path.realpath(output)
     part = f'{target}.part{os.getpid()}'
-    try:
-        with open(source, 'rb') as image, open(part, 'xb') as disk:
-            policy = make(image, windows, disk)
-            disk.flush()
-            os.fsync(disk.fileno())
-        os.replace(part, target)
-    finally:
-        if os.path.exists(part):
+    with open(source, 'rb') as image:
+        disk = open(part, 'xb')          # 已经有这个文件时在这里报错，不覆盖也不删除它
+        try:
+            with disk:
+                policy = make(image, windows, disk)
+                disk.flush()
+                os.fsync(disk.fileno())
+            os.replace(part, target)
+        except BaseException:
             os.unlink(part)
+            raise
     print(f'{output}：{os.path.getsize(output)} 字节')
     print(f'gts7l-root-policy = "{policy.hex()}"')
 

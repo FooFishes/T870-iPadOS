@@ -114,6 +114,15 @@ class MakeDisk(unittest.TestCase):
                 (self.d / 'root.img').write_bytes(damaged)
                 self.refused('root.img', 'root.json', 'disk.img')
 
+    def test_temporary_file_of_somebody_else(self):
+        self.make()
+        (self.d / 'disk.img.part77').write_bytes(b'mine')
+        before = {p.name: p.read_bytes() for p in self.d.iterdir()}
+        code = 'import os, runpy, sys; os.getpid = lambda: 77; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")'
+        result = subprocess.run([sys.executable, '-B', '-c', code, TOOL, *(self.d / n for n in ('root.img', 'root.json', 'disk.img'))], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual({p.name: p.read_bytes() for p in self.d.iterdir()}, before)
+
     def test_outer_table(self):
         """外层的 GPT 要自己完整，分区要在镜像里，容器要在分区里。"""
         cases = {'分区只有一个块，容器有很多块': wrapped(self.os, sectors=8), '分区少一个扇区': wrapped(self.os, sectors=300 * 8 - 1),

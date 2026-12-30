@@ -95,12 +95,17 @@ def main():
     target = a.output.resolve()
     part = target.with_name(f"{target.name}.part{os.getpid()}")
     try:
-        part.write_bytes(tree)
+        f = open(part, "xb")
+    except FileExistsError:
+        raise SystemExit(f"{part} 已经存在，不覆盖")
+    try:
+        with f:
+            f.write(tree)
         if part.read_bytes() != tree:
             raise SystemExit("写入后读回不一致")
         os.replace(part, target)
     finally:
-        part.unlink(missing_ok=True)
+        part.unlink(missing_ok=True)     # 只有自己建的才会走到这里
     print(f"已写入 {a.output}")
 
 
