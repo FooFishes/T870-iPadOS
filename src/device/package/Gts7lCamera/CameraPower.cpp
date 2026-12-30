@@ -42,6 +42,13 @@ bool enable(const Registers &r, unsigned offset, const char *name, bool on = tru
   return ok;
 }
 
+// Linux 和安卓都把 cam_cc_core_ahb 标成 BRANCH_HALT_DELAY：它不报告自己有没有在转，只能等一会儿
+bool enableUnseen(const Registers &r, unsigned offset) {
+  r.write(offset, r.read(offset) | 1);
+  IODelay(10);
+  return true;
+}
+
 bool select(unsigned source, Parent parent, unsigned halfDivider, const char *name) {
   camera.write(source + 4, source_config(parent, halfDivider));
   camera.write(source, camera.read(source) | 1);
@@ -221,7 +228,7 @@ bool power_open() {
   opened = true;                                       // 从这里起可以访问相机的时钟控制器，出错时由 power_close 收尾
   LOG("before: power %08x %08x, PLL mode %08x user %08x", camera.read(powerSwitch), camera.read(powerSwitch + 4), camera.read(pllMode), camera.read(pllUser));
   ok = enable(camera, powerSwitchClock, "power switch") && startPll() && switchPower(true);
-  ok = ok && select(slowBusSource, pllHalf, 15, "slow bus") && enable(camera, controlBus, "control bus") && enable(camera, coreBus, "core bus");
+  ok = ok && select(slowBusSource, pllHalf, 15, "slow bus") && enable(camera, controlBus, "control bus") && enableUnseen(camera, coreBus);
   ok = ok && select(dataBusSource, pllThird, 2, "data bus") && enable(camera, dataBus, "data bus") && enable(camera, dataBusCrystal, "data bus crystal");
   ok = ok && select(cci0Source, pllHalf, 32, "cci0") && enable(camera, cci0Clock, "cci0") && select(cci1Source, pllHalf, 32, "cci1") && enable(camera, cci1Clock, "cci1");
   for (unsigned pin = 101; pin <= 108 && ok; pin++) ok = setPin(pin, pinPullUp | pinFirstFunction | pinStrength2);
