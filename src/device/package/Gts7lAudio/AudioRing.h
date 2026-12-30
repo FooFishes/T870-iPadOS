@@ -1,0 +1,38 @@
+// 录音缓冲区的计算部分：时间戳、测试音、把收到的数据写进环形缓冲区。不接触硬件，可以在电脑上测试
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define AUDIO_RATE 48000u
+#define AUDIO_CHANNELS 2u
+#define AUDIO_RING_FRAMES 8192u     // 一圈的长度，系统要求每走完一圈给出一次时间戳
+#define AUDIO_TONE_CYCLES 75u       // 一圈里测试音的周期数，取整数，接头处才连续：75 * 48000 / 8192 = 439.45 Hz
+
+// 音频时钟：第 n 圈开始的时刻是 start + n * 8192 帧。ticks 是系统计时器每秒的次数
+struct audio_clock { uint64_t start, ticks; };
+uint64_t audio_wrap_time(const struct audio_clock *clock, uint64_t wrap);
+// now 时刻已经走完的圈数
+uint64_t audio_wraps(const struct audio_clock *clock, uint64_t now);
+// now 时刻已经走过的帧数
+uint64_t audio_frames(const struct audio_clock *clock, uint64_t now);
+
+// 用测试音填满一圈，两个声道相同。amplitude 是最大值
+void audio_fill_tone(int16_t *ring, int16_t amplitude);
+// 把 count 帧写到从 frame 开始的位置，会绕回开头。source 为空时写静音
+void audio_ring_write(int16_t *ring, uint64_t frame, const int16_t *source, uint32_t count);
+// 收到的一段数据应当放在哪里。ADSP 和系统计时器用同一个晶振，速度一致，所以平时一段接一段；
+// 开始时，或者与现在相差太多时，重新对准：这一段的末尾就是现在
+#define AUDIO_FEED_SLACK 720u       // 15 毫秒，要小于系统读取时留的余量（Gts7lAudio.cpp 的 offset）
+struct audio_feed { uint64_t next; bool running; uint32_t jumps; };
+uint64_t audio_feed_place(struct audio_feed *feed, uint64_t now, uint32_t count);
+
+// 绝对值的最大值，用来在日志里说明有没有收到声音
+uint32_t audio_peak(const int16_t *samples, uint32_t count);
+
+#ifdef __cplusplus
+}
+#endif

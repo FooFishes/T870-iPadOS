@@ -1,0 +1,34 @@
+// 麦克风到音频端口之间的硬件设置：引脚、麦克风时钟、把麦克风信号变成 48 kHz 采样的解调器。
+// 这里只列出要写的寄存器和顺序，不接触硬件，可以在电脑上测试。
+//
+// 接线（设备树 bolero-cdc、lpi_pinctrl 和 vendor/etc/mixer_paths.xml）：
+//   主麦克风  DMIC1，时钟是音频引脚 6，数据是引脚 7，交给解调器 0
+//   副麦克风  DMIC3，时钟是音频引脚 8，数据是引脚 9，交给解调器 1，供电是 pm8150a 的 L5（1.8 V）
+//   两个解调器接到端口 TX_CODEC_DMA_TX_3 的两个声道
+// 寄存器的含义取自 Linux 的 lpass-tx-macro.c、lpass-va-macro.c 和 pinctrl-lpass-lpi.c。
+// 这些寄存器要在 ADSP 供电并给出时钟以后（MicLink.h 的 MIC_CLOCK_VA_2X）才能访问，否则整机停住
+#pragma once
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TX_MACRO_BASE 0x3220000u    // 每个解调器的寄存器从 0x400 开始，间隔 0x80
+#define VA_MACRO_BASE 0x3370000u    // 数字麦克风的时钟在这个模块里
+#define AUDIO_PINS_BASE 0x33C0000u  // 每个引脚 0x1000
+#define AUDIO_PINS 4u               // 用到引脚 6 到 9
+
+// 把 mask 里的位改成 value，再等 wait 毫秒
+struct codec_write { uint32_t address, mask, value, wait; };
+extern const struct codec_write mic_codec_start[], mic_codec_stop[];
+extern const uint32_t mic_codec_start_count, mic_codec_stop_count;
+
+// 日志里记录的寄存器，设置前后各读一次
+struct codec_probe { const char *name; uint32_t address; };
+extern const struct codec_probe mic_codec_probes[];
+extern const uint32_t mic_codec_probe_count;
+
+#ifdef __cplusplus
+}
+#endif
