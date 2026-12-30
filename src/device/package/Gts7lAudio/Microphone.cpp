@@ -8,7 +8,7 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include "../Common/SmmuBank.h"
-#include "../Gts7lDsp/RemoteProcessor.h"
+#include "../Gts7lDsp/DspLink.h"
 #include "AudioRing.h"
 #include "MicLink.h"
 #include "TxMacro.h"
@@ -31,17 +31,43 @@ MicSink sink;
 void *sinkContext;
 bool streaming, wanted;
 uint32_t filled, shortPeriods, peak;
+uint32_t sent, received;                         // 消息数，开头的一些写进日志
+constexpr uint32_t logged = 48;
 
 SmmuBank bank;
 IOBufferMemoryDescriptor *window, *tables;
 
 // ---- 与 ADSP 的对话 ----
 
+// 写出一条消息的开头：头部是前五个字（类型和总长、发送方、接收方、标记、命令编号），后面是内容
+void logMessage(const char *what, const void *data, size_t size) {
+  uint32_t words[9] = {};
+  memcpy(words, data, min(size, sizeof(words)));
+  LOG("%s %zu bytes: %08x %08x %08x %08x %08x | %08x %08x %08x %08x", what, size, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], words[8]);
+}
+
+bool send(const void *data, uint32_t size) {
+  if (sent++ < logged) logMessage("sent", data, size);
+  return dsp_send(channel, data, size);
+}
+
+// 链路层自己的计数。对方每处理完一条就还回一个接收缓冲区，所以发送之后“their buffers”不减少说明它收下了
+void logChannel(const char *when) {
+  dsp::Link *link = channel->link;
+  IOLockLock(link->lock);
+  const struct glink_channel &c = link->glink->channels[channel->number];
+  const uint32_t out = c.sent, in = c.received, theirs = c.theirsCount, ours = c.oursCount, broken = link->glink->broken;
+  IOLockUnlock(link->lock);
+  LOG("%s: channel sent %u received %u, their buffers %u, ours %u, link error %u; messages sent %u received %u strange %u", when, out, in, theirs, ours, broken, sent, received, session.strange);
+}
+
 void receive(void *, const void *data, size_t size) {
   uint32_t index = 0, bytes = 0, length = 0;
   uint8_t next[APR_MAX_MESSAGE];
   IOLockLock(lock);
+  const uint32_t strange = session.strange;
   const enum mic_event event = mic_receive(&session, data, static_cast<uint32_t>(size), &index, &bytes);
+  const bool odd = session.strange != strange;
   if (event == MIC_ANSWER) IOLockWakeup(lock, &session, false);
   const bool use = event == MIC_FILLED && streaming;
   if (use) {
@@ -49,36 +75,79 @@ void receive(void *, const void *data, size_t size) {
     if (bytes != periodBytes) shortPeriods++;
     length = mic_read(&session, index, next, sizeof(next));
   }
+  const uint32_t number = received++;
   IOLockUnlock(lock);
+  if (number < logged || (odd && session.strange < logged)) logMessage(odd ? "received STRANGE" : "received", data, size);
   if (!use) return;
 
   int16_t samples[periodFrames * AUDIO_CHANNELS];
   barrier();
   memcpy(samples, static_cast<const uint8_t *>(window->getBytesNoCopy()) + index * periodBytes, sizeof(samples));
   // 取走以后马上把这一段还给 ADSP
-  dsp_send(channel, next, length);
+  send(next, length);
   peak = max(peak, audio_peak(samples, bytes / sizeof(int16_t)));
   if (sink) sink(sinkContext, samples, bytes / (AUDIO_CHANNELS * sizeof(int16_t)));
 }
 
-// 执行一步并等待回答，最多 1 秒
+// 发出已经写好的命令并等待回答，最多 1 秒。结果在 session 里
+enum class Reply { notSent, none, given };
+Reply exchange(const uint8_t *request, uint32_t size) {
+  const bool gone = !send(request, size);
+  uint64_t deadline;
+  clock_interval_to_deadline(1, kSecondScale, &deadline);
+  IOLockLock(lock);
+  while (!gone && session.waiting && IOLockSleepDeadline(lock, &session, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {}
+  const bool answered = !session.waiting;
+  session.waiting = false;
+  IOLockUnlock(lock);
+  return gone ? Reply::notSent : answered ? Reply::given : Reply::none;
+}
+
 bool command(enum mic_step step, bool undo = false) {
   uint8_t request[APR_MAX_MESSAGE];
   IOLockLock(lock);
   const uint32_t size = mic_request(&session, step, undo, request, sizeof(request));
   IOLockUnlock(lock);
   if (!size) return undo;                        // 这一步不需要撤销
-  const bool sent = dsp_send(channel, request, size);
-  uint64_t deadline;
-  clock_interval_to_deadline(1, kSecondScale, &deadline);
+  const Reply reply = exchange(request, size);
+  const bool done = reply == Reply::given && !session.status;
+  if (!done) {
+    LOG("%s%s: %s, status %x", undo ? "undo " : "", mic_step_name(step), reply == Reply::notSent ? "NOT sent" : reply == Reply::given ? "REFUSED" : "NO answer", session.status);
+    if (sent > logged) logMessage("the request was", request, size);
+  }
+  return done;
+}
+
+// ---- 哪些服务在运行 ----
+
+unsigned aliveProbe = MIC_PROBES;                // 用来确认 ADSP 还在的那一条，MIC_PROBES 表示没有
+
+bool probe(unsigned index) {
+  uint8_t request[APR_MAX_MESSAGE];
   IOLockLock(lock);
-  while (sent && session.waiting && IOLockSleepDeadline(lock, &session, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {}
-  const bool answered = sent && !session.waiting;
-  session.waiting = false;
-  const uint32_t status = session.status;
+  const uint32_t size = mic_ask(&session, index, request, sizeof(request));
   IOLockUnlock(lock);
-  if (!answered || status) LOG("%s%s: %s, status %x", undo ? "undo " : "", mic_step_name(step), !sent ? "NOT sent" : answered ? "REFUSED" : "NO answer", status);
-  return answered && !status;
+  const Reply reply = exchange(request, size);
+  const struct mic_probe &p = mic_probes[index];
+  if (reply == Reply::given) LOG("service %u %s: answers %x, status %x, first word %x", p.service, p.name, session.answer, session.status, session.word);
+  else LOG("service %u %s: %s", p.service, p.name, reply == Reply::none ? "NO answer" : "NOT sent");
+  return reply == Reply::given;
+}
+bool alive() { return aliveProbe < MIC_PROBES && probe(aliveProbe); }
+
+// 逐个询问。录音只需要 AFE、ASM 和 ADM；核心服务没有回答时也可以继续，但要写明
+bool survey() {
+  bool answers[MIC_PROBES];
+  for (unsigned i = 0; i < MIC_PROBES; i++) {
+    answers[i] = probe(i);
+    if (answers[i] && aliveProbe == MIC_PROBES && i != MIC_PROBE_AFE_STOP) aliveProbe = i;
+    if (answers[i] && i == MIC_PROBE_STATE) session.adsp_state = session.word;
+  }
+  logChannel("after asking");
+  const bool afe = answers[MIC_PROBE_AFE] || answers[MIC_PROBE_AFE_STOP];
+  LOG("audio services: core %s, start-up %s, state %x, AFE %s, ASM %s, ADM %s", answers[MIC_PROBE_VERSIONS] ? "yes" : "NO", answers[MIC_PROBE_STATE] ? "finished" : "NOT finished",
+      session.adsp_state, afe ? "yes" : "NO", answers[MIC_PROBE_ASM] ? "yes" : "NO", answers[MIC_PROBE_ADM] ? "yes" : "NO");
+  return afe && aliveProbe < MIC_PROBES;
 }
 
 // ---- 寄存器 ----
@@ -199,7 +268,7 @@ void undo(int last) {
   IOLockUnlock(lock);
   for (int step = last; step >= 0; step--) {
     if (step == MIC_CODEC_READY - 1 && codec.on) {
-      if (command(MIC_STATE)) codec.stop();
+      if (alive()) codec.stop();
       else LOG("the audio processor is gone, leaving the registers alone");
       codec.on = false;
     }
@@ -209,7 +278,7 @@ void undo(int last) {
 
 // 走到 last 为止。失败时撤销已经完成的步骤
 bool advance(int last) {
-  for (int step = 0; step <= last; step++) {
+  for (int step = MIC_VOTE_MACRO; step <= last; step++) {
     if (step == MIC_CODEC_READY) codec.start();
     if (step == MIC_RUN) {
       IOLockLock(lock);
@@ -218,7 +287,7 @@ bool advance(int last) {
       IOLockUnlock(lock);
       for (uint32_t i = 0; i < periods; i++) {
         uint8_t request[APR_MAX_MESSAGE];
-        dsp_send(channel, request, mic_read(&session, i, request, sizeof(request)));
+        send(request, mic_read(&session, i, request, sizeof(request)));
       }
     }
     if (!command(static_cast<enum mic_step>(step))) { undo(step - 1); return false; }
@@ -258,7 +327,8 @@ bool check(uint32_t level) {
 void rehearse() {
   if (!advance(MIC_RUN)) return;
   for (int second = 1; second <= 10; second++) { IOSleep(1000); logStream("recording"); }
-  if (command(MIC_STATE)) codec.report("while recording");
+  logChannel("recording");
+  if (alive()) codec.report("while recording");
   undo(MIC_RUN);
 }
 
@@ -314,10 +384,12 @@ bool mic_prepare(uint32_t level, MicSink receiver, void *context) {
   if (!dsp_start(Processor::audio)) { LOG("the audio processor is not running"); return false; }
   channel = dsp_open(Processor::audio, "apr_audio_svc", receive, nullptr);
   if (!channel) { LOG("no audio channel"); return false; }
-  // 服务比通道晚一点就绪
-  bool ready = false;
-  for (int i = 0; i < 30 && !(ready = command(MIC_STATE)); i++) IOSleep(200);
-  LOG("audio services %s, state %x", ready ? "ready" : "NOT ready", session.adsp_state);
+  // 服务可能比通道晚一点就绪
+  IOSleep(200);
+  logChannel("open");
+  bool ready = survey();
+  if (!ready) { IOSleep(5000); ready = survey(); }
+  LOG("audio services %s", ready ? "ready" : "NOT ready");
   if (!ready || level < 3) return false;
 
   if (!codec.map()) { LOG("cannot map the registers"); return false; }

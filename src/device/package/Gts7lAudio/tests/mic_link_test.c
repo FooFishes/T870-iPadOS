@@ -42,6 +42,7 @@ static uint32_t dsp_receive(struct dsp *d, const uint8_t *p, uint32_t size, uint
   bool power = d->votes[0] && d->votes[1], clocks = d->clocks[0] && d->clocks[1] && d->clocks[2] && d->clocks[3];
 
   switch (p[8] << 24 | opcode) {
+  case 3 << 24 | 0x12905: assert(n == 0); return reply(p, out, 0x12906, (uint32_t[]){9, 3, 0x40002}, 3);
   case 3 << 24 | 0x1290C: assert(n == 0); return reply(p, out, 0x1290D, (uint32_t[]){1}, 1);
   case 4 << 24 | 0x100F4: {
     assert(n == 12 && b[11] == 0);
@@ -152,6 +153,36 @@ static void test_session(void)
   assert(mic_read(&link, PERIODS, message, sizeof(message)) == 0);
 }
 
+// 试探：在运行的服务都有回答，不认识的命令回答“不支持”；上一次的回答来晚了不算这一次的
+static void test_probes(void)
+{
+  struct dsp dsp = {0};
+  struct mic_link link;
+  uint8_t request[APR_MAX_MESSAGE], answer[APR_MAX_MESSAGE], late[APR_MAX_MESSAGE];
+  uint32_t index, bytes, size, before = 0;
+  mic_link_init(&link, BUFFER, PERIOD, PERIODS);
+  for (unsigned probe = 0; probe < MIC_PROBES; probe++) {
+    size = mic_ask(&link, probe, request, sizeof(request));
+    assert(size && link.waiting && request[8] == mic_probes[probe].service && u32(request + 16) == mic_probes[probe].opcode);
+    if (before) assert(mic_receive(&link, late, before, &index, &bytes) == MIC_NOTHING && link.waiting);
+    bool stop = mic_probes[probe].opcode == 0x100E6;
+    if (stop) assert(size == 24 && u32(request + 20) == 0xB037);
+    if (mic_probes[probe].service == 3) size = dsp_receive(&dsp, request, size, answer);
+    else size = reply(request, answer, 0x110E8, (uint32_t[]){u32(request + 16), stop ? 9 : 3}, 2);
+    if (probe & 1) answer[0] |= 1;                          // 头部的版本 1 也接受
+    assert(mic_receive(&link, answer, size, &index, &bytes) == MIC_ANSWER && !link.waiting);
+    if (probe == MIC_PROBE_VERSIONS) assert(link.answer == 0x12906 && link.word == 9 && link.status == 0);
+    else if (probe == MIC_PROBE_STATE) assert(link.answer == 0x1290D && link.word == 1 && link.status == 0);
+    else assert(link.answer == 0x110E8 && link.status == (stop ? 9 : 3));
+    memcpy(late, answer, before = size);
+  }
+  assert(link.strange == MIC_PROBES - 1 && mic_ask(&link, MIC_PROBES, request, sizeof(request)) == 0);
+  assert(mic_ask(&link, 0, request, 19) == 0 && !link.waiting);
+  assert(!strcmp(mic_probes[MIC_PROBE_ADM].name, "ADM") && !strcmp(mic_probes[MIC_PROBE_ASM].name, "ASM"));
+  // 试探之后，普通命令照常工作
+  assert(perform(&link, &dsp, MIC_STATE, false) && perform(&link, &dsp, MIC_VOTE_MACRO, false));
+}
+
 // 每一个命令被拒绝时，都能从结果看出来，并且能撤销前面的步骤
 static void test_refusal(void)
 {
@@ -215,6 +246,7 @@ static void test_capacity(void)
 int main(void)
 {
   test_capacity();
+  test_probes();
   test_session();
   test_refusal();
   test_garbage();

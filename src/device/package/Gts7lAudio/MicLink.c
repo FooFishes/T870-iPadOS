@@ -6,7 +6,7 @@ enum { CORE = 3, AFE = 4, ASM = 7, ADM = 8 };
 
 enum {
   BASIC_RESULT = 0x000110E8,        // 多数命令的回答：命令编号、结果
-  CORE_GET_STATE = 0x0001290C, CORE_STATE = 0x0001290D,
+  CORE_GET_VERSIONS = 0x00012905, CORE_GET_STATE = 0x0001290C, CORE_STATE = 0x0001290D,
   AFE_START = 0x000100E5, AFE_STOP = 0x000100E6, AFE_PORT_SET = 0x000100EF, AFE_SERVICE_SET = 0x000100F3,
   AFE_VOTE = 0x000100F4, AFE_VOTED = 0x000100F5, AFE_UNVOTE = 0x000100F6,
   ADM_OPEN = 0x00010326, ADM_OPENED = 0x00010329, ADM_CLOSE = 0x00010327, ADM_ROUTE = 0x00010325,
@@ -54,7 +54,8 @@ bool apr_decode(const void *data, uint32_t size, struct apr_message *m)
   const uint8_t *p = data;
   if (size < APR_HEADER) return false;
   uint32_t field = get16(p), header = (field >> 4 & 0xF) * 4, total = get16(p + 2);
-  if ((field & 0xF) != 0 || header < APR_HEADER || total < header || total > size) return false;
+  // 我们发的是版本 0；Linux 收的时候也接受版本 1
+  if ((field & 0xF) > 1 || header < APR_HEADER || total < header || total > size) return false;
   *m = (struct apr_message){
     .kind = field >> 8 & 3, .service = p[4], .source_port = (uint16_t)get16(p + 6), .target_port = (uint16_t)get16(p + 10),
     .token = get32(p + 12), .opcode = get32(p + 16), .payload = p + header, .size = total - header,
@@ -175,7 +176,33 @@ uint32_t mic_request(struct mic_link *link, enum mic_step step, bool undo, uint8
   link->token = m.token;
   link->expected = answer == BASIC_RESULT ? m.opcode : answer;
   link->status = 0;
+  link->probing = false;
   link->waiting = length != 0;
+  return length;
+}
+
+// 服务编号见 Linux 的 include/dt-bindings/soc/qcom,apr.h。顺序和 MicLink.h 里的 MIC_PROBE_* 一致
+const struct mic_probe mic_probes[MIC_PROBES] = {
+  {"core versions", CORE, CORE_GET_VERSIONS}, {"core state", CORE, CORE_GET_STATE},
+  {"AFE", AFE, CORE_GET_VERSIONS}, {"AFE stop", AFE, AFE_STOP},             // 停止一个没有启动的端口
+  {"ASM", ASM, CORE_GET_VERSIONS}, {"ADM", ADM, CORE_GET_VERSIONS},
+  {"VPM", 6, CORE_GET_VERSIONS}, {"VSM", 5, CORE_GET_VERSIONS}, {"LSM", 13, CORE_GET_VERSIONS}, {"USM", 12, CORE_GET_VERSIONS},
+};
+
+uint32_t mic_ask(struct mic_link *link, unsigned probe, uint8_t *out, uint32_t capacity)
+{
+  uint8_t body[4];
+  struct writer w = {body, body + sizeof(body), false};
+  if (probe >= MIC_PROBES) return 0;
+  const struct mic_probe *p = &mic_probes[probe];
+  if (p->opcode == AFE_STOP) { put16(&w, PORT); put16(&w, 0); }
+  struct apr_message m = {.kind = KIND_COMMAND, .service = p->service, .token = 0x100 + probe, .opcode = p->opcode,
+                          .payload = body, .size = (uint32_t)(w.at - body)};
+  uint32_t length = apr_encode(out, capacity, &m);
+  link->service = m.service;
+  link->token = m.token;
+  link->status = link->answer = link->word = 0;
+  link->probing = link->waiting = length != 0;
   return length;
 }
 
@@ -212,9 +239,16 @@ enum mic_event mic_receive(struct mic_link *link, const void *data, uint32_t siz
 
   // 只接受正在等的那一个回答，迟到的不算
   bool basic = m.opcode == BASIC_RESULT;
-  if (!link->waiting || m.service != link->service || m.token != link->token || (basic ? m.size < 8 : m.opcode != link->expected)) {
+  if (!link->waiting || m.service != link->service || m.token != link->token || (basic ? m.size < 8 : !link->probing && m.opcode != link->expected)) {
     link->strange++;
     return MIC_NOTHING;
+  }
+  if (link->probing) {
+    link->answer = m.opcode;
+    link->word = first;
+    link->status = basic ? second : 0;
+    link->waiting = false;
+    return MIC_ANSWER;
   }
   if (basic) {
     // 有专门回答的命令出错时，也用这种通用回答

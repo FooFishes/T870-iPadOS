@@ -55,10 +55,20 @@ struct mic_link {
   bool waiting;
   uint32_t status;              // 0 成功
   uint32_t strange;             // 不认识的消息数
+  bool probing;                 // 正在试探，任何回答都算
+  uint32_t answer, word;        // 试探得到的回答：编号、内容的第一个字
 };
 void mic_link_init(struct mic_link *link, uint64_t buffer, uint32_t period_bytes, uint32_t periods);
 // 写出某一步的命令，同时记下要等的回答。undo 为真时是撤销这一步，不需要撤销的返回 0
 uint32_t mic_request(struct mic_link *link, enum mic_step step, bool undo, uint8_t *out, uint32_t capacity);
+// 试探各个服务是否在运行。给它一条没有副作用的命令，不认识也会回答“不支持”；没有这个服务时 ADSP 直接丢弃，不作回答。
+// 从本机的 ADSP 固件看到：八个服务依次建立，核心服务是最后一个，前面有一个失败就没有它；
+// 询问状态（0x1290C）的命令在全部建立完成之前不会得到任何回答，询问版本（0x12905）的总是有回答
+struct mic_probe { const char *name; uint8_t service; uint32_t opcode; };
+enum { MIC_PROBE_VERSIONS, MIC_PROBE_STATE, MIC_PROBE_AFE, MIC_PROBE_AFE_STOP, MIC_PROBE_ASM, MIC_PROBE_ADM, MIC_PROBES = 10 };
+extern const struct mic_probe mic_probes[MIC_PROBES];
+uint32_t mic_ask(struct mic_link *link, unsigned probe, uint8_t *out, uint32_t capacity);
+
 // 请 ADSP 填写第 index 段。没有单独的回答，写满后来 MIC_FILLED
 uint32_t mic_read(const struct mic_link *link, uint32_t index, uint8_t *out, uint32_t capacity);
 
