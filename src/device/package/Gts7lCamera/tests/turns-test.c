@@ -85,6 +85,21 @@ int main(void) {
   t.number = UINT32_MAX;
   CHECK(turn_start(&t, &a) == TURN_GO && t.number == 1);
 
+  // 停止之后插件还在读最后一张：那个缓冲区要等它归还，或者它的连接关闭。以前停止时就收回，正在读的画面会被下一次采集改写
+  struct lease l = {0};
+  CHECK(!lease_return(&l, &a, 0) && !lease_return(&l, NULL, 0));
+  t = (struct turns){0};
+  CHECK(turn_start(&t, &a) == TURN_GO);
+  turn_started(&t, true);
+  lease_give(&l, &a, t.number, 2);
+  CHECK(turn_stop(&t, &a, t.number) == TURN_GO);
+  turn_stopped(&t);
+  CHECK(turn_start(&t, &b) == TURN_GO && l.number && l.buffer == 2);                  // 轮到了 b，但还不能动这个缓冲区
+  CHECK(!lease_return(&l, &b, 0) && !lease_return(&l, &a, t.number) && l.number);     // 别人的、别的编号的都不算
+  CHECK(lease_return(&l, &a, t.number - 1) && !l.number && !lease_return(&l, &a, t.number - 1));
+  lease_give(&l, &b, t.number, 0);
+  CHECK(lease_return(&l, &b, 0) && !l.number);                                        // 连接关闭
+
   explore((struct state){.hardware = -1}, 0);
   printf("%llu states, %llu complete orders\n", (unsigned long long)states, (unsigned long long)finished);
   puts(failures ? "FAILED" : "all checks passed");

@@ -6,13 +6,13 @@
 #include <kern/thread.h>
 
 namespace {
-constexpr uint32_t width = 960, height = 720, period = 33;
+constexpr uint32_t width = 960, height = 720;
 camera_stream shape;
 IOBufferMemoryDescriptor *const *memory;
 IOLock *lock;
 bool running, finished = true, noisy;
 pattern_noise *noise;            // 第一次用前置时申请，一直留着
-uint32_t exposureLines = 1000, exposureGain = 32;
+uint32_t exposureLines = 1000, exposureGain = 32, frameRate = 30000;       // frameRate：每千秒多少帧
 
 void describe(camera_info *info) {
   // 数值取接近真实镜头的，照片信息里会出现
@@ -25,13 +25,14 @@ void describe(camera_info *info) {
 void draw(void *, wait_result_t) {
   const pattern_format format = {width, height, shape.row_bytes, shape.bayer, shape.black_level};
   uint32_t tick = 0;
-  uint64_t spent = 0, most = 0;
+  uint64_t spent = 0, most = 0, next = mach_absolute_time();
   IOLockLock(lock);
   while (running) {
     const uint32_t lines = exposureLines, gain = exposureGain;
+    uint64_t period;
+    nanoseconds_to_absolutetime(1000 * NSEC_PER_SEC / frameRate, &period);
     IOLockUnlock(lock);
-    uint64_t next;
-    clock_interval_to_deadline(period, kMillisecondScale, &next);
+    next = max(next + period, mach_absolute_time());                       // 按时刻表走，醒得晚一点不会使后面的都推迟
     const int buffer = camera_next_buffer(-1);
     if (buffer >= 0) {
       const uint64_t now = mach_absolute_time();
@@ -81,7 +82,14 @@ void stop() {
   IOLockUnlock(lock);
 }
 
-void exposure(uint32_t lines, uint32_t gain) { exposureLines = lines; exposureGain = gain; }
+// 只在采集期间调用，那时锁已经有了
+void exposure(uint32_t lines, uint32_t gain, uint32_t rate) {
+  IOLockLock(lock);
+  exposureLines = lines;
+  exposureGain = gain;
+  frameRate = rate;
+  IOLockUnlock(lock);
+}
 }  // namespace
 
 const CameraSource syntheticCamera = {"synthetic picture", describe, start, stop, exposure};

@@ -14,14 +14,18 @@ HERE = Path(__file__).resolve().parent
 KEY = 'CAMUserPreferenceCaptureEncodingBehavior'
 SECOND = 'CAMUserPreferenceDidPerformSpatialOverCaptureHighEfficiencyUpgrade'
 GUARD = b'\xa5' * 64
+ABSENT, OTHER, UNKNOWN = -1, -2, -3
+KEEP, CHANGE, CHOSEN = range(3)
 
 
 def build(folder):
     library = Path(folder) / 'settings.so'
     subprocess.run(['gcc', '-shared', '-fPIC', '-O2', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined', '-fno-sanitize-recover', '-o', library, HERE.parent / 'Settings.c'], check=True)
-    put = ctypes.CDLL(str(library)).settings_put
+    put, get, decide = (getattr(ctypes.CDLL(str(library)), f'settings_{name}') for name in ('put', 'get', 'decide'))
     put.restype, put.argtypes = ctypes.c_size_t, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_uint8]
-    return put
+    get.restype, get.argtypes = ctypes.c_int, [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
+    decide.argtypes = [ctypes.c_int, ctypes.c_bool, ctypes.c_uint8]
+    return put, get, decide
 
 
 def change(put, data, value=1, room=None, key=KEY):
@@ -46,13 +50,16 @@ def entries(data):
 
 def main():
     with tempfile.TemporaryDirectory() as folder:
-        put = build(folder)
+        put, get, decide = build(folder)
         base = {'CAMUserPreferenceGrid': True, 'date': datetime.datetime(2026, 1, 2), 'x': 1.5, 'nested': {'a': [1, 2, {'b': b'data'}]}, '名称': '相机', 'n': -3}
         many = {f'key {i}': i % 90 for i in range(80)}
         for old in ({}, {'a': 1}, base, base | many, {f'k{i}': i for i in range(300)}, {f'k{i}': [i, str(i)] for i in range(700)}):
             for before in ({}, {KEY: 0}, {KEY: 1}, {KEY: 2}, {KEY: 'text'}, {KEY: 70000}):
                 data = plistlib.dumps(old | before, fmt=plistlib.FMT_BINARY)
                 new = change(put, data)
+                now = before.get(KEY, ABSENT)
+                assert get(data, len(data), KEY.encode()) == (now if now in (0, 1, 2, ABSENT) else OTHER)
+                assert get(new, len(new), KEY.encode()) == 1 and get(new, len(new), SECOND.encode()) == ABSENT
                 assert plistlib.loads(new) == old | {KEY: 1}, (len(old), before)
                 assert (new == data) == (before == {KEY: 1})
                 assert change(put, new) == new                     # 第二次开机时不再改变
@@ -69,6 +76,18 @@ def main():
                     new = change(put, plistlib.dumps(old | before, fmt=plistlib.FMT_BINARY))
                     assert new and plistlib.loads(new) == old | {KEY: 1}, (count, bool(extra), before)
                     assert change(put, new) == new
+        # 对象很多时：写出来的必须自己也认得，否则下次开机就改不动了。编号最多两个字节，装不下时原样退回
+        for count in (*range(4088, 4100), 32000, *range(32762, 32769)):
+            data = plistlib.dumps({f'k{i}': 70000 + i for i in range(count)}, fmt=plistlib.FMT_BINARY)
+            assert int.from_bytes(data[-24:-16], 'big') == 2 * count + 1
+            new = change(put, data)
+            both = change(put, new, key=SECOND) if new else b''
+            assert bool(new) == (2 * count + 3 <= 65536) and bool(both) == (2 * count + 5 <= 65536), count
+            for result in filter(None, (new, both)):
+                assert change(put, result) == result and get(result, len(result), KEY.encode()) == 1 and len(plistlib.loads(result)) == count + 1 + (result is both)
+        # 开机时的取舍：没有记录时改一次；有了记录，别的值都是用户选的；整项消失是还原了设置
+        assert [decide(now, False, 1) for now in (1, 0, 2, OTHER, ABSENT)] == [KEEP, CHANGE, CHANGE, CHANGE, CHANGE]
+        assert [decide(now, True, 1) for now in (1, 0, 2, OTHER, ABSENT)] == [KEEP, CHOSEN, CHOSEN, CHOSEN, CHANGE]
         # 键也可以存成 UTF-16。认不出时会多出一个同名的键，系统用哪一个就不一定了
         data = plistlib.dumps({KEY[:-1] + '名': 0, 'a': 1}, fmt=plistlib.FMT_BINARY)
         wide = data.replace((KEY[:-1] + '名').encode('utf-16-be'), KEY.encode('utf-16-be'))
@@ -78,11 +97,12 @@ def main():
         # 已经有两个同名的键时，两个都要改
         other = KEY[:-1] + 'x'
         twice = change(put, wide, 0, key=other).replace(other.encode(), KEY.encode())
+        assert get(twice, len(twice), KEY.encode()) == 0
         new = change(put, twice)
-        assert entries(new) == 3
+        assert entries(new) == 3 and get(new, len(new), KEY.encode()) == 1
         assert plistlib.loads(new.replace(KEY.encode('utf-16-be'), other.encode('utf-16-be'))) == {KEY: 1, other: 1, 'a': 1}
         for bad in (b'', b'bplist00', plistlib.dumps(base), plistlib.dumps([1, 2], fmt=plistlib.FMT_BINARY), plistlib.dumps('x', fmt=plistlib.FMT_BINARY)):
-            assert change(put, bad) == b''
+            assert change(put, bad) == b'' and get(bad, len(bad), KEY.encode()) == UNKNOWN
         random.seed(1)
         good, changed = plistlib.dumps(base | {KEY: 0}, fmt=plistlib.FMT_BINARY), 0
         for _ in range(60000):
@@ -90,6 +110,7 @@ def main():
             for _ in range(random.randint(1, 4)):
                 data[random.randrange(len(data) - 40, len(data)) if random.random() < 0.5 else random.randrange(len(data))] = random.randrange(256)
             changed += bool(change(put, bytes(data)))
+            get(bytes(data), len(data), KEY.encode())
         print(f'all checks passed ({changed} of 60000 damaged files were still readable)')
 
 

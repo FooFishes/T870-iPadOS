@@ -133,7 +133,7 @@ static void exposing(void) {
     const struct camera_stream s = stream(640, 480, 0);
     struct exposure e;
     exposure_setup(&e, &s);
-    exposure_slowest(&e, 15);
+    exposure_slowest(&e, 15000);
     uint32_t history[4][2];
     for (int i = 0; i < 4; i++) { history[i][0] = e.lines; history[i][1] = e.gain; }
     int last = 0;
@@ -210,14 +210,14 @@ static void hurrying(void) {
     s.exposure_max = frames[n] - 5;
     struct exposure e;
     exposure_setup(&e, &s);
-    exposure_slowest(&e, 15);
+    exposure_slowest(&e, 15000);
     e.lines = e.longest;
     e.gain = gains[g];
     e.wait = 3;                                    // 上一次调整还没有生效
     const uint64_t total = (uint64_t)e.lines * e.gain * e.digital;
     const struct develop_stats right = {.red = 170, .green = 170, .blue = 170, .luma = EXPOSURE_TARGET};
     CHECK(!exposure_update(&e, &right) && e.lines > s.exposure_max, "15 frames are allowed");
-    exposure_slowest(&e, 30);
+    exposure_slowest(&e, 30000);
     CHECK(exposure_update(&e, &right) && e.lines <= s.exposure_max && !e.settled, "still %u lines of %u", e.lines, s.exposure_max);
     const uint64_t now = (uint64_t)e.lines * e.gain * e.digital;
     CHECK(now > total - total / 50 && now < total + total / 50, "%llu became %llu", (unsigned long long)total, (unsigned long long)now);

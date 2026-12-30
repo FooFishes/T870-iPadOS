@@ -7,34 +7,83 @@ static int failures;
 #define CHECK(c, ...) do { if (!(c)) { failures++; printf("FAILED line %d: %s ", __LINE__, #c); printf(__VA_ARGS__); puts(""); } } while (0)
 static const uint64_t ms = 1000000, second = 1000000000;
 
+// 每次按下都有一条记录，得到结果时填上。结果不能有第二个，也不能晚于期限太多
+enum { most = 4000 };
+static struct { uint64_t pressed; int result; } press[most];
+static uint32_t pressed;                         // 最近一次的编号
+static void settle(uint32_t number, uint64_t now, bool delivered) {
+  CHECK(number && number <= pressed && !press[number].result, "photo %u has two results", number);
+  CHECK(now - press[number].pressed <= (PHOTO_PATIENCE_MS + 66) * ms, "photo %u waited %llu ms", number, (unsigned long long)((now - press[number].pressed) / ms));
+  press[number].result = delivered ? 1 : 2;
+}
+static bool want(struct photos *p, uint64_t now) {
+  uint32_t number;
+  const bool accepted = photo_wanted(p, now, &number);
+  CHECK(number == pressed + 1, "number %u after %u", number, pressed);
+  press[pressed = number].pressed = now;
+  press[number].result = 0;
+  if (!accepted) settle(number, now, false);     // 调用者马上报告失败
+  return accepted;
+}
+static void expire(struct photos *p, uint64_t now) { for (uint32_t number; photo_expired(p, &number, now);) settle(number, now, false); }
+static enum photo_step finish(struct photos *p, const struct photo *taken, uint64_t now, bool delivered) {
+  const enum photo_step step = photo_tried(p, taken, now, delivered);
+  CHECK(!delivered || step == PHOTO_DONE, "a delivered photo is done");
+  if (step != PHOTO_AGAIN) settle(taken->number, now, step == PHOTO_DONE);
+  return step;
+}
+static void all_settled(void) { for (uint32_t i = 1; i <= pressed; i++) CHECK(press[i].result, "photo %u has no result", i); }
+
 static void photos(void) {
   struct photos p = {0};
-  CHECK(!photo_wanted(&p, 0) && !photos_close(&p), "no capture");
+  struct photo taken, second_one;
+  CHECK(!want(&p, 0) && !photo_take(&p, &taken), "no capture");
   photos_open(&p);
-  CHECK(photo_tried(&p, 0, true) == PHOTO_AGAIN, "nothing wanted");
+  CHECK(!photo_take(&p, &taken), "nothing wanted");
   // 一次快门，第一次交付失败，第二次成功：只有一张
-  CHECK(photo_wanted(&p, 0), " ");
-  CHECK(photo_tried(&p, 33 * ms, false) == PHOTO_AGAIN && p.waiting == 1, " ");
-  CHECK(photo_tried(&p, 66 * ms, true) == PHOTO_DONE && !p.waiting, " ");
-  // 任意顺序：结果的数量总是等于请求的数量，等得最久的不超过期限太多
+  CHECK(want(&p, 0) && photo_take(&p, &taken) && finish(&p, &taken, 33 * ms, false) == PHOTO_AGAIN, " ");
+  CHECK(photo_take(&p, &taken) && finish(&p, &taken, 66 * ms, true) == PHOTO_DONE && !photo_take(&p, &taken), " ");
+  // 报告里的情况：同时按下三次，输出一直没有准备好。三个都在 2 秒时失败，不是 2、4、6 秒
+  uint64_t now = second;
+  for (int i = 0; i < 3; i++) want(&p, now);
+  for (; now < 4 * second; now += 33 * ms) { expire(&p, now); if (photo_take(&p, &taken)) finish(&p, &taken, now, false); }
+  all_settled();
+  // 排满之后马上得到失败，前面的不受影响。取走的一个也占着位置，因为它可能要放回来
+  for (int i = 0; i < PHOTO_QUEUE; i++) CHECK(want(&p, now), "place %d", i);
+  CHECK(photo_take(&p, &taken) && !photo_take(&p, &second_one) && !want(&p, now) && finish(&p, &taken, now, false) == PHOTO_AGAIN && !want(&p, now), "full");
+  for (int i = 0; i < PHOTO_QUEUE; i++) CHECK(photo_take(&p, &second_one) && second_one.number == taken.number + (uint32_t)i && finish(&p, &second_one, now, true) == PHOTO_DONE, "order");
+  // 交付时采集停止、又重新开始，新的一次里也按了快门：取走的不能动新的，也不能放回去
+  for (int delivered = 0; delivered < 2; delivered++) {
+    CHECK(want(&p, now) && want(&p, now) && photo_take(&p, &taken), " ");
+    photos_close(&p);
+    CHECK(!want(&p, now), "closed");
+    expire(&p, now);
+    photos_open(&p);
+    CHECK(want(&p, now) && photo_take(&p, &second_one), "the new capture has its own");
+    CHECK(finish(&p, &taken, now, delivered) == (delivered ? PHOTO_DONE : PHOTO_FAILED) && !photo_take(&p, &taken), " ");
+    CHECK(finish(&p, &second_one, now, true) == PHOTO_DONE && !p.waiting && !p.busy, " ");
+  }
+  all_settled();
+  // 任意顺序：每个请求恰好一个结果，都不超过自己的期限太多
   srand(1);
   for (int run = 0; run < 2000; run++) {
-    uint32_t wanted = 0, refused = 0, done = 0, failed = 0, waiting = 0;
-    uint64_t now = 0, quiet = 0;                 // quiet：有请求在等，而没有任何结果的时间
+    p = (struct photos){0};
+    pressed = 0;
+    const int bad = rand() % 101, slow = rand() % 3 ? 0 : 8;                     // 交付失败的机会，百分之几；每次交付期间又按下几次
     photos_open(&p);
-    const int bad = rand() % 101;                // 交付失败的机会，百分之几
     for (int i = 0; i < 300; i++) {
       now += 33 * ms;
-      if (!(rand() % 10)) { if (photo_wanted(&p, now)) wanted++; else refused++; if (!waiting++) quiet = now; }
-      if (!waiting) continue;
-      const enum photo_step step = photo_tried(&p, now, rand() % 100 >= bad);
-      done += step == PHOTO_DONE;
-      failed += step == PHOTO_FAILED;
-      if (step != PHOTO_AGAIN) { waiting--; quiet = now; }
-      CHECK(now - quiet <= (PHOTO_PATIENCE_MS + 33) * ms, "waited %llu ms", (unsigned long long)((now - quiet) / ms));
+      if (!(rand() % 10)) want(&p, now);
+      expire(&p, now);
+      if (!photo_take(&p, &taken)) continue;
+      for (int more = slow ? rand() % slow : 0; more; more--) want(&p, now);
+      if (!(rand() % 50)) { photos_close(&p); expire(&p, now); if (rand() % 2) want(&p, now); photos_open(&p); }
+      finish(&p, &taken, now, rand() % 100 >= bad);
     }
-    failed += photos_close(&p);
-    CHECK(wanted == done + failed && !refused && !photo_wanted(&p, now), "%u wanted, %u done, %u failed", wanted, done, failed);
+    photos_close(&p);
+    expire(&p, now);
+    CHECK(!want(&p, now), "closed");
+    all_settled();
   }
 }
 
@@ -54,29 +103,39 @@ static void feeding(void) {
 
 static uint64_t jitter(uint64_t at) { return at + (uint64_t)(rand() % 3000) * 1000; }     // 最多 3 毫秒
 
+// 传感器按 source_rate 拍，时钟偏差 off 百万分之几。挑出来的画面间隔要均匀，录像的判断也不能说缺了画面
 static void pacing(void) {
-  const uint32_t rates[] = {15, 20, 24, 25, 30, 60, 0};
-  for (unsigned i = 0; i < sizeof(rates) / sizeof(*rates); i++) {
-    struct pace p = {0};
-    struct meter m = {0};
-    uint32_t taken = 0, widest = 0;
-    uint64_t before = 0;
-    for (uint32_t frame = 1; frame <= 300; frame++) {
-      const uint64_t at = jitter(second + frame * second / 30);
-      if (!pace_take(&p, at, rates[i])) continue;
-      meter_add(&m, at, frame);                  // 编号连续增加，所以量到的是传感器的帧率，不是挑过之后的
-      if (before && at - before > widest * ms) widest = (uint32_t)((at - before) / ms);
-      before = at;
-      taken++;
+  const uint32_t rates[] = {15000, 20000, 23976, 24000, 25000, 29970, 30000, 60000, 14000, 12000, 10000, 7500, 5000, 2000, 1000, 0};
+  for (unsigned i = 0; i < sizeof(rates) / sizeof(*rates); i++)
+    for (int off = -500; off <= 500; off += 250) {
+      const uint32_t rate = rates[i], source = source_rate(rate), wanted = rate && rate < 30000 ? rate : 30000;
+      CHECK(source >= RATE_LEAST && source <= RATE_MOST && source % wanted == 0, "rate %u from %u", rate, source);
+      struct pace p = {0};
+      struct meter m = {0};
+      struct rhythm r = {0};
+      uint32_t taken = 0;
+      uint64_t before = 0, widest = 0, narrowest = UINT64_MAX;
+      const double period = 1e12 / source * (1 + off / 1e6);
+      const uint32_t frames = source / 10;         // 100 秒
+      for (uint32_t frame = 1; frame <= frames; frame++) {
+        const uint64_t at = jitter(second + (uint64_t)(frame * period));
+        meter_add(&m, at, frame);                  // 每一张都量，所以量到的是传感器的帧率，不是挑过之后的
+        if (!pace_take(&p, at, rate)) continue;
+        rhythm_add(&r, (int64_t)at);
+        if (before && at - before > widest) widest = at - before;
+        if (before && at - before < narrowest) narrowest = at - before;
+        before = at;
+        taken++;
+      }
+      CHECK(taken >= wanted / 10 - 1 && taken <= wanted / 10 + 1, "rate %u: %u frames", rate, taken);
+      CHECK(widest - narrowest <= 6 * ms, "rate %u: %llu to %llu us", rate, (unsigned long long)narrowest / 1000, (unsigned long long)widest / 1000);
+      CHECK(!r.missing && !rhythm_tail(&r), "rate %u: %u missing", rate, r.missing);
+      CHECK(m.period > (uint64_t)period - 2 * ms && m.period < (uint64_t)period + 2 * ms, "rate %u: period %llu us", rate, (unsigned long long)m.period / 1000);
     }
-    const uint32_t wanted = rates[i] && rates[i] < 30 ? rates[i] * 10 : 300;
-    CHECK(taken + 1 >= wanted && taken <= wanted + 1 && widest <= 70, "rate %u: %u frames, %u ms", rates[i], taken, widest);
-    CHECK(m.period > 31 * ms && m.period < 36 * ms, "rate %u: period %llu us", rates[i], (unsigned long long)m.period / 1000);
-  }
   // 中途停了 5 秒：之后不会补发
   struct pace p = {0};
-  pace_take(&p, second, 15);
-  CHECK(pace_take(&p, 6 * second, 15) && !pace_take(&p, 6 * second + 33 * ms, 15) && pace_take(&p, 6 * second + 67 * ms, 15), "after a pause");
+  pace_take(&p, second, 10000);
+  CHECK(pace_take(&p, 6 * second, 10000) && !pace_take(&p, 6 * second + 50 * ms, 10000) && pace_take(&p, 6 * second + 100 * ms, 10000), "after a pause");
 }
 
 // 报告里的表：均匀的 15、20、25、30 帧都不算缺；30 帧里少一帧算一帧
@@ -98,6 +157,10 @@ static void rhythm(void) {
   int64_t at = 0;
   for (int i = 0; i < 300; i++) rhythm_add(&r, at += (i / 100 == 1 ? 2 : 1) * (int64_t)second / 30);
   CHECK(!r.missing, "%u after a slower part", r.missing);
+  // 缺的正好在最后：没有下一个间隔可以对照，单独给出
+  r = (struct rhythm){0};
+  for (int i = 0; i < 100; i++) rhythm_add(&r, (i + (i == 99 ? 2 : 0)) * (int64_t)second / 30);
+  CHECK(!r.missing && rhythm_tail(&r) == 2, "%u at the end", rhythm_tail(&r));
 }
 
 int main(void) {

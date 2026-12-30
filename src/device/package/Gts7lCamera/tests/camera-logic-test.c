@@ -65,28 +65,61 @@ static void check_noise(void) {
   free(b);
 }
 
-// 开关相机三次，第一次撤回失败，硬件保留旧值。最后要回到开始前的值，也不能多加一份
-static void check_shares(void) {
-  const uint32_t start[] = {0x60004002, 0x243092b1, 0, 0x60000000 | 0x3ff0u << 14 | 0x3ff0}, ours = 0x60000000 | 32u << 14 | 64;
-  for (unsigned i = 0; i < sizeof(start) / sizeof(*start); i++)
-    for (unsigned lost = 0; lost < 8; lost++) {                        // 第 lost 位：第几次撤回没有写进去
-      uint32_t hardware = start[i], command;
-      struct bus_share s = {0};
-      const uint32_t opened = bus_vote_add(start[i], ours);
-      for (unsigned round = 0; round < 3; round++) {
-        if (!s.added) hardware = bus_share_add(&s, hardware, ours);
-        CHECK(bus_vote_same(hardware, opened));
-        if (bus_share_remove(&s, hardware, &command)) { if (!(lost >> round & 1)) { hardware = command; s.added = false; } } else s.added = false;
-        CHECK(s.added == (lost >> round & 1));
-      }
-      if (s.added && bus_share_remove(&s, hardware, &command)) hardware = command;
-      CHECK(start[i] ? bus_vote_same(hardware, start[i]) : bus_vote_same(hardware, 0));
-    }
-  // 加的时候没有得到确认，而硬件其实没有收到：撤回时不能从屏幕的份额里减
-  struct bus_share s = {0};
+// 一次写入的结局：写进去了；没有写进去；写进去了，却没有收到应答；没有写进去，也不知道
+enum fate { WRITTEN, LOST, WRITTEN_SILENTLY, LOST_SILENTLY };
+static const uint32_t valid = 1u << 29, share = 1u << 30 | 1u << 29 | 32u << 14 | 64;
+struct bus { uint32_t value; struct bus_share s; };
+static enum share_step change(struct bus *b, bool on, bool read, enum fate fate) {
   uint32_t command = 0;
-  bus_share_add(&s, 0x243092b1, ours);
-  CHECK(s.added && !bus_share_remove(&s, 0x243092b1, &command) && !command);
+  const enum share_step step = on ? bus_share_add(&b->s, read, b->value, share, &command) : bus_share_remove(&b->s, read, b->value, &command);
+  if (step != SHARE_WRITE) return step;
+  if (fate == WRITTEN || fate == WRITTEN_SILENTLY) b->value = command & ~(1u << 30);
+  // 写完再读一次能分清前两种。连读都没有应答时是后两种
+  loan_tried(&b->s.loan, on, fate == WRITTEN);
+  if (fate == LOST) CHECK(loan_settle(&b->s.loan, true, b->value));
+  return step;
+}
+// 开关相机三次，每次写入都有四种结局。任何时候最多有一份；读得到时，打开后恰好有一份，关闭后和开始前一样
+static void check_shares(void) {
+  const uint32_t start[] = {0x60004002, 0x243092b1, 0, valid | 0x3ff0u << 14 | 0x3ff0};
+  for (unsigned i = 0; i < sizeof(start) / sizeof(*start); i++)
+    for (unsigned fates = 0; fates < 4096; fates++) {
+      struct bus b = {start[i] & ~(1u << 30), {{0}, 0}};
+      const uint32_t none = b.value, one = bus_vote_add(none, share) & ~(1u << 30);
+      for (unsigned step = 0; step < 6; step++) {
+        const enum share_step answer = change(&b, !(step & 1), true, fates >> 2 * step & 3);
+        CHECK(answer != SHARE_STUCK && (b.value == none || b.value == one));
+        CHECK(change(&b, true, false, WRITTEN) != SHARE_WRITE);              // 读不到时什么也不写
+      }
+      CHECK(change(&b, true, true, WRITTEN) != SHARE_STUCK && b.value == one);
+      CHECK(change(&b, true, true, WRITTEN) == SHARE_DONE && b.value == one);
+      CHECK(change(&b, false, true, WRITTEN) != SHARE_STUCK && b.value == none);
+      CHECK(change(&b, false, true, WRITTEN) == SHARE_DONE && b.value == none);
+    }
+  // 报告里的情况：撤回其实写进去了，只是没有收到应答。再打开时要补上，不能当成还在
+  struct bus b = {0x60004002 & ~(1u << 30), {{0}, 0}};
+  change(&b, true, true, WRITTEN);
+  CHECK(b.value == (0x6000c042u - 0x40000000u + (31u - 1) * 0x4000));         // 平均 1 + 32，峰值 2 + 64
+  change(&b, false, true, WRITTEN_SILENTLY);
+  CHECK(b.s.loan.state == LOAN_UNKNOWN && change(&b, true, true, WRITTEN) == SHARE_WRITE && b.value == (valid | 33u << 14 | 66));
+  // 屏幕在这期间改了自己的份额：只减去相机的
+  b.value += 5u << 14 | 7;
+  CHECK(change(&b, false, true, WRITTEN) == SHARE_WRITE && b.value == (valid | 6u << 14 | 9));
+  // 不知道自己的在不在，屏幕又改了：两个值都对不上，不能写，也不能启动
+  change(&b, true, true, WRITTEN_SILENTLY);
+  b.value += 1;
+  CHECK(change(&b, true, true, WRITTEN) == SHARE_STUCK && change(&b, false, true, WRITTEN) == SHARE_STUCK && b.value == (valid | 38u << 14 | 74));
+
+  // 供电档位用同一份记录：升高没有得到确认，读回来已经升了，要当成借到的，之后才会还
+  struct loan l = {0};
+  CHECK(loan_settle(&l, false, 0) && l.state == LOAN_NONE);
+  loan_try(&l, true, 3, 5);
+  loan_tried(&l, true, false);
+  CHECK(!loan_settle(&l, false, 5) && !loan_settle(&l, true, 4) && loan_settle(&l, true, 5) && l.state == LOAN_HELD && l.without == 3);
+  loan_try(&l, false, 5, 3);
+  loan_tried(&l, false, false);
+  struct loan other = l;
+  CHECK(loan_settle(&l, true, 3) && l.state == LOAN_NONE && loan_settle(&other, true, 5) && other.state == LOAN_HELD && other.without == 3);
 }
 
 // 每 1 毫秒看一次。前两帧各隔 33 毫秒，第三帧隔 gap 毫秒；之后一直正常，或者 broken：重启都不成功
@@ -163,6 +196,14 @@ static void check_claims(void) {
       f.allowed = 15;
       CHECK(claim_streams(c, 4, 0x400, place, &f) && f.writes == 4);
       CHECK(claim_streams(c, 4, 0x400, place, &f) && f.writes == 4);
+      // 硬件里的一项不见了：合在一起的两半都要重新登记，别的不动
+      const unsigned lost = first & 3, half = second & 1;
+      const bool whole = second & 2;
+      claim_lost(c, 4, 0x400, (uint16_t)((lost >> 1) | (lost & 1) << 6 | 0x800 | (whole ? 0 : half * 0x400)), whole ? 0x400 : 0);
+      for (unsigned i = 0; i < 4; i++) CHECK(c[i].lower == !(i == lost && (whole || !half)) && c[i].upper == !(i == lost && (whole || half)));
+      f.taken[lost][whole ? 0 : half] = f.taken[lost][whole ? 1 : half] = false;
+      const bool again = claim_streams(c, 4, 0x400, place, &f);
+      CHECK(again && (lost > 1 ? f.writes <= 5 : f.writes == 5));
     }
 }
 
@@ -192,6 +233,10 @@ int main(void) {
   CHECK(frame_done(&q) == 0 && q.writing == 1 && q.next == -1);
   q.next = 3;
   CHECK(frame_done(&q) == 1 && q.writing == 3);
+  // 每秒 30、15、24、25、29.97、20 帧；太高和太低的都收在范围里
+  CHECK(frame_lines_for(2530, 30000) == 2530 && frame_lines_for(2530, 15000) == 5060 && frame_lines_for(2530, 24000) == 3163 && frame_lines_for(2530, 25000) == 3036);
+  CHECK(frame_lines_for(2530, 29970) == 2533 && frame_lines_for(2530, 20000) == 3795 && frame_lines_for(2530, 60000) == 2530 && frame_lines_for(2530, 1000) == 5060);
+  CHECK(frame_lines_for(2530, 0) == 2530 && frame_lines_for(40000, 1) == 0xffff);
   CHECK(exposure_limit(0, 2530, 6) == 1 && exposure_limit(9000, 2530, 6) == 2524 && exposure_limit(100, 2530, 6) == 100);
 
   enum { width = 1296, height = 972, plain = width / 4 * 5, padded = (plain + 15) / 16 * 16 };

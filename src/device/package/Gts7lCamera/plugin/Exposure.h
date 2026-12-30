@@ -16,7 +16,7 @@ struct exposure {
 
 enum { EXPOSURE_TARGET = 170 };     // 线性 10 位的平均亮度，经过显示曲线约为 112
 
-// 暗处可以把帧率降到每秒 rate 帧来延长曝光，最低 15
+// 暗处可以把帧率降到 rate（每千秒多少帧）来延长曝光，最低每秒 15 帧
 void exposure_slowest(struct exposure *e, uint32_t rate);
 // 转换画面时使用的增益：白平衡乘以数字增益
 struct develop_gains exposure_gains(const struct exposure *e);

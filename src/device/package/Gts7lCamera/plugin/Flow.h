@@ -4,21 +4,29 @@
 #include <stdint.h>
 
 // ---- 照片：每次请求最后要么得到一张照片，要么得到一次明确的失败 ----
-enum { PHOTO_PATIENCE_MS = 2000 };               // 输出没有准备好、没有空的缓冲区时，用后面的画面再试，最多试这么久
-struct photos { uint32_t waiting; uint64_t since; bool open; };
+// 输出没有准备好、没有空的缓冲区时，用后面的画面再试。期限从按下快门算起，排在后面的不会因为前面的慢而等得更久
+enum { PHOTO_PATIENCE_MS = 2000, PHOTO_QUEUE = 8 };
+struct photo { uint64_t deadline; uint32_t number, round; };
+struct photos { struct photo queue[PHOTO_QUEUE]; uint32_t waiting, number, round; bool open, busy; };
 void photos_open(struct photos *p);
-bool photo_wanted(struct photos *p, uint64_t now);                       // 返回假：没有在采集，调用者马上报告失败
+void photos_close(struct photos *p);                                     // 采集结束。还在排队的都由 photo_expired 逐个给出
+bool photo_wanted(struct photos *p, uint64_t now, uint32_t *number);     // number 只用于日志。返回假：没有在采集或者排满了，调用者马上报告失败
+bool photo_expired(struct photos *p, uint32_t *number, uint64_t now);    // 反复调用直到返回假，每次给出一个等不到照片的请求
+// 交付时要放开锁，这期间采集可能停止、又重新开始。取出来的请求只由取的人了结：photo_take 之后必须调用 photo_tried
+bool photo_take(struct photos *p, struct photo *taken);                  // 返回假：没有请求在等
 enum photo_step { PHOTO_AGAIN, PHOTO_DONE, PHOTO_FAILED };
-enum photo_step photo_tried(struct photos *p, uint64_t now, bool delivered);     // 有请求在等时，每个画面调用一次；没有画面时也要调用
-uint32_t photos_close(struct photos *p);                                 // 采集结束。返回还有几个没有结果，由调用者逐个报告失败
+enum photo_step photo_tried(struct photos *p, const struct photo *taken, uint64_t now, bool delivered);
 
 // ---- 断流：按离上一个完整画面多久判断，不按出错的次数，因为每次等待可能立刻返回，也可能等满一秒 ----
 enum feed { FEED_FRAME, FEED_NOTHING, FEED_BROKEN };                     // 有画面；暂时没有；不会再有了
 bool feed_over(uint64_t *last, uint64_t now, enum feed what);
 
-// ---- 系统限制最高帧率时，按时间挑出要用的画面 ----
-struct pace { uint64_t next; };
-bool pace_take(struct pace *p, uint64_t at, uint32_t rate);              // rate 不低于传感器的 30 帧时全都要
+// ---- 帧率。单位都是每千秒多少帧，因为有 29.97 这样的 ----
+// 从 30 帧里挑 24 帧，间隔总是长短不一，所以让传感器按要的帧率拍。它最低 15 帧，再低时按整数倍拍，每隔几张用一张
+enum { RATE_MOST = 30000, RATE_LEAST = 15000 };
+uint32_t source_rate(uint32_t rate);                                     // 传感器应该用的帧率
+struct pace { uint64_t last; };
+bool pace_take(struct pace *p, uint64_t at, uint32_t rate);              // 这一张要不要用。从上一张用了的算起，两边的时钟略有出入也不会越差越多
 
 // ---- 实际的帧率 ----
 struct meter { uint64_t last, period; uint32_t sequence; };              // period：平滑后的一帧的时间，0 表示还不知道
@@ -28,3 +36,4 @@ void meter_add(struct meter *m, uint64_t at, uint32_t sequence);
 // 一个间隔突然变长时，先看下一个：也这么长就是帧率变低了，恢复原样才是中间缺了画面
 struct rhythm { int64_t last, step, doubt; uint32_t missing; bool begun; };
 void rhythm_add(struct rhythm *r, int64_t at);
+uint32_t rhythm_tail(const struct rhythm *r);                            // 最后一个间隔变长，没有下一个可以对照：如果是缺画面，缺了几张

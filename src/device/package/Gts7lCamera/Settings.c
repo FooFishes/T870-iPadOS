@@ -4,7 +4,7 @@
 // 格式的来源：CoreFoundation 公开源码 CFBinaryPList.c 开头的说明
 #include "Settings.h"
 
-enum { TRAILER = 32, MOST = 4096 };            // MOST：对象再多就不处理，相机的设置只有一百多个
+enum { TRAILER = 32 };                         // 编号最多占两个字节，所以最多 65536 个对象。相机的设置只有一百多个
 
 static uint64_t number(const uint8_t *at, size_t bytes) {
   uint64_t value = 0;
@@ -61,28 +61,62 @@ static size_t header(uint8_t *at, uint8_t kind, size_t count) {
   return 4;
 }
 
-size_t settings_put(uint8_t *data, size_t size, size_t room, const char *key, uint8_t value) {
-  static const char magic[] = "bplist00";
+static size_t length_of(const char *key) {
   size_t length = 0;
   while (key[length]) length++;
-  if (size < 8 + TRAILER || size > room || value > 127 || !length || length > 255) return 0;
+  return length;
+}
+
+// 打开文件和最外层的字典。返回字典里编号的位置，entries 是有几项；0 表示格式不认识
+static size_t open_file(uint8_t *data, size_t size, struct file *f, size_t *entries) {
+  static const char magic[] = "bplist00";
+  if (size < 8 + TRAILER) return 0;
   for (size_t i = 0; i < 8; i++) if (data[i] != (uint8_t)magic[i]) return 0;
   const uint8_t *trailer = data + size - TRAILER;
   const uint64_t count = number(trailer + 8, 8), top = number(trailer + 16, 8), table = number(trailer + 24, 8);
-  struct file f = {data, size - TRAILER, trailer[6], trailer[7], (size_t)count, (size_t)top, (size_t)table};
-  if (!f.offset_bytes || f.offset_bytes > 4 || !f.id_bytes || f.id_bytes > 2 || !count || count > MOST || top >= count || table < 9 || table > f.end ||
-      count * f.offset_bytes > f.end - table) return 0;
+  *f = (struct file){data, size - TRAILER, trailer[6], trailer[7], (size_t)count, (size_t)top, (size_t)table};
+  if (!f->offset_bytes || f->offset_bytes > 4 || !f->id_bytes || f->id_bytes > 2 || !count || count > 0x10000 || top >= count || table < 9 || table > f->end ||
+      count * f->offset_bytes > f->end - table) return 0;
+  size_t refs;
+  const size_t at = place(f, f->top), ids = at && data[at] >> 4 == 13 ? open_container(f, at, &refs) : 0;
+  if (ids) *entries = refs / 2;
+  return ids;
+}
+static size_t id_at(const struct file *f, size_t ids, size_t i) { return (size_t)number(f->data + ids + i * f->id_bytes, f->id_bytes); }
 
-  size_t refs, ids = place(&f, f.top) && data[place(&f, f.top)] >> 4 == 13 ? open_container(&f, place(&f, f.top), &refs) : 0;
-  if (!ids || refs / 2 > MOST) return 0;
-  const size_t entries = refs / 2;
-#define ENTRY(i) ((size_t)number(data + ids + (i) * f.id_bytes, f.id_bytes))
+// 一个字节的整数，不是这样时返回 SETTINGS_OTHER
+static int small(const struct file *f, size_t at) { return at && at + 1 < f->table && f->data[at] == 0x10 && f->data[at + 1] < 128 ? f->data[at + 1] : SETTINGS_OTHER; }
+
+int settings_get(const uint8_t *data, size_t size, const char *key) {
+  struct file f;
+  size_t entries;
+  const size_t ids = open_file((uint8_t *)(uintptr_t)data, size, &f, &entries), length = length_of(key);
+  int value = ids ? SETTINGS_ABSENT : SETTINGS_UNKNOWN;
+  for (size_t i = 0; ids && i < entries; i++) {
+    if (!matches(&f, place(&f, id_at(&f, ids, i)), key, length)) continue;
+    const int one = small(&f, place(&f, id_at(&f, ids, entries + i)));
+    value = value == SETTINGS_ABSENT || value == one ? one : SETTINGS_OTHER;
+  }
+  return value;
+}
+
+enum settings_step settings_decide(int now, bool recorded, uint8_t wanted) {
+  return now == wanted ? SETTINGS_KEEP : recorded && now != SETTINGS_ABSENT ? SETTINGS_CHOSEN : SETTINGS_CHANGE;
+}
+
+size_t settings_put(uint8_t *data, size_t size, size_t room, const char *key, uint8_t value) {
+  const size_t length = length_of(key);
+  struct file f;
+  size_t entries, refs;
+  if (size > room || value > 127 || !length || length > 255) return 0;
+  const size_t ids = open_file(data, size, &f, &entries);
+  if (!ids) return 0;
+#define ENTRY(i) id_at(&f, ids, i)
   size_t found = 0, right = 0;                         // 同名的键有几个，其中几个已经是要的值
   for (size_t i = 0; i < entries; i++) {
     if (!matches(&f, place(&f, ENTRY(i)), key, length)) continue;
-    const size_t old = place(&f, ENTRY(entries + i));
     found++;
-    right += old && old + 1 < f.table && data[old] == 0x10 && data[old + 1] == value;
+    right += small(&f, place(&f, ENTRY(entries + i))) == value;
   }
   if (found && found == right) return size;
 
@@ -91,7 +125,7 @@ size_t settings_put(uint8_t *data, size_t size, size_t room, const char *key, ui
   const size_t new_bytes = (objects - 1) >> 8 * f.id_bytes ? f.id_bytes + 1 : f.id_bytes;
   const size_t value_at = f.table, key_at = value_at + 2, dictionary_at = key_at + (found ? 0 : 3 + length);
   size_t table_at = dictionary_at + 4 + 2 * total * new_bytes;
-  if ((objects - 1) >> 8 * new_bytes || total > 0xffff) return 0;
+  if (new_bytes > 2 || (objects - 1) >> 8 * new_bytes || total > 0xffff) return 0;       // 写出来的文件自己也要能再读
   for (size_t i = 0; new_bytes != f.id_bytes && i < f.count; i++) {
     const size_t at = place(&f, i), kind = at ? data[at] >> 4 : 0;
     if (i == f.top || (at && (kind < 10 || kind > 13))) continue;

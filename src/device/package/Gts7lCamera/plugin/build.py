@@ -15,12 +15,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
-from sign import sign, trust_list  # noqa: E402
+from sign import commands, sign, trust_list  # noqa: E402
 
 NAME = 'H13ISP.mediacapture'                                   # CMCapture 里写死的文件名
 INSTALL = f'/System/Library/MediaCapture/{NAME}'
 TARGET = 'arm64-apple-ios17.0'
 SOURCES = ('Device', 'Stream', 'Values', 'Link', 'Develop', 'Exposure', 'Watch', 'Metal', 'Encoder', 'Codecs', 'Photo', 'Jpeg', 'Movie', 'Notify', 'Flow', '../Turns')
+CHAINED_FIXUPS = 0x80000034                                    # LC_DYLD_CHAINED_FIXUPS
 CHECK = 'sleepd'                                               # 测试程序代替的后台程序，见 check/Check.c
 # 沙盒与系统自带的「相机」相同（MobileSlideShow），否则后台程序默认的沙盒不允许它找相机服务
 CHECK_ENTITLEMENTS = {'platform-application': True, 'com.apple.private.avfoundation.background-camera-access': True,
@@ -68,7 +69,7 @@ def stubs(symbols, out):
             continue
         file = out / f'{Path(path).name}.tbd'
         file.write_text('--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-ios ]\n' f'install-name: {path}\n'
-                        'exports:\n  - targets: [ arm64-ios ]\n    symbols: [ ' + ', '.join(f"'_{s}'" for s in mine) + ' ]\n...\n')
+                        'exports:\n  - targets: [ arm64-ios ]\n    symbols: [ ' + ', '.join(f"'_{s}'" for s in mine) + ' ]\n...\n', newline='\n')
         files.append(file)
     if symbols:
         sys.exit(f'不知道这些符号在哪个系统库里：{sorted(symbols)}')
@@ -85,9 +86,13 @@ def link(sources, out, target, identifier, options, entitlements=None):
     linker = next(path for path in ('ld64.lld', 'ld64.lld-21') if subprocess.run(['which', path], capture_output=True).returncode == 0)
     plain = out / f'{identifier}.plain'
     libraries = stubs(undefined(objects), out / f'{identifier}.stubs')
-    subprocess.run([linker, '-arch', 'arm64', '-platform_version', 'ios', '17.0', '17.0', '-headerpad', '0x100', '-dead_strip', *options,
+    subprocess.run([linker, '-arch', 'arm64', '-platform_version', 'ios', '17.0', '17.0', '-headerpad', '0x100', '-dead_strip', '-fixup_chains', *options,
                     '-o', plain, *objects, *libraries], check=True)
-    data, cdhash = sign(plain.read_bytes(), identifier, entitlements)
+    linked = plain.read_bytes()
+    # 不同版本的 lld 默认值不同。用旧的方式绑定符号时，还要系统提供 dyld_stub_binder，而上面的符号表里没有它
+    if CHAINED_FIXUPS not in [command for command, _, _ in commands(linked)] or b'dyld_stub_binder' in linked:
+        sys.exit(f'{target.name} 没有使用 chained fixups，请检查 {linker} 的版本')
+    data, cdhash = sign(linked, identifier, entitlements)
     target.write_bytes(data)
     print(f'{target.name}：{len(data)} 字节，CDHash {cdhash.hex()}')
     return cdhash

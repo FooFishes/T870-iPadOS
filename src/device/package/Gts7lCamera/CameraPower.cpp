@@ -133,8 +133,8 @@ bool startRpmh() {
 
 // 时钟越快，需要的电压档位越高。数值来自安卓内核 camcc-kona.c 的 rate_max：PLL 到 1200 MHz 要 mx 不低于 192，
 // 400 MHz 的总线时钟要 mmcx 不低于 128。mx 要先升后降，它不能低于 mmcx。其他部分也在用这两路，所以只升不降，用完恢复
-struct Level { const char *name; uint32_t least, address, before; bool raised; };
-Level levels[] = {{"mx.lvl", 192, 0, 0, false}, {"mmcx.lvl", 128, 0, 0, false}};
+struct Level { const char *name; uint32_t least; loan share; };       // share 见 CameraLogic.h
+Level levels[] = {{"mx.lvl", 192, {}}, {"mmcx.lvl", 128, {}}};
 
 void lookLevel(const Level &level) {
   command_entry entry;
@@ -147,28 +147,51 @@ void lookLevel(const Level &level) {
   LOG("%s at %05x: %snumber %u of%s", level.name, entry.address, answered ? "" : "no answer ", now, table);
 }
 
+// 写入没有得到应答时读回来看，读到的就是要写的也算成功
+bool setLevel(Level &level, uint32_t address, bool up, uint32_t now, uint32_t then) {
+  const RpmhCommand command = {address, then};
+  uint32_t after = 0;
+  loan_try(&level.share, up, now, then);
+  const bool ok = rpmh.write(&command, 1) || (rpmh.read(address, &after) && after == then);
+  loan_tried(&level.share, up, ok);
+  return ok;
+}
+
 void lowerLevels() {
   for (unsigned i = sizeof(levels) / sizeof(*levels); i--;) {
     Level &level = levels[i];
-    const RpmhCommand command = {level.address, level.before};
+    command_entry entry;
     uint32_t now = 0;
-    if (!level.raised) continue;
-    // 没有确认时读回来看。还是没有恢复就留着记录：before 是升高之前的，下次打开时不能把残留的值当成它，下次关闭时再试
-    level.raised = !rpmh.write(&command, 1) && !(rpmh.read(level.address, &now) && now == level.before);
-    if (level.raised) LOG("%s does NOT go back to %u, now %u, next close tries again", level.name, level.before, now);
+    if (level.share.state == LOAN_NONE) continue;
+    const uint32_t before = level.share.without, raised = level.share.with;
+    const bool read = rpmh.find(level.name, &entry) && rpmh.read(entry.address, &now), known = loan_settle(&level.share, read, now);
+    if (known && level.share.state == LOAN_NONE) continue;
+    if (read && known && now != raised) {               // 别人后来又改过，那是他要的档位，不能替他改回去
+      LOG("%s is %u instead of our %u, left alone", level.name, now, raised);
+      level.share.state = LOAN_NONE;
+      continue;
+    }
+    // 读不到，或者既不是升高前也不是升高后的值，就不动它，留着记录下次关闭再看
+    if (!read || !known || !setLevel(level, entry.address, false, now, before))
+      LOG("%s does NOT go back to %u, now %s%u, next close tries again", level.name, before, read ? "" : "no answer ", now);
   }
 }
 bool raiseLevels() {
   for (Level &level : levels) {
     command_entry entry;
-    if (level.raised) continue;
+    uint32_t now = 0;
     const int wanted = rpmh.find(level.name, &entry) ? level_index(entry.data, entry.length, level.least) : -1;
-    if (wanted < 0 || !rpmh.read(entry.address, &level.before)) { LOG("%s: no level %u", level.name, level.least); lowerLevels(); return false; }
-    level.address = entry.address;
-    const RpmhCommand command = {entry.address, max(level.before, static_cast<uint32_t>(wanted))};
-    level.raised = rpmh.write(&command, 1);
-    LOG("%s: number %u, now %u %s", level.name, level.before, command.value, level.raised ? "accepted" : "NOT confirmed");
-    if (!level.raised) { lowerLevels(); return false; }
+    const bool read = wanted >= 0 && rpmh.read(entry.address, &now);
+    if (!read || !loan_settle(&level.share, read, now)) {
+      LOG("%s: %s, now %u, level %u wanted", level.name, read ? "left in an UNKNOWN state" : "no answer", now, level.least);
+      lowerLevels();
+      return false;
+    }
+    if (level.share.state == LOAN_HELD && now >= static_cast<uint32_t>(wanted)) continue;       // 上次没有还掉，现在还在
+    const uint32_t target = max(now, static_cast<uint32_t>(wanted));
+    const bool raised = setLevel(level, entry.address, true, now, target);
+    LOG("%s: number %u, now %u %s", level.name, now, target, raised ? "accepted" : "NOT confirmed");
+    if (!raised) { lowerLevels(); return false; }
   }
   return true;
 }
@@ -176,25 +199,30 @@ bool raiseLevels() {
 // 相机写内存经过的几段总线。MM0 和 MM1 上有屏幕的票。每段宽 32 字节，单位 KB/s，按 3264×2448、30 帧的两倍申请
 struct Path { const char *name; bus_share share; };
 Path paths[] = {{"MM0", {}}, {"MM1", {}}, {"MM2", {}}, {"MM3", {}}};
-// 份额的记录见 CameraLogic.h：撤回没有得到确认时留着，下次关闭再撤，再打开时不会重复加
+// 份额的记录见 CameraLogic.h：写入没有得到确认时，下次先读回来，再决定补上、保留还是不启动
 bool power_memory(bool on) {
   constexpr uint32_t width = 32, average = 600000, peak = 1200000;
   bool ok = true;
   for (Path &path : paths) {
-    if (on == path.share.added) continue;
-    command_entry entry;
+    if (!on && path.share.loan.state == LOAN_NONE) continue;
+    command_entry entry = {};
     uint32_t now = 0, after = 0;
-    if (!rpmh.find(path.name, &entry) || !rpmh.read(entry.address, &now)) { LOG("bus %s cannot be read", path.name); ok = false; if (on) break; continue; }
+    const bool found = rpmh.find(path.name, &entry), read = found && rpmh.read(entry.address, &now);
+    const uint32_t wanted = on && found ? bus_vote(&entry, width, average, peak) : 0;
+    if (on && read && !wanted) { LOG("bus %s: no vote for this width", path.name); ok = false; continue; }
     RpmhCommand command = {entry.address, 0};
-    if (on) {
-      const uint32_t wanted = bus_vote(&entry, width, average, peak);
-      if (!wanted) { LOG("bus %s: no vote for this width", path.name); ok = false; continue; }
-      command.value = bus_share_add(&path.share, now, wanted);
-    } else if (!bus_share_remove(&path.share, now, &command.value)) { path.share.added = false; continue; }
+    const share_step step = on ? bus_share_add(&path.share, read, now, wanted, &command.value) : bus_share_remove(&path.share, read, now, &command.value);
+    if (step == SHARE_DONE) continue;
+    if (step == SHARE_STUCK) {
+      LOG("bus %s: %s%08x, neither %08x nor %08x, NOT changed", path.name, read ? "" : "no answer ", now, path.share.loan.with, path.share.loan.without);
+      ok = false;
+      if (on) break;
+      continue;
+    }
     const bool accepted = rpmh.write(&command, 1) || (rpmh.read(entry.address, &after) && bus_vote_same(after, command.value));
+    loan_tried(&path.share.loan, on, accepted);
     if (on || !accepted) LOG("bus %s: %08x, now %08x %s", path.name, now, command.value, accepted ? "accepted" : "NOT confirmed");
     ok &= accepted;
-    if (!on && accepted) path.share.added = false;
   }
   return ok;
 }
@@ -252,18 +280,19 @@ bool power_open() {
 
 bool power_memory_ready() { return opened && memoryReady; }
 
-void power_close() {
-  if (!opened) return;
+bool power_close() {
+  if (!opened) return true;
   opened = memoryReady = false;
   enable(main, mainAxi, "", false);
   enable(main, mainSlowAxi, "", false);
   constexpr unsigned clocks[] = {cci0Clock, cci1Clock, dataBus, dataBusCrystal, coreBus, controlBus}, sources[] = {cci0Source, cci1Source, dataBusSource, slowBusSource};
   for (unsigned offset : clocks) enable(camera, offset, "", false);
   for (unsigned source : sources) select(source, crystal, 2, "idle");
-  switchPower(false);
+  const bool off = switchPower(false);
   stopPll();
   if (!power_memory(false)) LOG("bandwidth of the camera is NOT given back, next close tries again");
   lowerLevels();
+  return off;
 }
 
 bool receiver_clocks(unsigned phy, bool on) {

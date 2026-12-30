@@ -24,6 +24,12 @@ enum turn_answer turn_stop(struct turns *t, const void *owner, uint32_t number);
 void turn_stopped(struct turns *t);
 // 编号为 number 的采集正在运行，并且属于 owner
 bool turn_running(const struct turns *t, const void *owner, uint32_t number);
+
+// 借给插件看的那个缓冲区。停止只让硬件停下，插件可能还在读最后一张，所以停止不收回它：插件看完归还，或者它的连接关闭，才能改写。
+// 没有还回来之前不能开始下一次采集，否则清空缓冲区和新的画面会写进正在读的那一张
+struct lease { const void *owner; uint32_t number; int buffer; };                      // number 为 0：没有借出
+void lease_give(struct lease *l, const void *owner, uint32_t number, int buffer);
+bool lease_return(struct lease *l, const void *owner, uint32_t number);                 // number 为 0：owner 不在了，不管是哪一次的。返回是否收回了
 #ifdef __cplusplus
 }
 #endif
