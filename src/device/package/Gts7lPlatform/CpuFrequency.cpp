@@ -2,10 +2,12 @@
 // 处理器频率。三个频率域（4 个 A55、3 个 A77、1 个高频 A77）各有一组 EPSS 寄存器，
 // 里面有厂商固件写好的频率表；写入表中的序号后，由硬件同时调整频率和电压，过热时也由硬件自行降频。
 // 引导程序把频率停在哪一档，系统就一直用哪一档，因为 iPadOS 没有这颗芯片的调频驱动。
+// 所有核心共用的三级缓存有自己的一组，格式相同；它停在低档时，核心再快也要等数据。
 //
 // 启动参数
 //   gts7l-cpufreq=1  只记录频率表、当前档位和实测频率
-//   gts7l-cpufreq=2  另外把每个域切到最高一档
+//   gts7l-cpufreq=2  另外把每个核心域切到最高一档
+//   gts7l-cpufreq=3  三级缓存也切到最高一档，并测量切换前后读取数据的延迟
 #include "../Common/Registers.h"
 #include <pexpert/pexpert.h>
 
@@ -15,6 +17,7 @@ extern "C" int cpu_number (void);
 namespace {
 struct Domain { uint32_t Address, FirstCpu, Cpus; };
 constexpr Domain  mDomains[] = { { 0x18591000, 0, 4 }, { 0x18592000, 4, 3 }, { 0x18593000, 7, 1 } };
+constexpr uint32_t mCacheAddress = 0x18590000;  // 三级缓存，Linux 的 sm8250-epss-l3
 enum : unsigned { State = 0x20, Control = 0xb0, Table = 0x100, Request = 0x320, Rows = 40 };
 
 unsigned  mMode;
@@ -62,6 +65,41 @@ void LogDomain (const Domain &domain)
   }
   registers.release ();
 }
+// 在 bytes 大小的内存里按打乱的顺序逐个读取，每次的地址来自上一次读到的内容。返回平均每次多少皮秒
+uint64_t Latency (size_t bytes)
+{
+  const uint32_t  lines = static_cast<uint32_t>(bytes / 64), step = 40503;  // 步长和行数互质，正好走遍每一行
+  auto  *memory = static_cast<uint32_t *>(IOMallocAligned (bytes, 16384));
+  if (memory == nullptr) { return 0; }
+  for (uint32_t i = 0; i < lines; i++) { memory[i * 16] = static_cast<uint32_t>((static_cast<uint64_t>(i) + step) % lines) * 16; }
+  uint32_t  at = 0;
+  for (uint32_t i = 0; i < lines; i++) { at = memory[at]; }
+  const uint32_t  reads = 100000;
+  uint64_t  start = __builtin_arm_rsr64 ("CNTVCT_EL0");
+  for (uint32_t i = 0; i < reads; i++) { at = memory[at]; }
+  __asm__ volatile ("isb" : : "r" (at));
+  uint64_t  ticks = __builtin_arm_rsr64 ("CNTVCT_EL0") - start;
+  IOFreeAligned (memory, bytes);
+  return ticks * 1000000000ull / (__builtin_arm_rsr64 ("CNTFRQ_EL0") / 1000) / reads;
+}
+
+void RaiseCache ()
+{
+  Registers  registers;
+  if (!registers.adopt (mapPhysical (mCacheAddress, 0x1000, 0))) { IOLog ("Gts7lCpuFrequency: cannot map the cache clock\n"); return; }
+  unsigned  last = 0;
+  while ((last + 1 < Rows) && (Megahertz (registers.read (Table + 4 * (last + 1))) > Megahertz (registers.read (Table + 4 * last)))) { last++; }
+  const uint32_t  enable = registers.read (0), before = registers.read (State), request = registers.read (Request);
+  const uint64_t  cache = Latency (1 << 20), memory = Latency (32 << 20);
+  if ((enable & 1) != 0 && last != 0) { registers.write (Request, last); }
+  IODelay (500);
+  const uint64_t  fastCache = Latency (1 << 20), fastMemory = Latency (32 << 20);
+  IOLog ("Gts7lCpuFrequency: cache enable %x, state %x = %u MHz, request %u, %u rows %u to %u MHz\n", enable, before, (before & 0xff) * 192 / 10, request, last + 1,
+         Megahertz (registers.read (Table)), Megahertz (registers.read (Table + 4 * last)));
+  IOLog ("Gts7lCpuFrequency: cache now %u MHz; 1 MiB: %llu -> %llu ps per read, 32 MiB: %llu -> %llu ps\n", (registers.read (State) & 0xff) * 192 / 10, cache, fastCache,
+         memory, fastMemory);
+  registers.release ();
+}
 }  // namespace
 
 extern "C" void gts7l_cpufreq_start (void)
@@ -71,6 +109,7 @@ extern "C" void gts7l_cpufreq_start (void)
   int  cpu = cpu_number ();
   IOLog ("Gts7lCpuFrequency: cpu %d runs at %u MHz\n", cpu, (cpu >= 0) && (cpu < 8) ? mMeasured[cpu] : 0);
   for (const Domain &domain : mDomains) { LogDomain (domain); }
+  if (mMode >= 3) { RaiseCache (); }
 }
 
 // 每个域都比最高一档低 rows 档，不低于表里的第二行。返回最多能降几档

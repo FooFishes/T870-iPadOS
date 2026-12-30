@@ -115,6 +115,24 @@ bool openBuses() {
   return true;
 }
 
+// 处理器到内存的几段总线。别的系统随处理器频率调整这几票，这里处理器一直是最高频，用 Linux 为最高频配的带宽。
+// 和 PCIe 的投票用同一个硬件，所以放在这里
+void openProcessorBuses() {
+  uint32_t wanted = 0;
+  if (!PE_parse_boot_argn("gts7l-memory-bus", &wanted, sizeof(wanted)) || !wanted) return;
+  constexpr uint32_t bandwidth = 8368000, everyVote = 1u << 30 | 1u << 29, ourPriority = 1u << 3;
+  constexpr Bus path[] = {{"SH4", 32}, {"SH0", 16}, {"MC0", 4}, {"ACV", 0}};
+  for (const Bus &bus : path) {
+    struct command_entry entry;
+    if (!rpmh.find(bus.name, &entry)) { LOG("%s is not in the command database", bus.name); continue; }
+    uint32_t before = 0;
+    rpmh.read(entry.address, &before);
+    const uint32_t vote = bus.bytes ? bus_vote(&entry, bus.bytes, 0, bandwidth) : everyVote | ourPriority;
+    const RpmhCommand command = {entry.address, vote};
+    LOG("memory bus %s at %05x: %08x, vote %08x %s", bus.name, entry.address, before, vote, vote && rpmh.write(&command, 1) ? "accepted" : "FAILED");
+  }
+}
+
 // 等寄存器里的几位变成想要的值，最多 20 毫秒
 bool settles(const Registers &window, unsigned offset, uint32_t mask, uint32_t wanted, const char *what) {
   for (int i = 0; i < 2000; i++) {
@@ -208,6 +226,7 @@ bool bringUp(unsigned steps) {
   if (!isThisChip()) { LOG("not an SM8250"); return false; }
   LOG("step 1: state");
   if (!rpmh.start() || !clocks.adopt(mapPhysical(clocksBase, 0xa0000, 0))) { LOG("cannot map the registers"); return false; }
+  openProcessorBuses();
   logState();
   constexpr Pin pins[] = {reset, clockRequest, wake, radioEnable};
   for (const Pin &pin : pins) logPin(pin);
