@@ -38,10 +38,31 @@ static const CMBaseClass base = {.version = 1, .storage = sizeof(struct device),
 static const FigCaptureDeviceClass class = {.version = 2, .request = control, .relinquish = control};
 static const CMBaseVTable table = {NULL, &base, &class};
 
+// CMCapture 遇到不一致的地方会抛出异常，整个 mediaserverd 随之结束，而崩溃报告里没有原因的文字。所以抛出时先记下来
+typedef void *(*exception_filter)(void *exception);
+exception_filter objc_setExceptionPreprocessor(exception_filter);
+void *sel_registerName(const char *);
+void objc_msgSend(void);
+static exception_filter next_filter;
+static void *report(void *exception) {
+  char text[400];
+  text_of(((CFTypeRef (*)(void *, void *))objc_msgSend)(exception, sel_registerName("reason")), text, sizeof(text));
+  link_log("exception: %s", text);
+  return next_filter ? next_filter(exception) : exception;
+}
+static void watch_exceptions(void) {                    // 只装一次，否则会把自己当成下一个
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  static bool watching;
+  pthread_mutex_lock(&lock);
+  if (!watching) { watching = true; next_filter = objc_setExceptionPreprocessor(report); }
+  pthread_mutex_unlock(&lock);
+}
+
 __attribute__((visibility("default"))) OSStatus H13ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFTypeRef options, CMBaseObjectRef *out) {
   if (!out) return kCMBaseObjectError_ParamErr;
   *out = NULL;
   if (!link_open()) return kCMBaseObjectError_ValueNotAvailable;
+  watch_exceptions();
   char text[200];
   text_of(options, text, sizeof(text));
   const struct camera_info *info = link_info();
