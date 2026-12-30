@@ -189,6 +189,9 @@ struct Waiting {
 static const int     mWaitingCount = 512;
 static char          mNames[128];
 static Waiting       *mWaiting;       // 只在持有 mWaitingLock 时读写。持有期间只比较和复制，不访问用户内存
+// 与 mWaiting[i].Thread 相同，单独放在一起，找一圈只读 4 KiB。改写要持有锁。
+// 不拿锁也可以找自己：一个线程的编号只有它自己会写进来，别的线程只会在它结束以后去掉
+static uint64_t      mThreads[mWaitingCount];
 static uint64_t      mDropped;        // 没有位置的调用数，同一把锁
 static IOSimpleLock  *mWaitingLock;
 
@@ -206,23 +209,26 @@ static bool isWatched (const char *name)
   return false;
 }
 
-// 返回线程的记录。没有时，wanted 为真就返回一个空位，满了返回 nullptr。
+// 返回线程的记录是第几条。没有时，wanted 为真就返回一个空位，没有空位返回 -1。
 // 线程编号是连续的，从编号对应的位置找起，多半第一次就找到；中间会有让出的空位，所以要找完一圈才能说没有
-static Waiting *findWaiting (uint64_t thread, bool wanted)
+static int findWaiting (uint64_t thread, bool wanted)
 {
-  Waiting  *empty = nullptr;
+  int  empty = -1;
   for (int i = 0; i < mWaitingCount; i++) {
-    Waiting  *w = &mWaiting[(thread + i) % mWaitingCount];
-    if (w->Thread == thread) { return w; }
-    if ((w->Thread == 0) && (empty == nullptr)) { empty = w; }
+    const int       at = (int)((thread + i) % mWaitingCount);
+    const uint64_t  here = __atomic_load_n (&mThreads[at], __ATOMIC_RELAXED);
+    if (here == thread) { return at; }
+    if ((here == 0) && (empty < 0)) { empty = at; }
   }
-  return wanted ? empty : nullptr;
+  return wanted ? empty : -1;
 }
 
 static void forgetWaiting (uint64_t thread)
 {
+  if (findWaiting (thread, false) < 0) { return; }
   IOSimpleLockLock (mWaitingLock);
-  if (Waiting *w = findWaiting (thread, false)) { w->Thread = 0; }
+  const int  at = findWaiting (thread, false);
+  if (at >= 0) { mWaiting[at].Thread = 0; __atomic_store_n (&mThreads[at], 0, __ATOMIC_RELAXED); }
   IOSimpleLockUnlock (mWaitingLock);
 }
 
@@ -242,16 +248,19 @@ extern "C" void gts7l_stuck_enter (int code, const uint64_t *arguments, const ui
   now.Count = UserFrames (caller, now.Frames);
   now.Since = mach_absolute_time ();
   IOSimpleLockLock (mWaitingLock);
-  if (Waiting *w = findWaiting (now.Thread, true)) { *w = now; } else { mDropped++; }
+  const int  at = findWaiting (now.Thread, true);
+  if (at >= 0) { mWaiting[at] = now; __atomic_store_n (&mThreads[at], now.Thread, __ATOMIC_RELAXED); } else { mDropped++; }
   IOSimpleLockUnlock (mWaitingLock);
 }
 
 extern "C" void gts7l_stuck_exit (void)
 {
   if (mWaiting == nullptr) { return; }
-  const uint64_t  thread = thread_tid (current_thread ());
+  // 所有程序的每次系统调用返回都经过这里，绝大多数线程没有记录，不去争锁
+  const int  at = findWaiting (thread_tid (current_thread ()), false);
+  if (at < 0) { return; }
   IOSimpleLockLock (mWaitingLock);
-  if (Waiting *w = findWaiting (thread, false)) { w->Inside = false; }
+  mWaiting[at].Inside = false;
   IOSimpleLockUnlock (mWaitingLock);
 }
 
