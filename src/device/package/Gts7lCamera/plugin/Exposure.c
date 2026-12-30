@@ -1,6 +1,7 @@
 #include "Exposure.h"
 
-enum { TARGET = EXPOSURE_TARGET, TOLERANCE = 20, LATENCY = 3 };   // 目标；允许的偏差；生效延迟
+enum { TARGET = EXPOSURE_TARGET, TOLERANCE = 20, LATENCY = 3,   // 目标；允许的偏差；生效延迟
+       DARK = 12, DIGITAL = 1024 };                                      // 低于 DARK 时颜色的统计都是噪声；数字增益最多 4 倍，再大只会看到噪点
 
 static uint32_t limit(uint64_t v, uint32_t low, uint32_t high) { return v < low ? low : v > high ? high : (uint32_t)v; }
 
@@ -11,15 +12,27 @@ static uint32_t toward(uint32_t now, uint64_t wanted) {
 }
 
 void exposure_setup(struct exposure *e, const struct camera_stream *s) {
-  *e = (struct exposure){*s, 0, 32, {256, 256, 256}, 0, 0};
+  // 传感器对绿色最敏感，红蓝一般要乘 1.5 倍左右。暗处算不出白平衡，就停在这个估计值上。合成画面（sensor 为 0）本来就是平衡的
+  const uint32_t guess = s->sensor ? 400 : 256;
+  *e = (struct exposure){.limits = *s, .gain = 32, .longest = s->exposure_max, .digital = 256, .balance = {guess, 256, guess}};
   e->lines = limit(s->exposure_max / 4, s->exposure_min, s->exposure_max);
+}
+
+void exposure_slowest(struct exposure *e, uint32_t rate) {
+  const struct camera_stream *s = &e->limits;
+  const uint32_t margin = s->frame_lines > s->exposure_max ? s->frame_lines - s->exposure_max : 0;
+  e->longest = rate && rate < 30 ? s->frame_lines * 30 / (rate < 15 ? 15 : rate) - margin : s->exposure_max;
+}
+
+struct develop_gains exposure_gains(const struct exposure *e) {
+  return (struct develop_gains){e->balance.red * e->digital / 256, e->balance.green * e->digital / 256, e->balance.blue * e->digital / 256};
 }
 
 int exposure_update(struct exposure *e, const struct develop_stats *stats) {
   if (e->wait) { e->wait--; return 0; }
 
   // 白平衡：假定画面平均是灰的，每次只走八分之一，避免颜色跳动。太暗或大片过曝时统计不可信
-  if (stats->luma > 24 && stats->bright < 200 && stats->red && stats->blue) {
+  if (stats->luma * 256 / e->digital > DARK && stats->bright < 200 && stats->red && stats->blue) {
     const uint64_t red = (uint64_t)e->balance.red * stats->green / stats->red, blue = (uint64_t)e->balance.blue * stats->green / stats->blue;
     e->balance.red = toward(e->balance.red, red);
     e->balance.blue = toward(e->balance.blue, blue);
@@ -28,13 +41,17 @@ int exposure_update(struct exposure *e, const struct develop_stats *stats) {
   // 大片过曝时，平均值已经不反映真实亮度，直接减半
   const uint32_t luma = stats->bright > 400 && stats->luma > 2 * TARGET ? 2 * TARGET : stats->luma ? stats->luma : 1;
   if (luma + TOLERANCE > TARGET && luma < TARGET + TOLERANCE) { e->settled++; return 0; }
-  // 曝光总量 = 行数 × 增益。先用行数，不够再加增益，因为增益会放大噪声。每次最多变 4 倍，走全程会来回摆，所以只走四分之三
-  const uint64_t total = (uint64_t)e->lines * e->gain;
+  // 曝光总量 = 行数 × 增益 × 数字增益。每次最多变 4 倍，走全程会来回摆，所以只走四分之三
+  const uint64_t total = (uint64_t)e->lines * e->gain * e->digital;
   uint64_t wanted = total * TARGET / luma;
   wanted = wanted > 4 * total ? 4 * total : wanted < total / 4 ? total / 4 : wanted;
   wanted = (total + 3 * wanted + 2) / 4;
-  const uint32_t lines = limit(wanted / 32, e->limits.exposure_min, e->limits.exposure_max);
-  const uint32_t gain = limit((wanted + lines / 2) / lines, 32, e->limits.gain_max);
+  // 先用行数，不够再加增益，因为增益会放大噪声；然后才降低帧率，最后用数字增益
+  const uint64_t analog = wanted / 256;
+  uint32_t lines = limit(analog / 32, e->limits.exposure_min, e->limits.exposure_max);
+  const uint32_t gain = limit((analog + lines / 2) / lines, 32, e->limits.gain_max);
+  if (gain == e->limits.gain_max) lines = limit(analog / gain, lines, e->longest > lines ? e->longest : lines);
+  e->digital = lines == e->longest && gain == e->limits.gain_max ? limit(wanted / ((uint64_t)lines * gain), 256, DIGITAL) : 256;
   if (lines == e->lines && gain == e->gain) { e->settled++; return 0; }
   e->lines = lines;
   e->gain = gain;

@@ -36,15 +36,18 @@ bool identify(const sensor &s) {
 }
 
 // 几个值要在同一帧生效，所以放在一组里。中间出错也要结束这一组，否则传感器不再接受新的值
+// 曝光比一帧还长时，一帧的总行数跟着增加，帧率随之降低
+uint32_t frameLines(const sensor &s, uint32_t lines) { return max(static_cast<uint32_t>(s.frame_lines_30), lines + s.margin); }
 bool setExposure(const sensor &s, uint32_t lines, uint32_t gain) {
-  const bool written = sensor_write_register(s, SENSOR_HOLD, 1, 1) && sensor_write_register(s, SENSOR_EXPOSURE, static_cast<uint16_t>(lines), 2) &&
+  const bool written = sensor_write_register(s, SENSOR_HOLD, 1, 1) && sensor_write_register(s, SENSOR_FRAME_LINES, static_cast<uint16_t>(frameLines(s, lines)), 2) &&
+                       sensor_write_register(s, SENSOR_EXPOSURE, static_cast<uint16_t>(lines), 2) &&
                        sensor_write_register(s, SENSOR_GAIN, static_cast<uint16_t>(gain), 2);
   return sensor_write_register(s, SENSOR_HOLD, 0, 1) && written;
 }
 
 bool configure(const sensor &s, unsigned pattern) {
   return sensor_write_table(s, s.setup, s.setup_count) && sensor_write_table(s, s.mode, s.mode_count) &&
-         sensor_write_register(s, SENSOR_FRAME_LINES, s.frame_lines_30, 2) && sensor_write_register(s, SENSOR_TEST_PATTERN, static_cast<uint16_t>(pattern), 2) &&
+         sensor_write_register(s, SENSOR_TEST_PATTERN, static_cast<uint16_t>(pattern), 2) &&
          setExposure(s, wantedLines, wantedGain);
 }
 
@@ -95,8 +98,7 @@ void receive(void *, wait_result_t) {
   uint32_t lines = wantedLines, gain = wantedGain, count = 0, restarts = 0;
   for (auto &h : history) h = {lines, gain};
   const uint64_t readout = static_cast<uint64_t>(s.line_ns) * s.height;
-  uint64_t period, last = mach_absolute_time(), readoutTicks, second;
-  nanoseconds_to_absolutetime(static_cast<uint64_t>(s.line_ns) * s.frame_lines_30, &period);
+  uint64_t last = mach_absolute_time(), readoutTicks, second;
   nanoseconds_to_absolutetime(readout, &readoutTicks);
   nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
   IOLockLock(lock);
@@ -105,11 +107,15 @@ void receive(void *, wait_result_t) {
     clock_interval_to_deadline(1, kMillisecondScale, &wake);
     IOLockSleepDeadline(lock, &running, wake, THREAD_UNINT);
     if (!running) break;
-    const uint32_t newLines = exposure_limit(wantedLines, s.frame_lines_30, s.margin), newGain = max(32u, min(wantedGain, static_cast<uint32_t>(s.gain_max)));
+    const uint32_t newLines = exposure_limit(wantedLines, min(2u * s.frame_lines_30, 0xffffu), s.margin), newGain = max(32u, min(wantedGain, static_cast<uint32_t>(s.gain_max)));
     IOLockUnlock(lock);
     const uint64_t now = mach_absolute_time();
     const bool done = receiver_frame_done();
     if (!done && now - last > second) { receiver_log("no frame for a second"); last = now; }
+    uint32_t longest = frameLines(s, lines);                               // 刚写入的曝光何时生效不确定，按最近几帧里最长的算
+    for (const auto &h : history) longest = max(longest, frameLines(s, h.lines));
+    uint64_t period;
+    nanoseconds_to_absolutetime(static_cast<uint64_t>(s.line_ns) * longest, &period);
     // 晚了一帧以上，就不知道硬件已经用掉了几个地址，重新开始
     if (done && count && now - last > period * 8 / 5 && now - last < second) {
       if (restarts++ < 5) LOG("frame %u came late, restarting the receiver", count);

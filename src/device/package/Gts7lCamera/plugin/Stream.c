@@ -252,15 +252,16 @@ static OSStatus stream_copy(CMBaseObjectRef object, CFStringRef key, CFAllocator
 // ---- 画面 ----
 
 // 系统按这些数字更新界面上的曝光、写照片信息、计算视角。c 是传感器的尺寸，不是转换之后的
-static CFDictionaryRef describe_frame(const struct camera_stream *c, const struct camera_frame *f, const struct develop_gains *g, uint32_t luma, uint32_t index) {
+static CFDictionaryRef describe_frame(const struct camera_stream *c, const struct camera_frame *f, const struct exposure *e, uint32_t luma, uint32_t index) {
+  const struct develop_gains *g = &e->balance;
   CFMutableDictionaryRef d = dictionary();
   CFDictionarySetValue(d, CFSTR("PortType"), port_type(c->position, index));
-  const double gain = f->gain / 32.0, seconds = (double)f->exposure * c->line_ns / 1e9, f_number = c->f_number_x100 / 100.0;
+  const double analog = f->gain / 32.0, gain = analog * e->digital / 256, seconds = (double)f->exposure * c->line_ns / 1e9, f_number = c->f_number_x100 / 100.0;
   if (!luma) luma = 1;
   put(d, CFSTR("ExposureTime"), real(seconds));
-  put(d, CFSTR("AGC"), number((int32_t)(gain * 256)));
+  put(d, CFSTR("AGC"), number((int32_t)(analog * 256)));
   put(d, CFSTR("sensorDGain"), number(256));
-  put(d, CFSTR("ispDGain"), number(256));
+  put(d, CFSTR("ispDGain"), number((int32_t)e->digital));
   put(d, CFSTR("ISOSpeedRating"), number((int32_t)(gain * 50)));
   put(d, CFSTR("Fnumber"), real(f_number));
   put(d, CFSTR("FocalLength"), real(c->focal_um / 1000.0));
@@ -270,7 +271,7 @@ static CFDictionaryRef describe_frame(const struct camera_stream *c, const struc
   if (seconds > 0 && gain > 0) put(d, CFSTR("LuxLevel"), number((int32_t)(250 * f_number * f_number / (seconds * gain * 50) * luma / EXPOSURE_TARGET + 0.5)));
   put(d, CFSTR("AEAverage"), number((int32_t)luma));
   put(d, CFSTR("AETarget"), number(EXPOSURE_TARGET));
-  put(d, CFSTR("CurrentFrameRate"), real(NATIVE_RATE));
+  put(d, CFSTR("CurrentFrameRate"), real(f->exposure > c->exposure_max ? 1 / seconds : NATIVE_RATE));
   put(d, CFSTR("SNR"), real(30));
   put(d, CFSTR("NormalizedSNR"), real(30));
   put(d, CFSTR("AWBRGain"), number((int32_t)g->red * 16));
@@ -390,9 +391,12 @@ static void *run(void *context) {
       struct develop_stats stats = {0};
       const uint64_t began = mach_absolute_time();
       if (f.row_bytes && f.row_bytes <= link_info()->stream[s->index].row_bytes) d->row_bytes = f.row_bytes;
-      develop_nv12(d, raw, e.balance, luma, c.width, chroma, c.width, &stats);
+      develop_nv12(d, raw, exposure_gains(&e), luma, c.width, chroma, c.width, &stats);
       spent += mach_absolute_time() - began;
-      CFDictionaryRef metadata = describe_frame(&sensor, &f, &e.balance, stats.luma, s->index);
+      CFDictionaryRef metadata = describe_frame(&sensor, &f, &e, stats.luma, s->index);
+      pthread_mutex_lock(&s->lock);
+      exposure_slowest(&e, (uint32_t)integer(s->values.current, CFSTR("MinimumFrameRate"), NATIVE_RATE));
+      pthread_mutex_unlock(&s->lock);
       if (exposure_update(&e, &stats)) link_exposure(e.lines, e.gain);
       const CMTime when = CMClockMakeHostTimeFromSystemUnits(f.host_time);
       for (int i = 0; i < STILL; i++) deliver(s, i, &c, &picture, when, metadata);
@@ -404,9 +408,9 @@ static void *run(void *context) {
       CFRelease(metadata);
       if (++frames == 1 || !(frames % 30)) {
         const struct brightness b = measure(luma, c.width, c.height);
-        link_log("frame %u (sequence %u, %u dropped): picture mean %u, %u to %u, %llu us to develop, luma %u, bright %u, exposure %u lines gain %u, balance %u %u, "
+        link_log("frame %u (sequence %u, %u dropped): picture mean %u, %u to %u, %llu us to develop, luma %u, bright %u, exposure %u lines gain %u x %u, balance %u %u, "
                  "sent %u %u %u, failed %u", frames, f.sequence, f.dropped, b.mean, b.least, b.most,
-                 microseconds(spent) / frames, stats.luma, stats.bright, e.lines, e.gain, e.balance.red, e.balance.blue,
+                 microseconds(spent) / frames, stats.luma, stats.bright, e.lines, e.gain, e.digital, e.balance.red, e.balance.blue,
                  s->outputs[0].sent, s->outputs[1].sent, s->outputs[2].sent, s->outputs[0].failed);
       }
     }

@@ -12,7 +12,7 @@ static int failures;
 
 static struct camera_stream stream(uint32_t w, uint32_t h, uint32_t bayer) {
   struct camera_stream s = {.width = w, .height = h, .row_bytes = (w / 4 * 5 + 15) & ~15u, .bayer = bayer, .black_level = 64,
-                            .exposure_min = 4, .exposure_max = 1200, .gain_max = 512};
+                            .frame_lines = 1206, .exposure_min = 4, .exposure_max = 1200, .gain_max = 512};
   s.buffer_bytes = s.row_bytes * h;
   return s;
 }
@@ -128,26 +128,28 @@ static void scaling(void) {
 
 // 传感器的模型：亮度与行数乘增益成正比，场景偏红。看它多少帧收敛、会不会来回摆
 static void exposing(void) {
-  const struct { double scene; const char *name; } scenes[] = {{0.0005, "dark"}, {0.01, "room"}, {1.0, "daylight"}, {30.0, "sun"}};
+  const struct { double scene; const char *name; } scenes[] = {{0.0004, "night"}, {0.0015, "dark"}, {0.003, "dim"}, {0.01, "room"}, {1.0, "daylight"}, {30.0, "sun"}};
   for (size_t n = 0; n < sizeof(scenes) / sizeof(*scenes); n++) {
     const struct camera_stream s = stream(640, 480, 0);
     struct exposure e;
     exposure_setup(&e, &s);
+    exposure_slowest(&e, 15);
     uint32_t history[4][2];
     for (int i = 0; i < 4; i++) { history[i][0] = e.lines; history[i][1] = e.gain; }
     int last = 0;
     struct develop_stats st = {0};
     for (int frame = 0; frame < 200; frame++) {
       const double light = scenes[n].scene * history[2][0] * history[2][1] / 32;   // 设置两帧之后才生效
-      const double r = light * 1.4 * e.balance.red / 256, g = light, b = light * 0.6 * e.balance.blue / 256;
+      const struct develop_gains k = exposure_gains(&e);
+      const double r = light * 1.4 * k.red / 256, g = light * k.green / 256, b = light * 0.6 * k.blue / 256;
       st = (struct develop_stats){(uint32_t)(r > 959 ? 959 : r), (uint32_t)(g > 959 ? 959 : g), (uint32_t)(b > 959 ? 959 : b), 0, g > 959 ? 1000 : 0};
       st.luma = (st.red + 2 * st.green + st.blue) / 4;
       if (exposure_update(&e, &st)) last = frame;
       memmove(history[1], history[0], 3 * sizeof(history[0]));
       history[0][0] = e.lines; history[0][1] = e.gain;
     }
-    const int limited = (e.lines == s.exposure_max && e.gain == s.gain_max) || (e.lines == s.exposure_min && e.gain == 32);
-    printf("%-9s settles after %3d frames: %u lines, gain %u/32, luma %u, balance %u %u\n", scenes[n].name, last, e.lines, e.gain, st.luma, e.balance.red, e.balance.blue);
+    const int limited = (e.lines == e.longest && e.gain == s.gain_max && e.digital == 1024) || (e.lines == s.exposure_min && e.gain == 32);
+    printf("%-9s settles after %3d frames: %u lines, gain %u/32, digital %u/256, luma %u, balance %u %u\n", scenes[n].name, last, e.lines, e.gain, e.digital, st.luma, e.balance.red, e.balance.blue);
     CHECK(last < 120, "%s still moving at frame %d", scenes[n].name, last);
     CHECK(limited || (st.luma > 140 && st.luma < 200), "%s luma %u", scenes[n].name, st.luma);
     if (st.luma > 140 && st.luma < 200) CHECK(abs((int)st.red - (int)st.green) < 12 && abs((int)st.blue - (int)st.green) < 12, "%s balance %u %u %u", scenes[n].name, st.red, st.green, st.blue);
