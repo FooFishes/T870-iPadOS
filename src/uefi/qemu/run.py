@@ -12,6 +12,7 @@ boot 镜像里的固件要用 QEMU_TEST=1 编译。
 import argparse
 import bisect
 import collections
+import importlib.util
 import json
 import os
 import re
@@ -31,11 +32,16 @@ XNU, XNU_SIZE = 0xC0000000, 0x38000000   # 内核窗口的开头，内核和日�
 
 def split(image):
     b = image.read_bytes()
-    kernel, _, ramdisk, _, _, _, _, page = struct.unpack_from("<8I", b, 8)
+    kernel, _, ramdisk, _, _, _, _, page, version = struct.unpack_from("<9I", b, 8)
     blob = b[page : page + kernel]
     d = zlib.decompressobj(31)
     shim = d.decompress(blob)
     start = page + -(-kernel // page) * page
+    if version == 2:   # 双系统镜像（src/dualboot）：设备树单独存放，有多份
+        spec = importlib.util.spec_from_file_location("select_dtb", Path(__file__).resolve().parents[1] / "select-dtb.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return shim, module.select(b), b[start : start + ramdisk]
     return shim, d.unused_data, b[start : start + ramdisk]
 
 
@@ -246,8 +252,10 @@ def main():
     p.add_argument("--state", type=Path, help="以前一次运行留下的 lu0.qcow2：从那时的磁盘状态继续，省去十几分钟的首次开机准备。与 --overlay 一起用")
     p.add_argument("--overlay", action="store_true", help="第一个磁盘的写入放进 lu0.qcow2，不改动原镜像，结束后检查只写过 ipados-data")
     p.add_argument("--profile", action="store_true", help="每半秒记录一次各 CPU 的调用栈，写到 stacks.txt；需要 --kernel")
+    p.add_argument("--slot", type=int, default=0, help="引导器随机选的内核位置：0 到 63，每格 32 KiB")
     p.add_argument("--shots", type=int, default=0, help="每隔这么多秒更新一次 console.log，并保存一张缩小的屏幕画面 shot-<秒>.png（画面没变时不保存）")
     a = p.parse_args()
+    entry = KERNEL + a.slot * 0x8000
     symbols = kernel_symbols(a.kernel) if a.kernel else []
     trap = next(((v, symbols[i + 1][0]) for i, (v, n) in enumerate(symbols) if n == "_handle_debugger_trap"), (0, 0))
     out = a.output.resolve()
@@ -265,7 +273,7 @@ def main():
     (out / "kernel.bin").write_bytes(shim)
     (out / "ramdisk.bin").write_bytes(ramdisk)
     subprocess.run(["clang", "--target=aarch64-none-elf", "-march=armv8.2-a", "-nostdlib", "-fuse-ld=lld", "-Wl,-Ttext=0x40100000", "-Wl,-e,_start",
-                    f"-DKERNEL={KERNEL:#x}", *(["-DUFS"] if a.ufs else []), f"-DDEVICE_TREE={device_tree:#x}", Path(__file__).with_name("abl.S"), "-o", out / "abl.elf"], check=True)
+                    f"-DKERNEL={entry:#x}", *(["-DUFS"] if a.ufs else []), f"-DDEVICE_TREE={device_tree:#x}", Path(__file__).with_name("abl.S"), "-o", out / "abl.elf"], check=True)
     print(f"设备树 {device_tree:#x}，ramdisk {initrd:#x}，{len(ramdisk)} 字节")
 
     state = a.overlay and a.state
@@ -279,7 +287,7 @@ def main():
     qemu = subprocess.Popen(["qemu-system-aarch64", "-M", "virt,gic-version=3,virtualization=on", "-cpu", "cortex-a76,cntfrq=19200000", "-smp", "8", "-m", "9G",
                              "-nic", "none", "-display", "none", "-serial", "none", "-monitor", "none", "-no-reboot", "-no-shutdown", "-qmp", f"unix:{sock},server=on,wait=off",
                              "-d", "int,guest_errors,unimp" if a.seconds <= 300 else "guest_errors", "-D", str(out / "qemu.log"),
-                             *load("kernel.bin", KERNEL), *load("abl.dtb", device_tree), *load("ramdisk.bin", initrd),
+                             *load("kernel.bin", entry), *load("abl.dtb", device_tree), *load("ramdisk.bin", initrd),
                              "-device", f"loader,file={out / 'abl.elf'},cpu-num=0",
                              *(["-device", "ufs,id=ufs0,serial=test,addr=5"] if a.ufs else []),
                              *(x for i, disk in enumerate(a.ufs) for x in ("-drive", f"if=none,id=lu{i}," + (f"file={out / 'lu0.qcow2'},format=qcow2,backing.file.locking=off" if state and i == 0 else
