@@ -28,8 +28,8 @@ extern "C" const uint8_t gts7l_dsp_slpi_start[], gts7l_dsp_slpi_end[], gts7l_dsp
 namespace {
 // 设备树里保留内存的节点名和它的 reg 不一致，以 reg 为准
 const dsp::Facts facts[2] = {
-  {"adsp", 1, 2, 3, 0x8a700000, 0x2c00000, 443, 429, 423, 5, false, gts7l_dsp_adsp_start, gts7l_dsp_adsp_end},
-  {"slpi", 12, 3, 4, 0x89200000, 0x1500000, 481, 430, 424, 9, true, gts7l_dsp_slpi_start, gts7l_dsp_slpi_end},
+  {"adsp", 1, 2, 3, 0x8a700000, 0x2c00000, 423, 606, 5, false, gts7l_dsp_adsp_start, gts7l_dsp_adsp_end},
+  {"slpi", 12, 3, 4, 0x89200000, 0x1500000, 424, 608, 9, true, gts7l_dsp_slpi_start, gts7l_dsp_slpi_end},
 };
 enum class Progress { none, busy, up, failed };
 dsp::Link links[2];

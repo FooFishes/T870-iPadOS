@@ -28,6 +28,7 @@ using namespace dsp;
 namespace {
 constexpr unsigned localHost = 0;
 constexpr uint32_t pipeDescriptor = 478, pipeOut = 479, pipeIn = 480, pipeBytes = 16384;   // 公共内存里的编号（qcom_glink_smem.c）
+constexpr uint32_t errorLog = 611;            // SLPI 固件在初始化的第 1 组里建立，出错时把经过写在里面
 }
 
 // ---- 状态位 ----
@@ -37,14 +38,14 @@ void Link::interrupted(unsigned signal) {
   wakeThread(&linkAwake);
 }
 bool Link::running(uint32_t *state) {
-  if (!stateIn) stateIn = sharedItem(facts->host, facts->stateIn, SMP2P_BYTES, false, nullptr);
+  if (!stateIn) stateIn = sharedItem(facts->host, smp2p_item(facts->host, localHost), SMP2P_HEADER, false, nullptr);
   *state = 0;
   return stateIn && smp2p_read(stateIn, "slave-kernel", state) && *state & SMP2P_READY && !(*state & SMP2P_FATAL);
 }
 bool Link::openStates() {
   uint32_t state;
   if (stateOut) return true;
-  volatile uint32_t *item = sharedItem(facts->host, facts->stateOut, SMP2P_BYTES, true, nullptr);
+  volatile uint32_t *item = sharedItem(facts->host, smp2p_item(localHost, facts->host), SMP2P_BYTES, true, nullptr);
   if (!item) return false;
   // 编号的含义见设备树的 qcom,smp2p-dsps 和 qcom,smp2p-lpass
   smp2p_prepare(item, localHost, facts->host);
@@ -71,8 +72,26 @@ void Link::logCrash() {
   }
   line[n] = 0;
   LOG("%s: crash reason: %s", facts->name, n ? line : "(empty)");
+  // 错误记录是多行文字，只有真的出错时才有内容
+  text = sharedItem(facts->host, errorLog, 4, false, &length);
+  unsigned lines = 0;
+  n = 0;
+  for (uint32_t i = 0; text && i < length && lines < 40; i++) {
+    const char c = static_cast<char>(text[i / 4] >> 8 * (i & 3));
+    if (c >= 32 && c <= 126) line[n++] = c;
+    if (n && (!c || c == '\n' || n == 128)) { line[n] = 0; LOG("%s: error log: %s", facts->name, line); lines++; n = 0; }
+    if (!c) break;
+  }
 }
-// 没有就绪时，看它在公共内存里建了什么，可以知道启动走到了哪里
+void Link::logStates(const char *whose, const volatile uint32_t *block) {
+  if (!block) { LOG("%s: %s state block is missing", facts->name, whose); return; }
+  LOG("%s: %s state block: %08x %08x %08x %08x %08x", facts->name, whose, block[0], block[1], block[2], block[3], block[4]);
+  char name[17];
+  uint32_t value;
+  for (unsigned i = 0; smp2p_entry(block, i, name, &value); i++) LOG("%s: %s state %s = %x", facts->name, whose, name, value);
+}
+// 看它在公共内存里建了什么，可以知道启动走到了哪里。SLPI 固件的顺序：478、480、608、613 在第 0 组，611 在第 1 组；
+// 430（SMP2P）要等我们的那一项，由单独的线程处理，不影响其他各组
 void Link::logItems() {
   char line[200];
   const unsigned hosts[2] = {facts->host, SMEM_GLOBAL};
@@ -86,7 +105,15 @@ void Link::logItems() {
     }
     if (at) LOG("%s: items with %x:%s", facts->name, host, line);
   }
-  if (stateIn) LOG("%s: its state block: %08x %08x %08x %08x %08x", facts->name, stateIn[0], stateIn[1], stateIn[2], stateIn[3], stateIn[4]);
+  logStates("our", stateOut);
+  logStates("its", stateIn);
+  // 睡过说明它启动完了，在等事情做；最后一次的时间接近现在说明它还活着
+  if (const volatile uint32_t *sleep = sharedItem(facts->host, facts->sleep, 32, false, nullptr)) {
+    uint64_t now;
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
+    LOG("%s: slept %u times, last from %llu to %llu, now %llu", facts->name, sleep[1], static_cast<uint64_t>(sleep[3]) << 32 | sleep[2],
+        static_cast<uint64_t>(sleep[5]) << 32 | sleep[4], now);
+  }
 }
 void Link::checkState() {
   uint32_t state = 0;
@@ -100,14 +127,12 @@ void Link::checkState() {
 }
 bool Link::waitReady(unsigned milliseconds) {
   uint32_t state = 0;
-  for (unsigned i = 0; i < milliseconds; i += 10) {
-    if (running(&state)) break;
-    if (state & SMP2P_FATAL) break;
-    if (i == 500) logItems();
-    IOSleep(10);
-  }
+  unsigned waited = 0;
+  for (; waited < milliseconds && !running(&state) && !(state & SMP2P_FATAL); waited += 10) IOSleep(10);
+  LOG("%s: waited %u ms", facts->name, waited);
   checkState();
-  if (!(state & SMP2P_READY) || state & SMP2P_FATAL) { LOG("%s: not ready after %u ms, state %x", facts->name, milliseconds, state); logCrash(); logItems(); return false; }
+  logItems();
+  if (!(state & SMP2P_READY) || state & SMP2P_FATAL) { LOG("%s: not ready after %u ms, state %x", facts->name, milliseconds, state); logCrash(); return false; }
   // 处理器自己提出供电请求之后，我们的就可以撤销
   for (unsigned i = 0; i < 2000 && !(state & SMP2P_HANDOVER); i += 10) { IOSleep(10); running(&state); }
   checkState();

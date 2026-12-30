@@ -40,6 +40,7 @@ struct Link {
   bool running(uint32_t *state);      // 是否已经在运行
   void logCrash();
   void logItems();
+  void logStates(const char *whose, const volatile uint32_t *block);
   bool openGlink();
   DspChannel *open(const char *name, const struct glink_need *need, unsigned groups, DspReceive receive, void *context);
   bool openNetwork();

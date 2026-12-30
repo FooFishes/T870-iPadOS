@@ -10,7 +10,7 @@ struct Facts {
   const char *name;                    // 也是告诉 AOP 的名字
   unsigned pas, host, client;          // 在安全世界、公共内存、中断控制器里的编号
   uint64_t region; uint32_t regionBytes;
-  unsigned stateOut, stateIn, crash;   // 公共内存里的编号：我们的状态、它的状态、它出错时留下的文字
+  unsigned crash, sleep;               // 公共内存里的编号：它出错时留下的文字、它的睡眠统计（Linux 的 qcom_stats.c）
   unsigned node;                       // 在消息网络里的编号
   bool sensorSupply;                   // 传感器的 1.8 V 供电由这颗处理器使用
   const uint8_t *firmware, *firmwareEnd;
