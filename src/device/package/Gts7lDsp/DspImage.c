@@ -31,7 +31,23 @@ int dsp_image_plan(const uint8_t *mdt, size_t bytes, uint32_t region, struct dsp
   out->extent = (uint32_t)(end - lowest);
   for (uint32_t i = 0; i < out->count; i++) {
     out->segments[i].offset -= lowest;
+    if (out->segments[i].offset & 3) return 0;
     if (i && out->segments[i - 1].offset + out->segments[i - 1].room > out->segments[i].offset) return 0;
   }
   return 1;
+}
+
+const uint8_t *dsp_image_file(const uint8_t *archive, size_t bytes, uint32_t number, uint32_t *size) {
+  if (bytes < 4) return NULL;
+  const uint32_t count = dsp_get32(archive);
+  if (count > (bytes - 4) / 12) return NULL;
+  for (uint32_t i = 0; i < count; i++) {
+    const uint8_t *entry = archive + 4 + 12 * i;
+    if (dsp_get32(entry) != number) continue;
+    const uint32_t at = dsp_get32(entry + 4), length = dsp_get32(entry + 8);
+    if (at > bytes || length > bytes - at) return NULL;
+    *size = length;
+    return archive + at;
+  }
+  return NULL;
 }

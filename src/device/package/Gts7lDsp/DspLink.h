@@ -1,0 +1,60 @@
+// 和一颗协处理器的连接：状态位、GLINK 通道、消息网络。两个线程：一个处理收到的命令，一个把消息交给通道的主人，
+// 所以主人的函数可以等待和发送
+#pragma once
+#include <kern/thread.h>
+#include "DspHardware.h"
+#include "Glink.h"
+#include "Qrtr.h"
+#include "RemoteProcessor.h"
+
+namespace dsp { struct Link; }
+struct DspChannel {
+  dsp::Link *link;
+  int number;
+  DspReceive receive;
+  void *context;
+  IOLock *sending;                    // 一条消息可能分几次写，中间不能插入同一通道的另一条
+  bool broken;
+};
+
+namespace dsp {
+struct Link {
+  const Facts *facts;
+  volatile uint32_t *stateOut, *stateIn;
+  uint32_t stateSeen;                 // 协处理器的状态位，变化时写日志
+  bool powerReleased, failed;
+  struct glink *glink;
+  IOLock *lock;                       // 保护 glink 和 queue
+  DspChannel channels[GLINK_CHANNELS];
+  struct Message { Message *next; int channel; uint32_t size; } *first, *last;
+  uint32_t pending;                   // 中断里收到的信号
+  int linkAwake, queueAwake;
+
+  struct qrtr network;
+  IOLock *networkLock;
+  DspChannel *networkChannel;
+  struct Port { uint32_t number; void (*receive)(void *context, const struct qrtr_packet *packet); void *context; } ports[8];
+
+  bool openStates();                  // 建立我们的状态位，启动处理器之前调用
+  bool waitReady(unsigned milliseconds);
+  bool running(uint32_t *state);      // 是否已经在运行
+  void logCrash();
+  bool openGlink();
+  DspChannel *open(const char *name, const struct glink_need *need, unsigned groups, DspReceive receive, void *context);
+  bool openNetwork();
+  // 在消息网络里使用一个端口。receive 在驱动的线程里运行，不能等待
+  bool listen(uint32_t port, void (*receive)(void *context, const struct qrtr_packet *packet), void *context);
+  bool findService(uint32_t service, struct qrtr_service *found);
+  bool sendTo(const struct qrtr_service &service, uint32_t port, const uint8_t *data, size_t bytes);
+
+  void interrupted(unsigned signal);
+private:
+  void checkState();
+  static void runLink(void *self, wait_result_t);
+  static void runQueue(void *self, wait_result_t);
+};
+
+void pauseThread(int *awake, unsigned milliseconds);   // 睡到被叫醒或者时间到
+void wakeThread(int *awake);                           // 中断里也能用
+bool startThread(thread_continue_t body, void *context);
+}  // namespace dsp

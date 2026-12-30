@@ -35,6 +35,7 @@ CONSTANTS = {
     'sheng_sched_note_gpu_client_thread': (0, '调度器对 GPU 程序线程的提示'),
     'native_pmap_user_mappings': (0, '诊断：释放内存时还有没有程序映射着它，0 是没有'),
     'iokit_physical_descriptor_close_notify': (5, 'XNU 补丁 gpupool-device-pager-close，失败时改为等映射释放'),
+    'gts7l_motion_sample': (0, 'Gts7lMotion：接收传感器的读数，这里直接丢掉。有了这个组件以后删掉这一行'),
     'boot_log_export_put': (0xffffffff, '上游启动画面的日志导出，非 0 是没有保存'),
 }
 

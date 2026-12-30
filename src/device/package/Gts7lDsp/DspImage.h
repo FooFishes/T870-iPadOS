@@ -13,8 +13,13 @@ struct dsp_image {
   uint32_t count, extent, relocatable;                        // extent 是告诉安全世界的总长度
   struct dsp_segment segments[DSP_SEGMENTS];                  // 按位置从小到大
 };
-// region 是保留内存的大小。返回 1 表示可以装载
+// region 是保留内存的大小。返回 1 表示可以装载，每个段的位置都是 4 的倍数
 int dsp_image_plan(const uint8_t *mdt, size_t bytes, uint32_t region, struct dsp_image *out);
+
+// scripts/build-gts7l-dsp.py 把一颗处理器的固件合成一个文件：个数，然后每项是编号、位置、长度。.mdt 的编号是 DSP_HEADER。
+// 没有这一项或者表不对时返回 NULL
+enum { DSP_HEADER = 255 };
+const uint8_t *dsp_image_file(const uint8_t *archive, size_t bytes, uint32_t number, uint32_t *size);
 
 #ifdef __cplusplus
 }

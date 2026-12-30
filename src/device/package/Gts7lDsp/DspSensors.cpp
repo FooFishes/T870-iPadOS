@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: MIT
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <kern/clock.h>
+#include "../Common/SmmuBank.h"
+#include "DspSensors.h"
+#include "DspWords.h"
+#include "RemoteCalls.h"
+#include "SensorMessages.h"
+
+#define LOG(format, ...) IOLog("Gts7lDsp: " format "\n", ##__VA_ARGS__)
+
+// 传感器的配置由 scripts/build-gts7l-dsp.py 从平板自己的分区备份里放进来，仓库里没有
+extern "C" const uint8_t gts7l_dsp_files_start[], gts7l_dsp_files_end[];
+
+// 由 Gts7lMotion 提供，见它的 MotionSample.h：种类、三个 float 的二进制内容、测量时的 mach_absolute_time。
+// 没有这个组件时，由 scripts/build-absent-symbols.py 提供一个什么也不做的函数
+extern "C" void gts7l_motion_sample(int kind, const uint32_t value[3], uint64_t time);
+
+namespace dsp {
+namespace {
+// ---- 和传感器处理器共用的内存 ----
+
+// 它经过系统的 SMMU 访问内存，编号 0x541（设备树 qcom,msm_fastrpc_compute_cb10）。告诉它的地址在第 32 位以上带着编号的序号 1
+constexpr uint16_t stream = 0x541;
+constexpr uint64_t windowBus = 0x10000000, streamPart = 1ull << 32;
+constexpr uint32_t callBytes = 0x20000, calls = 4, heapBytes = 4 << 20, windowBytes = calls * callBytes + heapBytes, tableBytes = 0x10000;
+constexpr unsigned firstBank = 20, addressSpaceId = 0x1e;
+IOBufferMemoryDescriptor *windowMemory, *tableMemory;
+uint8_t *window;
+uint32_t heapUsed;
+SmmuBank bank;
+
+bool registerStream() {
+  int tried = 0;
+  for (int entry = static_cast<int>(bank.entries) - 1; entry >= 0 && tried < 6; entry--) {
+    if (bank.smr[entry] & (GPU_SMR_VALID | 0x7fff)) continue;
+    tried++;
+    const bool placed = bank.attach(static_cast<unsigned>(entry), gpu_smr(stream, 0));
+    LOG("SMMU entry %d: stream %x -> bank %u %s", entry, stream, bank.number, placed ? "accepted" : "refused");
+    if (placed) return true;
+  }
+  return false;
+}
+bool openStream(const ArmSmmu4KConfig *config, const ArmSmmu4KResult *tables) {
+  if (!bank.readTable()) return false;
+  LOG("SMMU control %08x, %u entries", bank.smmu.read(0), bank.entries);
+  for (unsigned i = 0; i < bank.entries; i++)
+    if (gpu_smr_overlaps(bank.smr[i], stream, 0)) { LOG("SMMU stream %x is taken by entry %u: %08x %08x", stream, i, bank.smr[i], bank.s2cr[i]); return false; }
+  const bool ready = bank.program(config, tables, firstBank, addressSpaceId);
+  LOG("SMMU bank %u: status %d phase %u", bank.number, bank.status, bank.result.phase);
+  return ready && registerStream();
+}
+bool openWindow() {
+  static ArmSmmu4KConfig config;
+  static ArmSmmu4KResult result;
+  if (window) return true;
+  constexpr auto common = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMapWriteCombineCache);
+  windowMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, common, windowBytes, PAGE_SIZE);
+  tableMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, common | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous), tableBytes, PAGE_SIZE);
+  constexpr size_t most = windowBytes / PAGE_SIZE;
+  auto *ranges = static_cast<ArmSmmu4KRange *>(IOMallocZeroData(most * sizeof(ArmSmmu4KRange)));
+  size_t count = 0;
+  IOByteCount length = 0;
+  const uint64_t tables = tableMemory ? tableMemory->getPhysicalSegment(0, &length, kIOMemoryMapperNone) : 0;
+  bool ok = windowMemory && ranges && tables && length >= tableBytes;
+  // 两边都不用缓存，这样不必关心它和处理器的缓存是否一致
+  for (IOByteCount at = 0; ok && at < windowBytes; at += length) {
+    const uint64_t physical = windowMemory->getPhysicalSegment(at, &length, kIOMemoryMapperNone);
+    if (!physical || !length || count == most) { ok = false; break; }
+    length = min(length, windowBytes - at);
+    ranges[count++] = {windowBus + at, physical, length, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 3};
+  }
+  if (!ok) { LOG("no memory for calls"); return false; }
+  bzero(windowMemory->getBytesNoCopy(), windowBytes);
+  config = {32, 36, tables, windowBytes / 4096};
+  auto *words = static_cast<uint64_t *>(tableMemory->getBytesNoCopy());
+  for (uint32_t i = 0; i < tableBytes / 8; i++) const_cast<volatile uint64_t *>(words)[i] = 0;
+  const ArmSmmu4KStatus status = ArmSmmu4KBuild(&config, ranges, count, words, tableBytes / 4096, &result);
+  barrier();
+  IOFreeData(ranges, most * sizeof(ArmSmmu4KRange));
+  LOG("memory for calls: %u KiB in %zu pieces, tables status %d", windowBytes >> 10, count, status);
+  if (status != ArmSmmu4KSuccess) return false;
+  gts7l_smmu_lock();
+  ok = openStream(&config, &result);
+  gts7l_smmu_unlock();
+  if (ok) window = static_cast<uint8_t *>(windowMemory->getBytesNoCopy());
+  return ok;
+}
+void logFaults() {
+  if (!bank.offset) return;
+  LOG("SMMU bank fault %08x at %llx, reason %08x; global fault %08x at %08x%08x, %08x", bank.fault(), bank.faultAddress(), bank.faultReason(), bank.smmu.read(0x48),
+      bank.smmu.read(0x44), bank.smmu.read(0x40), bank.smmu.read(0x50));
+}
+
+// ---- 调用传感器处理器 ----
+
+constexpr uint32_t ourProcess = 100;             // 任意编号，它用来区分调用者
+constexpr uint32_t busyWait = 10000, forever = 0;
+struct Call { bool used, done; int32_t result; } slots[calls];
+DspChannel *rpc;
+IOLock *slotLock;
+
+void replied(void *, const void *data, size_t size) {
+  uint64_t context;
+  int32_t result;
+  if (!rpc_reply(static_cast<const uint8_t *>(data), size, &context, &result)) return;
+  const uint64_t slot = (context >> 4 & 255) - 1;
+  IOLockLock(slotLock);
+  if (slot < calls && slots[slot].used) { slots[slot].result = result; slots[slot].done = true; IOLockWakeup(slotLock, &slots[slot], false); }
+  else LOG("reply for an unknown call %llx", context);
+  IOLockUnlock(slotLock);
+}
+// 在 domain（它的某个进程）里调用一个函数，等到返回。kernel 表示由系统而不是某个程序发出，只用于连接进程和增加内存
+int32_t invoke(uint32_t domain, bool kernel, uint32_t handle, uint32_t scalars, const rpc_argument *arguments, unsigned milliseconds) {
+  unsigned slot = 0;
+  IOLockLock(slotLock);
+  while (slot < calls && slots[slot].used) slot++;
+  if (slot < calls) slots[slot] = {true, false, 0};
+  IOLockUnlock(slotLock);
+  if (slot == calls) return -1000;
+  uint8_t *memory = window + slot * callBytes, message[RPC_MESSAGE];
+  const uint64_t bus = (windowBus + slot * callBytes) | streamPart;
+  const size_t bytes = rpc_pack(memory, callBytes, bus, scalars, arguments);
+  int32_t result = -1001;
+  bool finished = true;
+  if (bytes) {
+    rpc_message(message, kernel ? 0 : ourProcess, 1 + slot, (slot + 1) << 4 | domain, handle, scalars, rpc_inputs(scalars) + rpc_outputs(scalars) ? bus : 0, bytes);
+    barrier();
+    if (!dsp_send(rpc, message, sizeof message)) result = -1002;
+    else {
+      IOLockLock(slotLock);
+      while (!slots[slot].done) {
+        AbsoluteTime deadline;
+        clock_interval_to_deadline(milliseconds == forever ? 60000 : milliseconds, kMillisecondScale, &deadline);
+        if (IOLockSleepDeadline(slotLock, &slots[slot], deadline, THREAD_UNINT) == THREAD_TIMED_OUT && milliseconds != forever) break;
+      }
+      finished = slots[slot].done;
+      result = finished ? slots[slot].result : -1003;
+      IOLockUnlock(slotLock);
+    }
+  }
+  if (finished && !result) { barrier(); rpc_unpack(memory, scalars, arguments); }
+  // 没有等到回答时，它以后还可能写这块内存，不再使用
+  if (finished) { IOLockLock(slotLock); slots[slot].used = false; IOLockUnlock(slotLock); }
+  else { LOG("call %x of handle %x: no answer", scalars, handle); logFaults(); }
+  return result;
+}
+
+int growHeap(void *, uint64_t bytes, uint64_t *address) {
+  const uint64_t size = (bytes + 0xffff) & ~0xffffull;
+  if (!bytes || size > heapBytes - heapUsed) return 2;
+  uint8_t request[24] = {}, pages[16], answer[8];
+  dsp_put32(request, ourProcess);
+  dsp_put32(request + 4, 0x1000);
+  dsp_put32(request + 16, sizeof pages);
+  dsp_put64(pages, (windowBus + calls * callBytes + heapUsed) | streamPart);
+  dsp_put64(pages + 8, size);
+  heapUsed += static_cast<uint32_t>(size);
+  const rpc_argument arguments[] = {{request, sizeof request}, {pages, sizeof pages}, {answer, sizeof answer}};
+  const int32_t result = invoke(RPC_SENSORS, true, RPC_PROCESS, rpc_scalars(4, 2, 1), arguments, busyWait);
+  *address = result ? 0 : dsp_get64(answer);
+  LOG("sensors: %llu KiB more memory: %d", size >> 10, result);
+  return result;
+}
+
+// ---- 文件服务 ----
+
+dsp_files *files;
+remote_calls remote;
+constexpr uint32_t nestedBytes = 0xc000;          // 一次请求最多带多少内容，见过的最大一次写入约 13 KB
+
+void *resize(void *, void *old, size_t before, size_t after) {
+  void *data = after ? IOMallocData(after) : nullptr;
+  if (data && old) memcpy(data, old, before < after ? before : after);
+  if ((data || !after) && old) IOFreeData(old, before);
+  return data;
+}
+unsigned notes;
+void note(void *, const char *what, const char *name, int result) {
+  // 每次启动会打开很多文件，只写前面一部分，出错的多写一些
+  if (__atomic_fetch_add(&notes, 1, __ATOMIC_RELAXED) < (result ? 600u : 120u)) LOG("sensors: %s %s: %d", what, name, result);
+}
+void print(void *, const char *line) { LOG("sensors say: %s", line); }
+
+void serve(void *, wait_result_t) {
+  auto *request = static_cast<uint8_t *>(IOMallocData(nestedBytes)), *answer = static_cast<uint8_t *>(IOMallocData(nestedBytes));
+  int32_t result = -1, answered = 0;
+  uint32_t context = 0, served = 0, failures = 0;
+  if (!request || !answer) return;
+  for (;;) {
+    uint8_t numbers[16], replies[16];
+    dsp_put32(numbers, context); dsp_put32(numbers + 4, static_cast<uint32_t>(result)); dsp_put32(numbers + 8, static_cast<uint32_t>(answered)); dsp_put32(numbers + 12, nestedBytes);
+    // 交回上一个请求的结果，取下一个。没有请求时一直等
+    const rpc_argument arguments[] = {{numbers, 16}, {answer, static_cast<uint32_t>(answered)}, {replies, 16}, {request, nestedBytes}};
+    const int32_t status = invoke(RPC_SENSORS, false, RPC_LISTENER, rpc_scalars(4, 2, 2), arguments, forever);
+    if (status) {
+      LOG("sensors: next request failed: %d after %u requests", status, served);
+      if (++failures == 3) break;
+      result = status; answered = 0;
+      IOSleep(100);
+      continue;
+    }
+    context = dsp_get32(replies);
+    const uint32_t handle = dsp_get32(replies + 4), scalars = dsp_get32(replies + 8), wanted = dsp_get32(replies + 12);
+    rpc_argument nested[RPC_ARGUMENTS];
+    answered = 0;
+    if (!served++) LOG("sensors: first request: handle %x, call %x", handle, scalars);
+    if (wanted > nestedBytes || (answered = rpc_nested(request, wanted, scalars, nested, answer, nestedBytes)) < 0) {
+      LOG("sensors: request %x of handle %x has %u bytes, refused", scalars, handle, wanted);
+      result = 14; answered = 0;
+      continue;
+    }
+    result = remote_call(&remote, handle, scalars, nested);
+    if (result) answered = 0;
+  }
+  LOG("sensors: the file service stopped");
+}
+}  // namespace
+
+bool startFileServer(Link *link) {
+  if (rpc) return true;
+  static const struct glink_need need[] = {{0x40, 0x40}};            // 设备树的 qcom,intents
+  files = static_cast<dsp_files *>(IOMallocZeroData(sizeof(dsp_files)));
+  slotLock = IOLockAlloc();
+  if (!files || !slotLock) return false;
+  files->resize = resize;
+  files->note = note;
+  const int count = dsp_files_load(files, gts7l_dsp_files_start, static_cast<size_t>(gts7l_dsp_files_end - gts7l_dsp_files_start));
+  LOG("sensors: %d configuration files", count);
+  if (count <= 0) return false;
+  dsp_files_add(files, "/mnt/vendor/persist/sensors/registry/registry", nullptr, 0);
+  remote = {nullptr, files, growHeap, print, note};
+  if (!openWindow()) return false;
+  rpc = link->open("fastrpcglink-apps-dsp", need, 1, replied, nullptr);
+  if (!rpc) return false;
+  // 连接已经在运行的传感器进程
+  uint8_t process[4], words[16], error[REMOTE_ERROR], numbers[8];
+  char name[] = "adsp_default_listener";
+  dsp_put32(process, ourProcess);
+  const rpc_argument attach[] = {{process, 4}};
+  int32_t result = invoke(RPC_SENSORS, true, RPC_PROCESS, rpc_scalars(0, 1, 0), attach, busyWait);
+  LOG("sensors: attached to the sensor process: %d", result);
+  if (result) return false;
+  // 打开 adsp_default_listener 并登记，它才会把请求发过来
+  rpc_argument open[4];
+  remote_open_arguments(open, words, name, error);
+  result = invoke(RPC_SENSORS, false, RPC_CONTROL, rpc_scalars(0, 2, 2), open, busyWait);
+  const uint32_t handle = dsp_get32(words + 8);
+  LOG("sensors: listener opened: %d/%d, handle %x", result, static_cast<int32_t>(dsp_get32(words + 12)), handle);
+  if (result || dsp_get32(words + 12)) return false;
+  result = invoke(RPC_SENSORS, false, handle, rpc_scalars(0, 0, 0), nullptr, busyWait);
+  LOG("sensors: registered: %d", result);
+  if (result) return false;
+  dsp_put32(numbers, handle);
+  dsp_put32(numbers + 4, REMOTE_ERROR);
+  const rpc_argument close[] = {{numbers, 8}, {words, 4}, {error, REMOTE_ERROR}};
+  invoke(RPC_SENSORS, false, RPC_CONTROL, rpc_scalars(1, 1, 2), close, busyWait);
+  result = invoke(RPC_SENSORS, false, RPC_LISTENER, rpc_scalars(3, 0, 0), nullptr, busyWait);
+  LOG("sensors: listener ready: %d", result);
+  return !result && startThread(serve, nullptr);
+}
+
+// ---- 传感器 ----
+
+namespace {
+enum class Stage { looking, asked, streaming, absent };
+struct Sensor {
+  const char *type;
+  int kind;                                    // Gts7lMotion 的种类
+  uint32_t hertz, port;                        // 0 表示有变化时报告
+  Stage stage;
+  sensor_id id;
+  uint32_t samples, errors;
+  struct sensor_sample last;
+  uint64_t lastTicks;
+};
+Sensor sensors[] = {
+  {"accel", 0, 50, 0x4001, Stage::looking, {}, 0, 0, {}, 0}, {"gyro", 1, 50, 0x4002, Stage::looking, {}, 0, 0, {}, 0},
+  {"mag", 2, 25, 0x4003, Stage::looking, {}, 0, 0, {}, 0}, {"ambient_light", 3, 0, 0x4004, Stage::looking, {}, 0, 0, {}, 0},
+};
+Link *sensorLink;
+struct qrtr_service sensorService;
+uint32_t transaction;
+bool told;
+int sensorsAwake;
+
+bool ask(Sensor &s, const sensor_id &id, uint32_t message, const uint8_t *payload, size_t bytes) {
+  uint8_t request[256];
+  const size_t length = sensor_request(request, sizeof request, __atomic_add_fetch(&transaction, 1, __ATOMIC_RELAXED) & 0xffff, &id, message, payload, bytes);
+  return length && sensorLink->sendTo(sensorService, s.port, request, length);
+}
+
+void onEvent(void *context, const sensor_event *event) {
+  Sensor &s = *static_cast<Sensor *>(context);
+  if (event->message == SENSOR_SAMPLE) {
+    struct sensor_sample sample;
+    if (!sensor_sample(event->payload, event->bytes, &sample)) { s.errors++; return; }
+    // 时间是 19.2 MHz 的系统计数器。换成内核的时间；相差太多说明不是同一个计数器，用现在的时间
+    uint64_t counter;
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(counter));
+    const uint64_t age = counter - event->ticks, now = mach_absolute_time();
+    const uint32_t value[3] = {sample.bits[0], sample.count > 1 ? sample.bits[1] : 0, sample.count > 2 ? sample.bits[2] : 0};
+    gts7l_motion_sample(s.kind, value, age < 19200000 ? now - age : now);
+    s.last = sample;
+    s.lastTicks = event->ticks;
+    s.samples++;
+    return;
+  }
+  if (event->id.low == sensor_directory.low && event->message == SENSOR_FOUND) {
+    char type[32];
+    sensor_id ids[SENSOR_FOUND_MOST];
+    const unsigned count = sensor_found(event->payload, event->bytes, type, sizeof type, ids);
+    LOG("sensors: %s: %u found", type, count);
+    if (count && s.stage == Stage::looking) { s.id = ids[0]; s.stage = Stage::asked; wakeThread(&sensorsAwake); }
+    return;
+  }
+  if (event->message == SENSOR_ATTRIBUTES) {
+    struct sensor_attributes a;
+    if (!sensor_attributes(event->payload, event->bytes, &a)) return;
+    LOG("sensors: %s is %s by %s, available %d, stream %d, %u rates up to %d mHz", s.type, a.name, a.vendor, a.available, a.stream, a.rates, a.rates ? sensor_milli(a.rateBits[a.rates - 1]) : 0);
+    return;
+  }
+  if (event->message == SENSOR_ERROR) { s.errors++; LOG("sensors: %s: error %u", s.type, sensor_error(event->payload, event->bytes)); return; }
+  if (event->message != SENSOR_CONFIGURED) LOG("sensors: %s: message %u, %zu bytes", s.type, event->message, event->bytes);
+}
+void onPacket(void *context, const struct qrtr_packet *packet) {
+  Sensor &s = *static_cast<Sensor *>(context);
+  qmi_message m;
+  if (!qmi_read(packet->data, packet->size, &m)) return;
+  if (m.kind == QMI_RESPONSE) { const int result = qmi_result(&m); if (result) LOG("sensors: %s: request refused: %d", s.type, result); return; }
+  if (m.kind != QMI_INDICATION || (m.id != SENSOR_REPORT_SMALL && m.id != SENSOR_REPORT_LARGE)) return;
+  if (sensor_report(m.fields, m.size, onEvent, &s) < 0) s.errors++;
+}
+
+void look(void *verbose, wait_result_t) {
+  // 第一次启动时它要先整理登记表，可能要十几秒
+  for (unsigned i = 0; i < 600 && !sensorLink->findService(SENSOR_SERVICE, &sensorService); i++) IOSleep(100);
+  if (!sensorService.service) {
+    LOG("sensors: service %u did not appear, %u bytes written to the registry", SENSOR_SERVICE, files ? files->written : 0);
+    return;
+  }
+  for (Sensor &s : sensors) sensorLink->listen(s.port, onPacket, &s);
+  uint8_t payload[64];
+  uint32_t shown[4] = {};
+  for (unsigned second = 0;; second++) {
+    for (Sensor &s : sensors) {
+      // 刚启动时传感器还没有就绪，隔几秒再问，一分钟后放弃
+      if (s.stage == Stage::looking && second % 5 == 0) {
+        if (second < 60) { if (!ask(s, sensor_directory, SENSOR_FIND_REQUEST, payload, sensor_find_payload(payload, sizeof payload, s.type))) LOG("sensors: cannot ask for %s", s.type); }
+        else { s.stage = Stage::absent; LOG("sensors: no %s", s.type); }
+      }
+      if (s.stage == Stage::asked) {
+        const bool known = ask(s, s.id, SENSOR_ATTRIBUTES_REQUEST, nullptr, 0);
+        const bool started = s.hertz ? ask(s, s.id, SENSOR_STREAM, payload, sensor_rate_payload(payload, sizeof payload, s.hertz)) : ask(s, s.id, SENSOR_ON_CHANGE, nullptr, 0);
+        LOG("sensors: %s %016llx%016llx: asked %d, started %d", s.type, s.id.high, s.id.low, known, started);
+        s.stage = Stage::streaming;
+      }
+    }
+    if (verbose || !told)
+      for (unsigned i = 0; i < 4; i++) {
+        const Sensor &s = sensors[i];
+        if (s.samples == shown[i]) continue;
+        LOG("sensors: %s %d %d %d /1000, status %u, %u samples (+%u), %u errors, tick %llu", s.type, sensor_milli(s.last.bits[0]), s.last.count > 1 ? sensor_milli(s.last.bits[1]) : 0,
+            s.last.count > 2 ? sensor_milli(s.last.bits[2]) : 0, s.last.status, s.samples, s.samples - shown[i], s.errors, s.lastTicks);
+        shown[i] = s.samples;
+        if (second > 10) told = true;
+      }
+    pauseThread(&sensorsAwake, 1000);
+  }
+}
+}  // namespace
+
+bool startSensors(Link *link, bool verbose) {
+  static int marker;
+  if (sensorLink) return true;
+  sensorLink = link;
+  return startThread(look, verbose ? &marker : nullptr);
+}
+}  // namespace dsp

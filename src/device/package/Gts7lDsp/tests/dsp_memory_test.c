@@ -40,6 +40,11 @@ static void images(void) {
   CHECK(!dsp_image_plan(mdt, bytes, 0x110000, &image));           // 文件比占用的长
   entry(mdt, 3, 1, 0xfffff000, 0x1000, 0xffffffff, 1u << 27);
   CHECK(!dsp_image_plan(mdt, bytes, 0x110000, &image));
+  const uint8_t archive[] = {2, 0, 0, 0, 255, 0, 0, 0, 28, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0, 31, 0, 0, 0, 2, 0, 0, 0, 'm', 'd', 't', 'x', 'y'};
+  uint32_t size;
+  CHECK(!memcmp(dsp_image_file(archive, sizeof archive, DSP_HEADER, &size), "mdt", 3) && size == 3);
+  CHECK(!memcmp(dsp_image_file(archive, sizeof archive, 2, &size), "xy", 2) && size == 2 && !dsp_image_file(archive, sizeof archive, 3, &size));
+  CHECK(!dsp_image_file(archive, sizeof archive - 1, 2, &size) && !dsp_image_file(archive, 0, 2, &size) && !dsp_image_file(archive, 20, 2, &size));
   entry(mdt, 1, 1, 0x88000000, 300, 300, 0);
   CHECK(!dsp_image_plan(mdt, bytes, 0x110000, &image));           // 没有签名
 }
