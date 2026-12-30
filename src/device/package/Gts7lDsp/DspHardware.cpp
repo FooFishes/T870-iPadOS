@@ -106,8 +106,9 @@ void kick(unsigned client, unsigned signal) { if (interruptWindow.base) interrup
 
 static const char *const rails[2] = {"lmx.lvl", "lcx.lvl"};   // 存储器的电压不能低于逻辑电路，所以先升它
 constexpr uint32_t wantedLevel = 384;                         // 设备树要求的最高档
-static const char *const sensorRail = "ldoc8";
-constexpr uint32_t sensorMillivolts = 1800;
+// 传感器的两路供电，SLPI 固件里叫 sensor_vddio 和 sensor_vdd。固件的请求表里这两路都没有“打开”，要由应用处理器打开。
+// 设备树只把第一路接到 qcom,ssc；第二路给光线传感器 VEML3235，电压取设备树的初始值，只在 gts7l-dsp-light=1 时打开
+static const struct { const char *name; uint32_t millivolts; } sensorRails[2] = {{"ldoc8", 1800}, {"ldoc10", 3000}};
 
 static unsigned powerUsers;
 
@@ -130,15 +131,31 @@ static bool levelIndex(const char *name, uint32_t *address, uint32_t *index, uin
 }
 void logPower(const Facts &facts) {
   if (!openPower()) { LOG("power: no access"); return; }
-  uint32_t address, index, level, now = 0, enabled = 0;
+  uint32_t address, index, level;
   // 这两路的当前档位不读：Linux 对它们只写不读，不知道电源管理处理器怎样回应
   for (const char *name : rails)
     if (levelIndex(name, &address, &index, &level)) LOG("power: %s at %05x, wanted index %u for level %u", name, address, index, level);
+  if (facts.sensorSupply) logSensorSupply();
+}
+void logSensorSupply() {
+  for (const auto &rail : sensorRails) {
+    command_entry entry;
+    uint32_t now = 0, enabled = 0;
+    if (!rpmh.find(rail.name, &entry)) { LOG("power: %s is not in the command database", rail.name); continue; }
+    const bool ok = rpmh.read(entry.address, &now) && rpmh.read(entry.address + 4, &enabled);
+    LOG("power: %s at %05x, %u mV, enabled %u (%s)", rail.name, entry.address, now, enabled, ok ? "read" : "read FAILED");
+  }
+}
+static bool openSensorRail(const char *name, uint32_t wanted) {
   command_entry entry;
-  if (!facts.sensorSupply) return;
-  if (!rpmh.find(sensorRail, &entry)) { LOG("power: %s is not in the command database", sensorRail); return; }
-  const bool ok = rpmh.read(entry.address, &now) && rpmh.read(entry.address + 4, &enabled);
-  LOG("power: %s at %05x, %u mV, enabled %u (%s)", sensorRail, entry.address, now, enabled, ok ? "read" : "read FAILED");
+  uint32_t millivolts = 0, enabled = 0;
+  if (!rpmh.find(name, &entry) || !rpmh.read(entry.address, &millivolts) || !rpmh.read(entry.address + 4, &enabled)) { LOG("power: %s cannot be read", name); return false; }
+  // 只在没有打开时才打开；电压已经是别的数值时不改，写进日志
+  if (enabled & 1) { LOG("power: %s is already on at %u mV", name, millivolts); return true; }
+  const RpmhCommand commands[2] = {{entry.address, wanted}, {entry.address + 4, 1}};
+  const bool ok = rpmh.write(commands, 2);
+  LOG("power: %s %u mV %s", name, wanted, ok ? "accepted" : "FAILED");
+  return ok;
 }
 static bool tellAop(const Facts &facts, bool on) {
   if (!aop.base) {
@@ -174,15 +191,10 @@ bool requestPower(const Facts &facts) {
     if (!ok) return false;
   }
   if (!facts.sensorSupply) return true;
-  command_entry entry;
-  uint32_t millivolts = 0, enabled = 0;
-  if (!rpmh.find(sensorRail, &entry) || !rpmh.read(entry.address, &millivolts) || !rpmh.read(entry.address + 4, &enabled)) { LOG("power: %s cannot be read", sensorRail); return false; }
-  // 只在没有打开时才打开；电压已经是别的数值时不改，写进日志
-  if (enabled & 1) { LOG("power: %s is already on at %u mV", sensorRail, millivolts); return true; }
-  const RpmhCommand commands[2] = {{entry.address, sensorMillivolts}, {entry.address + 4, 1}};
-  const bool ok = rpmh.write(commands, 2);
-  LOG("power: %s %u mV %s", sensorRail, sensorMillivolts, ok ? "accepted" : "FAILED");
-  return ok;
+  // 光线传感器没有电也不影响其他传感器，失败时继续
+  uint32_t light = 0;
+  if (PE_parse_boot_argn("gts7l-dsp-light", &light, sizeof light) && light == 1) openSensorRail(sensorRails[1].name, sensorRails[1].millivolts);
+  return openSensorRail(sensorRails[0].name, sensorRails[0].millivolts);
 }
 void releasePower(const Facts &facts) {
   // 两颗处理器共用这两路供电，都接管之后才撤销。传感器的供电一直保留
