@@ -36,6 +36,23 @@ def checksum_ok(block):
     return bytes(block[:8]) == checksum(block)
 
 
+def serial(block):
+    """提交的编号，每次提交都更大。"""
+    return struct.unpack_from('<Q', block, 16)[0]
+
+
+def newest(blocks):
+    """检查点区里最新的一份完好的容器超级块，没有时返回 None。卷有任何改动，都会先写一份编号更大的。"""
+    return max((b for b in blocks if b[32:36] == b'NXSB' and checksum_ok(b)), key=serial, default=None)
+
+
+def checkpoints(first):
+    """检查点区的起始块和块数，取自容器的第 0 块。"""
+    if first[32:36] != b'NXSB' or struct.unpack_from('<I', first, 36)[0] != BLOCK:
+        sys.exit('起始块不是 4 KiB 块的 APFS 容器')
+    return struct.unpack_from('<Q', first, 112)[0], struct.unpack_from('<I', first, 104)[0] & 0x7fffffff
+
+
 class Tree:
     """B 树。resolve 把子节点的编号换成块号，None 表示编号就是块号。"""
 
@@ -88,11 +105,8 @@ class Volume:
     def __init__(self, path, at=0, writable=False):
         self.file, self.at = open(path, 'r+b' if writable else 'rb'), at
         first = self.read(0)
-        if first[32:36] != b'NXSB' or struct.unpack_from('<I', first, 36)[0] != BLOCK:
-            sys.exit('起始块不是 4 KiB 块的 APFS 容器')
-        count, base = struct.unpack_from('<I', first, 104)[0], struct.unpack_from('<Q', first, 112)[0]
-        supers = [b for b in map(self.read, range(base, base + (count & 0x7fffffff))) if b[32:36] == b'NXSB' and checksum_ok(b)]
-        top = max(supers or [first], key=lambda b: struct.unpack_from('<Q', b, 16)[0])
+        base, count = checkpoints(first)
+        self.top = top = newest(map(self.read, range(base, base + count))) or first
         container = self.omap(struct.unpack_from('<Q', top, 160)[0])
         volumes = [oid for oid in struct.unpack_from('<100Q', top, 184) if oid]
         if len(volumes) != 1:
