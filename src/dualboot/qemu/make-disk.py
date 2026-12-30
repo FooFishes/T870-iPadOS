@@ -7,6 +7,7 @@
 import importlib.util
 import struct
 import sys
+import uuid
 from pathlib import Path
 
 source = Path(__file__).resolve().parents[2] / "device/package/Gts7lUfs/tests/qemu/make-disk.py"
@@ -15,7 +16,10 @@ disk = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(disk)
 
 FIRST, LAST = 2048, 6143
-disk.PARTS = [("boot", disk.LINUX, 64, 1087), ("ipados-hashes", disk.LINUX, FIRST, LAST), ("userdata", disk.LINUX, 8192, 16000)]
+APFS, HASHES = uuid.UUID("7C3457EF-0000-11AA-AA11-00306543ECAC"), uuid.UUID("5B0F2D0A-6F0E-4C57-9E0B-6774376C6873")
+# 选择程序要三个分区的类型都对，才使用记录
+disk.PARTS = [("boot", disk.LINUX, 64, 1087), ("ipados-os", APFS, 1088, 1599), ("ipados-systemos", APFS, 1600, 2047),
+              ("ipados-hashes", HASHES, FIRST, LAST), ("userdata", disk.LINUX, 8192, 16000)]
 disk.main()
 choice = {"none": 0, "android": 1, "ipados": 2}[sys.argv[2] if len(sys.argv) > 2 else "none"]
 if choice:

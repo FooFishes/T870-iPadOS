@@ -11,7 +11,9 @@
 static int checks, failures;
 #define CHECK(x) do { checks++; if (!(x)) { failures++; printf("失败 %s:%d  %s\n", __FILE__, __LINE__, #x); } } while (0)
 
-enum { BLOCKS = 512, FIRST = 100, LAST = 400 };
+// ipados-os 有 129 块，校验数据占 2 + 1 块；ipados-systemos 有 128 块，占 1 + 1 块。
+// 再加 64 块日志和 1 块记录，ipados-hashes 至少要 70 块
+enum { BLOCKS = 1024, FIRST = 300, LAST = 700, LEAST = 70 };
 static uint8_t disk[BLOCKS][4096];
 static uint32_t now, registers[0x100], doorbell;
 static int commands, writes, hang_at;     // hang_at：第几条命令起不再答复
@@ -70,16 +72,22 @@ static struct ufs_snapshot snapshot(void) {
                                .hcs = registers[UFS_REG_HCS / 4], .doorbell = 0, .task_doorbell = 0};
 }
 
-static void table(void) {
-  static const char name[] = "ipados-hashes";
-  uint8_t *head = disk[1], *entry = disk[2];
-  memset(disk, 0, sizeof disk);
-  memset(entry, 0x5a, 16);
-  const uint64_t span[2] = {FIRST, LAST};
+static const uint8_t hashes[16] = {0x0a, 0x2d, 0x0f, 0x5b, 0x0e, 0x6f, 0x57, 0x4c, 0x9e, 0x0b, 0x67, 0x74, 0x37, 0x6c, 0x68, 0x73};
+static const uint8_t apfs[16] = {0xef, 0x57, 0x34, 0x7c, 0, 0, 0xaa, 0x11, 0xaa, 0x11, 0, 0x30, 0x65, 0x43, 0xec, 0xac};
+
+static void put_partition(unsigned index, const char *name, const uint8_t *type, uint64_t first, uint64_t last) {
+  uint8_t *entry = disk[2] + 128 * index;
+  const uint64_t span[2] = {first, last};
+  memset(entry, 0, 128);
+  memcpy(entry, type, 16);
   memcpy(entry + 32, span, 16);
-  for (unsigned i = 0; i < sizeof name; i++) entry[56 + 2 * i] = (uint8_t)name[i];
+  for (unsigned i = 0; name[i]; i++) entry[56 + 2 * i] = (uint8_t)name[i];
+}
+
+static void put_header(void) {
+  uint8_t *head = disk[1];
   const uint64_t wide[3] = {1, BLOCKS - 1, 6}, usable = BLOCKS - 6, two = 2;
-  const uint32_t version = 0x10000, size = 92, count = 128, crc = ufs_crc32(entry, 128 * 128);
+  const uint32_t version = 0x10000, size = 92, count = 128, crc = ufs_crc32(disk[2], 128 * 128);
   memcpy(head, "EFI PART", 8);
   memcpy(head + 8, &version, 4); memcpy(head + 12, &size, 4);
   memcpy(head + 24, wide, 24); memcpy(head + 48, &usable, 8); memcpy(head + 72, &two, 8);
@@ -88,44 +96,63 @@ static void table(void) {
   memcpy(head + 16, &own, 4);
 }
 
+enum scene {
+  NORMAL, NO_RECORD, EXTRA_CONTENT, SAVE_HANGS, LOAD_HANGS_1, LOAD_HANGS_2, LOAD_HANGS_3, LOAD_HANGS_4,   // 依次是读容量、分区表头、分区表、记录
+  JUST_ENOUGH, TOO_SMALL, WRONG_TYPE, TWICE, TWICE_OUTSIDE, OVERLAP, NO_OS, WRONG_SYSTEM_TYPE, SCENES
+};
+
+static void table(enum scene n) {
+  static const uint8_t other[16] = {0x5a, 1, 2, 3};
+  memset(disk, 0, sizeof disk);
+  put_partition(0, "userdata", other, n == OVERLAP ? LAST : 800, 900);
+  if (n != NO_OS) put_partition(1, "ipados-os", apfs, 10, 138);
+  put_partition(2, "ipados-systemos", n == WRONG_SYSTEM_TYPE ? other : apfs, 139, 266);
+  put_partition(3, "ipados-hashes", n == WRONG_TYPE ? other : hashes, n == JUST_ENOUGH ? LAST + 1 - LEAST : n == TOO_SMALL ? LAST + 2 - LEAST : FIRST, LAST);
+  if (n == TWICE) put_partition(4, "ipados-hashes", hashes, 920, 1010);
+  if (n == TWICE_OUTSIDE) put_partition(4, "ipados-hashes", hashes, 920, BLOCKS + 10);
+  put_header();
+}
+
 // Storage.c 的状态是静态的，每个场景用一个新进程
-static int scene(int number) {
+static int scene(enum scene n) {
   static uint8_t before[sizeof disk];
-  table();
+  table(n);
   record_write(disk[LAST], LAST, CHOICE_ANDROID);
   registers[UFS_REG_CAP / 4] = 0x0107001f; registers[UFS_REG_VER / 4] = 0x300; registers[UFS_REG_HCE / 4] = 1; registers[UFS_REG_HCS / 4] = 0x0f;
   registers[UFS_REG_UTRLBA / 4] = 0x12345000; registers[UFS_REG_UTRLRSR / 4] = 1; registers[UFS_REG_IE / 4] = 0x33;
   struct ufs_snapshot s = snapshot();
   CHECK(ufs_check_host(&s) == UFS_ADOPT_OK);
-  if (number == 1) memset(disk[LAST], 0, 4096);              // 没有记录
-  if (number == 2) disk[LAST][512] = 1;                      // 头部对，后面有别的内容
-  if (number >= 4) hang_at = number - 3;                     // 4 到 7：读容量、分区表头、分区表、记录
+  if (n == NO_RECORD) memset(disk[LAST], 0, 4096);
+  if (n == EXTRA_CONTENT) disk[LAST][512] = 1;               // 头部对，后面有别的内容
+  const bool late = n == SAVE_HANGS;   // 读取正常，保存途中才出问题
+  if (n >= LOAD_HANGS_1 && n <= LOAD_HANGS_4) hang_at = n - LOAD_HANGS_1 + 1;
   memcpy(before, disk, sizeof disk);
   const enum choice stored = storage_load();
-  if (number >= 1) {
-    CHECK(stored == (number == 3 ? CHOICE_ANDROID : CHOICE_NONE) && storage_stopped() == (number >= 4) && disabled == (number >= 4));
-    if (number == 3) hang_at = commands + 2;                 // 保存途中停止答复：写命令发出去以后
-    CHECK(!storage_save(CHOICE_IPADOS) && storage_stopped() == (number >= 3));
-    CHECK(!writes && !memcmp(before, disk, sizeof disk));
-    if (number >= 3) {                                       // 在这种状态下，iPadOS 的驱动也会拒绝接管
-      s = snapshot();
-      CHECK(ufs_check_host(&s) != UFS_ADOPT_OK);
-      const int sent = commands;
-      CHECK(storage_load() == CHOICE_NONE && !storage_save(CHOICE_ANDROID) && commands == sent);   // 停掉以后不再碰它
-    }
+  if (n == NORMAL || n == JUST_ENOUGH) {   // 读到，改写，只动这一块，寄存器恢复原样
+    CHECK(stored == CHOICE_ANDROID && !storage_stopped());
+    CHECK(storage_save(CHOICE_IPADOS) && writes == 1 && record_read(disk[LAST], LAST) == CHOICE_IPADOS);
+    CHECK(!memcmp(before, disk, LAST * 4096) && !memcmp(before + (LAST + 1) * 4096, disk[LAST + 1], (BLOCKS - LAST - 1) * 4096));
+    CHECK(registers[UFS_REG_UTRLBA / 4] == 0x12345000 && registers[UFS_REG_UTRLRSR / 4] == 1 && registers[UFS_REG_IE / 4] == 0x33 && !disabled);
     return 0;
   }
-  // 正常：读到，改写，只动这一块，寄存器恢复原样
-  CHECK(stored == CHOICE_ANDROID && !storage_stopped());
-  CHECK(storage_save(CHOICE_IPADOS) && writes == 1 && record_read(disk[LAST], LAST) == CHOICE_IPADOS);
-  CHECK(!memcmp(before, disk, LAST * 4096) && !memcmp(before + (LAST + 1) * 4096, disk[LAST + 1], (BLOCKS - LAST - 1) * 4096));
-  CHECK(registers[UFS_REG_UTRLBA / 4] == 0x12345000 && registers[UFS_REG_UTRLRSR / 4] == 1 && registers[UFS_REG_IE / 4] == 0x33 && !disabled);
+  const bool early = hang_at != 0;
+  CHECK(stored == (late ? CHOICE_ANDROID : CHOICE_NONE) && storage_stopped() == early && disabled == early);
+  if (late) hang_at = commands + 2;                          // 写命令发出去以后
+  CHECK(!storage_save(CHOICE_IPADOS) && storage_stopped() == (early || late));
+  CHECK(!writes && !memcmp(before, disk, sizeof disk));
+  if (early || late) {                                       // 在这种状态下，iPadOS 的驱动也会拒绝接管
+    s = snapshot();
+    CHECK(ufs_check_host(&s) != UFS_ADOPT_OK);
+    const int sent = commands;
+    CHECK(storage_load() == CHOICE_NONE && !storage_save(CHOICE_ANDROID) && commands == sent);   // 停掉以后不再碰它
+  } else CHECK(registers[UFS_REG_UTRLBA / 4] == 0x12345000 && registers[UFS_REG_UTRLRSR / 4] == 1 && registers[UFS_REG_IE / 4] == 0x33);
   return 0;
 }
 
 int main(int count, char **arguments) {
-  const int number = count > 1 ? atoi(arguments[1]) : 0;
-  scene(number);
+  if (count < 2) return printf("%d\n", SCENES) < 0;
+  const int number = atoi(arguments[1]);
+  scene((enum scene)number);
   printf("Storage.c 场景 %d：%d 项检查，%d 项失败\n", number, checks, failures);
   return failures != 0;
 }

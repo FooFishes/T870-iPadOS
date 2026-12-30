@@ -14,7 +14,8 @@ gcc -std=gnu11 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recov
   stage_test.c ../stage/Stage.c ../stage/Menu.c ../stage/Record.c ../stage/Copy.c -o "$work/stage"
 "$work/stage"
 gcc "${flags[@]}" -DHOST_TEST -DQEMU_TEST storage_test.c ../stage/Storage.c ../stage/Record.c ../../device/package/Gts7lUfs/UfsCore.c -o "$work/storage"
-for scene in 0 1 2 3 4 5 6 7; do "$work/storage" $scene; done
+scenes=$("$work/storage")
+for ((scene = 0; scene < scenes; scene++)); do "$work/storage" $scene; done
 python3 -B build_test.py
 
 # record.sh 与 Record.c 的格式一致，只动最后一块，不覆盖别的内容

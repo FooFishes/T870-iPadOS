@@ -13,6 +13,7 @@
 #define GCC_UFS 0x00177000
 #define SMMU 0x15000000
 #define TIMEOUT_MS 2000
+#define JOURNAL 64          // 记录前面留给 iPadOS 重启日志的块数
 
 static _Alignas(4096) uint8_t command[UFS_PAGE_SIZE];
 static _Alignas(4096) uint8_t data[4 * 4096];
@@ -107,24 +108,50 @@ static bool read_blocks(uint64_t lba, uint32_t count) {
   return ufs_cmd_read(&c, lba, count, 4096, blocks) && run(&c) == UFS_OK;
 }
 
+// 名称是 name 的分区。类型要对，范围要有效，而且只能有一个；有疑问时返回 -1
+static int find_partition(const struct ufs_gpt *gpt, const char *name, const uint8_t *type, struct ufs_partition *part) {
+  int found = -1;
+  for (uint32_t i = 0; i < gpt->entry_count; i++) {
+    struct ufs_partition p;
+    const int state = ufs_gpt_partition(gpt, data, i, &p);
+    if (!state) continue;
+    unsigned n = 0;
+    while (name[n] && p.name[n] == name[n]) n++;
+    if (p.name[n] != name[n]) continue;
+    bool same = state > 0 && found < 0;
+    for (unsigned k = 0; k < 16; k++) same &= p.type[k] == type[k];
+    if (!same) return -1;
+    *part = p;
+    found = (int)i;
+  }
+  return found;
+}
+
+// 一个系统分区的校验数据占的块数：每块内容 32 字节摘要，再加上这些摘要的目录，见 make-disk.py
+static uint64_t hash_blocks(const struct ufs_partition *part) {
+  const uint64_t leaves = (part->last - part->first + 1 + 127) / 128;
+  return leaves + (leaves + 127) / 128;
+}
+
+// 记录放在 ipados-hashes 的最后一块。分区表里的类型、空间和重叠都要对，否则不知道那一块属于谁，这次不用记忆功能
 static bool find_place(void) {
+  // 分区表里的字节顺序，与 src/partition/plan.py 里的 HASHES 和 APFS 相同
+  static const uint8_t hashes[16] = {0x0a, 0x2d, 0x0f, 0x5b, 0x0e, 0x6f, 0x57, 0x4c, 0x9e, 0x0b, 0x67, 0x74, 0x37, 0x6c, 0x68, 0x73};
+  static const uint8_t apfs[16] = {0xef, 0x57, 0x34, 0x7c, 0, 0, 0xaa, 0x11, 0xaa, 0x11, 0, 0x30, 0x65, 0x43, 0xec, 0xac};
   struct ufs_command c;
   struct ufs_capacity capacity;
   struct ufs_gpt gpt;
-  struct ufs_partition part;
+  struct ufs_partition part, os, system;
   ufs_cmd_read_capacity(&c);
   if (run(&c) != UFS_OK || !ufs_parse_capacity(data, 32, &capacity) || capacity.block_size != 4096) return false;
   blocks = capacity.blocks;
   if (!read_blocks(1, 1) || !ufs_gpt_header(data, 4096, blocks, &gpt) || gpt.table_blocks > sizeof data / 4096) return false;
   if (!read_blocks(gpt.table_lba, gpt.table_blocks) || !ufs_gpt_table_valid(&gpt, data, sizeof data)) return false;
-  for (uint32_t i = 0; i < gpt.entry_count; i++) {
-    if (ufs_gpt_partition(&gpt, data, i, &part) != 1) continue;
-    bool same = true;
-    static const char name[] = "ipados-hashes";
-    for (unsigned k = 0; same && k < sizeof name; k++) same = part.name[k] == name[k];
-    if (same) { place = part.last; return place <= UINT32_MAX; }
-  }
-  return false;
+  const int index = find_partition(&gpt, "ipados-hashes", hashes, &part);
+  if (index < 0 || find_partition(&gpt, "ipados-os", apfs, &os) < 0 || find_partition(&gpt, "ipados-systemos", apfs, &system) < 0) return false;
+  if (part.last - part.first < hash_blocks(&os) + hash_blocks(&system) + JOURNAL || !ufs_gpt_exclusive(&gpt, data, (uint32_t)index, part.last, 1)) return false;
+  place = part.last;
+  return place <= UINT32_MAX;
 }
 
 static void begin(void) {
@@ -148,7 +175,7 @@ enum choice storage_load(void) {
   if (!adopt()) return CHOICE_NONE;
   begin();
   uint32_t choice = 0;
-  if (!find_place()) LOG("storage: no ipados-hashes partition");
+  if (!find_place()) LOG("storage: no usable ipados-hashes partition");
   else if (read_blocks(place, 1)) {
     choice = record_read(data, (uint32_t)place);
     LOG("storage: block %u says %u", (uint32_t)place, choice);
