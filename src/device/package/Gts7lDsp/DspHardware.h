@@ -32,7 +32,7 @@ void kick(unsigned client, unsigned signal);
 
 void logPower(const Facts &facts);                            // 只读
 void logSensorSupply(const char *when);                       // 只读
-bool requestPower(const Facts &facts);
-void releasePower(const Facts &facts);                        // 处理器自己接管供电之后
+bool requestPower(const Facts &facts);                        // 失败时已经撤销
+void releasePower(const Facts &facts);                        // 处理器自己接管供电之后，或者没能启动
 bool startProcessor(const Facts &facts);
 }  // namespace dsp

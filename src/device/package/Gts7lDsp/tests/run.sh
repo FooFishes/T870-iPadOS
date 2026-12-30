@@ -12,7 +12,19 @@ memory() { build memory dsp_memory_test.c ../DspImage.c ../SharedMemory.c ../Smp
 glink() { build glink dsp_glink_test.c ../Glink.c; "$OUT/glink"; }
 message() { build message dsp_message_test.c ../Qrtr.c ../ProcessState.c ../SensorMessages.c ../SensorControl.c; "$OUT/message"; }
 calls() { build calls dsp_calls_test.c ../FastRpc.c ../DspFiles.c ../RemoteCalls.c; "$OUT/calls"; }
-PARTS=(memory glink message calls)
+# 启动顺序：把驱动复制到一个假的源码目录里，内核的头文件换成 start_fakes.h
+start() {
+  local tree=$OUT/tree header
+  mkdir -p "$tree/Gts7lDsp"
+  cp ../Gts7lDsp.cpp ../*.h "$tree/Gts7lDsp/"
+  for header in Common/Registers.h kern/thread.h pexpert/pexpert.h; do
+    mkdir -p "$tree/$(dirname $header)"
+    echo '#include "start_fakes.h"' > "$tree/$header"
+  done
+  g++ -std=gnu++20 -Wall -Wextra -Werror -Wno-missing-field-initializers -O1 -g -fsanitize=thread -pthread -I. -I"$tree" -I"$tree/Gts7lDsp" dsp_start_test.cpp "$tree/Gts7lDsp/Gts7lDsp.cpp" -o "$OUT/start"
+  local which; for which in 0 1 2; do "$OUT/start" $which; done
+}
+PARTS=(memory glink message calls start)
 RESULT=0
 for part in "${PARTS[@]}"; do (set -e; "$part") || { echo "$part: FAILED"; RESULT=1; }; done
 exit $RESULT

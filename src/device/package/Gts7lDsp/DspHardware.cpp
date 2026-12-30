@@ -21,7 +21,7 @@ enum : unsigned { Send = 0x0c, Receive = 0x10, Enable = 0x14, Clear = 0x1c };   
 
 Registers sharedWindow, lockWindow, interruptWindow, aop;
 void (*whenArrived)(unsigned, unsigned);
-IOLock *sharing;
+IOLock *sharing, *powering;                      // powering：两颗处理器共用的供电请求和 powerUsers
 Rpmh rpmh(1);                                    // PCIe 用 0 号请求组，这里用 1 号
 bool powerReady;
 aop_mail mail;
@@ -34,8 +34,9 @@ struct smem shared;
 bool openShared() {
   if (shared.words) return true;
   if (!sharing) sharing = IOLockAlloc();
+  if (!powering) powering = IOLockAlloc();
   LOG("shared memory: reading %llx", sharedBase);
-  if (!sharing || !sharedWindow.adopt(mapPhysical(sharedBase, sharedBytes, 0))) { LOG("cannot map the shared memory"); return false; }
+  if (!sharing || !powering || !sharedWindow.adopt(mapPhysical(sharedBase, sharedBytes, 0))) { LOG("cannot map the shared memory"); return false; }
   struct smem found;
   const int problem = smem_open(&found, const_cast<volatile uint32_t *>(sharedWindow.base), sharedBytes);
   LOG("shared memory: version %u, %u items, partition table %x, check %d", found.version, found.items, found.partitions, problem);
@@ -182,9 +183,7 @@ static bool tellAop(const Facts &facts, bool on) {
   LOG("power controller: %s, result %d", text, problem);
   return !problem;
 }
-bool requestPower(const Facts &facts) {
-  if (!openPower()) return false;
-  powerUsers++;
+static bool requestHeld(const Facts &facts) {
   // 这条消息只让电源管理处理器知道，失败也继续
   tellAop(facts, true);
   for (const char *name : rails) {
@@ -202,7 +201,7 @@ bool requestPower(const Facts &facts) {
   if (light) openSensorRail(sensorRails[1].name, sensorRails[1].millivolts);
   return openSensorRail(sensorRails[0].name, sensorRails[0].millivolts);
 }
-void releasePower(const Facts &facts) {
+static void releaseHeld(const Facts &facts) {
   // 两颗处理器共用这两路供电，都接管之后才撤销。传感器的供电一直保留
   if (!powerUsers || --powerUsers) { LOG("power: %s no longer needs our request, %u left", facts.name, powerUsers); return; }
   for (unsigned i = 2; i-- > 0;) {
@@ -211,6 +210,23 @@ void releasePower(const Facts &facts) {
     const RpmhCommand command = {address, 0};
     LOG("power: %s released for %s, %s", rails[i], facts.name, rpmh.write(&command, 1) ? "accepted" : "FAILED");
   }
+}
+// 一颗正在请求时，另一颗可能刚好接管供电，两边不能交错
+bool requestPower(const Facts &facts) {
+  IOLockLock(powering);
+  bool ok = openPower();
+  if (ok) {
+    powerUsers++;
+    ok = requestHeld(facts);
+    if (!ok) releaseHeld(facts);
+  }
+  IOLockUnlock(powering);
+  return ok;
+}
+void releasePower(const Facts &facts) {
+  IOLockLock(powering);
+  releaseHeld(facts);
+  IOLockUnlock(powering);
 }
 
 // ---- 安全世界 ----

@@ -36,7 +36,8 @@ const dsp::Facts facts[2] = {
 enum class Progress { none, busy, up, failed };
 dsp::Link links[2];
 Progress progress[2];
-IOLock *startLock;                          // 保护 progress；同一时刻只启动一颗
+IOLock *startLock;                          // 保护 progress
+IOLock *sharedStep;                         // 公共内存、中断、供电和装载固件是两颗共用的，一次只让一颗做；等它就绪和连接通道时不持有
 unsigned level;
 
 void arrived(unsigned client, unsigned signal) {
@@ -50,14 +51,9 @@ void serveSensors(void *context, wait_result_t) {
   else if (level >= 8) dsp::startSensors(link);
 }
 
-// 启动一颗处理器，走到 level 为止。返回它的 GLINK 是否可用
-bool bringUp(Processor which) {
-  const auto index = static_cast<unsigned>(which);
-  dsp::Link &link = links[index];
-  const dsp::Facts &f = facts[index];
+// 让处理器开始运行，这一段由 sharedStep 保护。返回是否可以继续
+bool launch(dsp::Link &link, const dsp::Facts &f) {
   uint32_t state;
-  link.facts = &f;
-  link.verbose = level >= 9;
   if (!dsp::openShared()) return false;
   const bool already = link.running(&state);
   LOG("%s: state block %s, state %x, %zu bytes of firmware", f.name, link.stateIn ? "exists" : "is missing", state, static_cast<size_t>(f.firmwareEnd - f.firmware));
@@ -68,10 +64,23 @@ bool bringUp(Processor which) {
   else {
     if (!dsp::requestPower(f)) return false;
     if (level < 3) return false;
-    // 状态位要在启动之前准备好
-    if (!link.openStates() || !dsp::startProcessor(f)) return false;
+    // 状态位要在启动之前准备好。没能启动就不再需要供电；启动以后没有就绪时不撤销，它可能还在运行
+    if (!link.openStates() || !dsp::startProcessor(f)) { dsp::releasePower(f); return false; }
   }
-  if (level < 4) return false;
+  return level >= 4;
+}
+
+// 启动一颗处理器，走到 level 为止。返回它的 GLINK 是否可用
+bool bringUp(Processor which) {
+  const auto index = static_cast<unsigned>(which);
+  dsp::Link &link = links[index];
+  const dsp::Facts &f = facts[index];
+  link.facts = &f;
+  link.verbose = level >= 9;
+  IOLockLock(sharedStep);
+  const bool launched = launch(link, f);
+  IOLockUnlock(sharedStep);
+  if (!launched) return false;
   if (!link.openStates() || !link.waitReady(10000)) return false;
   if (level < 5 || !link.openGlink()) return false;
   if (level < 6) return true;
@@ -80,28 +89,31 @@ bool bringUp(Processor which) {
   return true;
 }
 
+// 各用一个线程，一颗不就绪时不耽误另一颗
+template <Processor which> void bring(void *, wait_result_t) { LOG("%s: %s", facts[static_cast<unsigned>(which)].name, dsp_start(which) ? "is up" : "stopped here"); }
+
 void begin(void *, wait_result_t) {
   uint32_t use = 1;
   if (!isThisChip()) { LOG("not an SM8250"); return; }
   PE_parse_boot_argn("gts7l-dsp-use", &use, sizeof use);
   LOG("level %u, processors %u", level, use);
-  if (use & 1) LOG("slpi: %s", dsp_start(Processor::sensors) ? "is up" : "stopped here");
-  if (use & 2) LOG("adsp: %s", dsp_start(Processor::audio) ? "is up" : "stopped here");
+  if (use & 1 && !dsp::startThread(bring<Processor::sensors>, nullptr)) LOG("slpi: no thread");
+  if (use & 2 && !dsp::startThread(bring<Processor::audio>, nullptr)) LOG("adsp: no thread");
 }
 }  // namespace
 
 bool dsp_start(Processor which) {
   const auto index = static_cast<unsigned>(which);
-  if (index > 1 || !level || !startLock) return false;
+  if (index > 1 || !level || !startLock || !sharedStep) return false;
   IOLockLock(startLock);
-  while (progress[0] == Progress::busy || progress[1] == Progress::busy) IOLockSleep(startLock, progress, THREAD_UNINT);
+  while (progress[index] == Progress::busy) IOLockSleep(startLock, &progress[index], THREAD_UNINT);
   if (progress[index] == Progress::none) {
     progress[index] = Progress::busy;
     IOLockUnlock(startLock);
     const bool ok = isThisChip() && bringUp(which);
     IOLockLock(startLock);
     progress[index] = ok ? Progress::up : Progress::failed;
-    IOLockWakeup(startLock, progress, false);
+    IOLockWakeup(startLock, &progress[index], false);
   }
   const bool up = progress[index] == Progress::up;
   IOLockUnlock(startLock);
@@ -126,5 +138,6 @@ DspChannel *dsp_open(Processor which, const char *name, DspReceive receive, void
 extern "C" void gts7l_dsp_start(void) {
   if (!PE_parse_boot_argn("gts7l-dsp", &level, sizeof level) || !level) return;
   startLock = IOLockAlloc();
-  if (!startLock || !dsp::startThread(begin, nullptr)) LOG("cannot start");
+  sharedStep = IOLockAlloc();
+  if (!startLock || !sharedStep || !dsp::startThread(begin, nullptr)) LOG("cannot start");
 }
