@@ -357,11 +357,10 @@ extern "C" void gts7l_stuck_start (void)
 // 启动参数 gts7l-top=N：每 N 秒报告一次这段时间里占用 CPU 最多的 8 个进程（100% 是一个核心），
 // 写成“用户态+内核态”，后面是缺页次数。进程号 0 是内核自己的线程。
 extern "C" {
-#include <libkern/sysctl.h>
 #include <sys/proc_info.h>
-#include <sys/sysctl.h>
 extern unsigned int  vm_page_free_count, vm_page_active_count, vm_page_inactive_count, vm_page_wire_count, vm_page_speculative_count, vm_page_pageable_external_count;
 extern int           vm_num_swap_files;
+extern uint64_t      vm_swap_get_used_space (void);  // vm.swapusage 在内核线程里读不到，直接问它的来源
 extern int64_t       compressor_bytes_used;
 extern uint64_t      c_segment_input_bytes;
 void fill_taskprocinfo (task_t task, struct proc_taskinfo *info);   // 参数类型在内核里叫 proc_taskinfo_internal，布局相同
@@ -416,12 +415,9 @@ static void ReportUsage (void *, wait_result_t)
     IOLog ("TOP %llu%%:%s\n", sum * 100 / elapsed, text);
     // 单位 MiB。压缩的内存写成“原来的大小/压缩后的大小”；空闲加文件缓存就是还能分给应用的
     auto  mib = [] (uint64_t count) { return static_cast<unsigned>(count * PAGE_SIZE >> 20); };
-    struct xsw_usage  swap = {};
-    size_t            size = sizeof (swap);
-    if (kernel_sysctlbyname ("vm.swapusage", &swap, &size, nullptr, 0) != 0) { IOLog ("vm.swapusage cannot be read, the swap space in use is not known\n"); }
     IOLog ("MEMORY free %u, active %u, inactive %u, speculative %u, wired %u, files %u, compressed %llu/%llu, %d swap files, %llu used\n", mib (vm_page_free_count),
            mib (vm_page_active_count), mib (vm_page_inactive_count), mib (vm_page_speculative_count), mib (vm_page_wire_count),
-           mib (vm_page_pageable_external_count), c_segment_input_bytes >> 20, static_cast<uint64_t>(compressor_bytes_used) >> 20, vm_num_swap_files, swap.xsu_used >> 20);
+           mib (vm_page_pageable_external_count), c_segment_input_bytes >> 20, static_cast<uint64_t>(compressor_bytes_used) >> 20, vm_num_swap_files, vm_swap_get_used_space () >> 20);
   }
 }
 
