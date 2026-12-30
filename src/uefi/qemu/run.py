@@ -269,7 +269,8 @@ def main():
     sock = out / "qmp.sock"
     sock.unlink(missing_ok=True)
     load = lambda f, addr: ["-device", f"loader,file={out / f},addr={addr:#x},force-raw=on"]
-    qemu = subprocess.Popen(["qemu-system-aarch64", "-M", "virt,gic-version=3,virtualization=on", "-cpu", "cortex-a76", "-smp", "8", "-m", "9G",
+    # 计时器的频率要与 SM8250 相同。QEMU 默认 62.5 MHz，系统里的时间会快 3.26 倍，电脑一忙，磁盘命令就超时，数据卷随之停用
+    qemu = subprocess.Popen(["qemu-system-aarch64", "-M", "virt,gic-version=3,virtualization=on", "-cpu", "cortex-a76,cntfrq=19200000", "-smp", "8", "-m", "9G",
                              "-nic", "none", "-display", "none", "-serial", "none", "-monitor", "none", "-no-reboot", "-no-shutdown", "-qmp", f"unix:{sock},server=on,wait=off",
                              "-d", "int,guest_errors,unimp", "-D", str(out / "qemu.log"),
                              *load("kernel.bin", KERNEL), *load("abl.dtb", device_tree), *load("ramdisk.bin", initrd),
