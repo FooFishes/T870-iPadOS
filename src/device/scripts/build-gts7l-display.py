@@ -253,6 +253,17 @@ def redirect_calls(ufs, path, absent, guard):
     return changed
 
 
+# 编译时对组件的副本做的修改：原文、改成什么、说明
+CHANGES = (
+    # 组件按 DPU 9.2 的位置提交换画面、查询是否生效（CTL 0 在 0x15000）。本机是 DPU 6.0，CTL 0 在 0x1000，按原来的地址读会引起总线错误
+    (',kCtlFlush=0x15018,', ',kCtlFlush=0x1018,', ' CTL 寄存器的位置'),
+    # 映射窗口时把画面的内存对象也交给驱动。只有页的地址，驱动没有办法在组件释放以后继续固定住它，见 DisplayMemory.cpp 的 frames
+    ('native_ufs_dpu_map(unsigned slot,const uint64_t *pages,unsigned count)',
+     'native_ufs_dpu_map(unsigned slot,const uint64_t *pages,unsigned count,IOMemoryDescriptor *memory)', '映射窗口的函数'),
+    ('native_ufs_dpu_map(unsigned(pick),directPages,count)', 'native_ufs_dpu_map(unsigned(pick),directPages,count,mapMem)', '映射窗口的地方'),
+)
+
+
 def completes_in_call(text):
     """组件收下 GPU 复制完的一帧时，是不是先通知结果再返回，而且就在这次调用里。Scanout.cpp 的 finishSwap 靠这个顺序判断有没有收下。
     只比较去掉空白以后的原文：组件改了这几句，就要重新看一遍它的顺序。"""
@@ -282,12 +293,13 @@ def main():
 
     original = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
     presenter = original.with_name('NativeGOPPresenter.cpp')
-    # 组件按 DPU 9.2 的位置提交换画面、查询是否生效（CTL 0 在 0x15000）。本机是 DPU 6.0，CTL 0 在 0x1000，按原来的地址读会引起总线错误
     text = original.read_text(encoding='utf-8')
-    expect(text.count(',kCtlFlush=0x15018,') == 1, '显示组件里 CTL 寄存器的位置')
+    for old, new, what in CHANGES:
+        expect(text.count(old) == 1, f'显示组件里{what}')
+        text = text.replace(old, new)
     expect(completes_in_call(presenter.read_text(encoding='utf-8')), 'NativeGOPPresenter.cpp 通知 GPU 复制结果的顺序，见 Scanout.cpp 的 finishSwap')
     component = OUT / original.name
-    component.write_text(text.replace(',kCtlFlush=0x15018,', ',kCtlFlush=0x1018,'), encoding='utf-8')
+    component.write_text(text, encoding='utf-8')
     objects = [compile_object(path) for path in (component, presenter, PACKAGE / 'Gts7lDisplay.cpp', PACKAGE / 'Backlight.cpp',
                                                  PACKAGE / 'Scanout.cpp', PACKAGE / 'DisplayMemory.cpp', PACKAGE / 'ColorMatch.cpp',
                                                  PACKAGE / 'Screenshot.cpp')]
