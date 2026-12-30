@@ -209,21 +209,38 @@ class Wacom {
     return ok;
   }
 
-  // 只有手写笔用这一路。设备树写明固定 3.3 伏、大电流模式
-  bool supply(bool turnOn) {
-    struct command_entry rail;
-    if (!rpmh.start() || !rpmh.find("ldoa13", &rail)) { LOG("supply ldoa13 is not in the command database"); return false; }
-    auto show = [&](const char *when) {
-      uint32_t level = 0, on = 0, mode = 0;
-      const bool ok = rpmh.read(rail.address, &level) && rpmh.read(rail.address + 4, &on) && rpmh.read(rail.address + 8, &mode);
-      LOG("supply ldoa13 at %05x %s: %s, %u mV, on %x, mode %x", rail.address, when, ok ? "read" : "no answer", level, on, mode);
-    };
-    show("now");
-    if (!turnOn) return true;
-    const RpmhCommand commands[] = {{rail.address, 3300}, {rail.address + 8, 7}, {rail.address + 4, 1}};
-    const bool ok = rpmh.write(commands, 3);
-    show(ok ? "after the vote" : "after a vote that was NOT confirmed");
-    return ok;
+  // ---- 供电 ----
+  // 芯片用 ldoa13，电压在设备树里固定为 3300 毫伏。设备树里另一个使用者 st_fts 和它的总线都是关闭的。
+  // 这一路从 1504 毫伏开始，每级 8 毫伏（Linux 的 qcom-rpmh-regulator.c），3300 不在级上，硬件可能进到 3304，所以用低一级的 3296
+  static constexpr uint32_t railLimit = 3300, railLevel = 3296, railMode = 7;   // 7 是大电流模式
+  static_assert((railLevel - 1504) % 8 == 0 && railLevel <= railLimit);
+  struct Rail { bool known; uint32_t address, millivolts; bool on; };
+
+  // 没有被请求过的供电读到的是预设的电压；请求之后最高位为 1（见 Gts7lPcie 的日志）
+  Rail look(const char *name, const char *when) {
+    struct command_entry entry;
+    if (!rpmh.find(name, &entry)) { LOG("supply %s is not in the command database", name); return {}; }
+    uint32_t level = 0, on = 0, mode = 0;
+    const bool ok = rpmh.read(entry.address, &level) && rpmh.read(entry.address + 4, &on) && rpmh.read(entry.address + 8, &mode);
+    LOG("supply %s at %05x %s: %s, %u mV, %s, mode %u, raw %08x %08x", name, entry.address, when, ok ? "read" : "NO ANSWER", level & 0xffff, on & 1 ? "on" : "off", mode & 0xff,
+        level, on);
+    return {ok, entry.address, level & 0xffff, (on & 1) != 0};
+  }
+
+  // 先设电压，确认没有超过上限再打开；打开后再确认一次，超过就关掉
+  bool turnOn() {
+    const Rail before = look("ldoa13", "before");
+    if (!before.known) return false;
+    const RpmhCommand level[] = {{before.address, railLevel}, {before.address + 8, railMode}}, on = {before.address + 4, 1}, off = {before.address + 4, 0};
+    if (!rpmh.write(level, 2)) { LOG("the voltage was not confirmed, not switching on"); return false; }
+    const Rail set = look("ldoa13", "with the voltage set");
+    if (!set.known || set.millivolts > railLimit) { LOG("not switching on"); return false; }
+    const bool confirmed = rpmh.write(&on, 1);
+    const Rail now = look("ldoa13", "switched on");
+    if (confirmed && now.known && now.on && now.millivolts <= railLimit) return true;
+    LOG("supply is wrong, switching it off: %s", rpmh.write(&off, 1) ? "done" : "NOT confirmed");
+    look("ldoa13", "afterwards");
+    return false;
   }
 
 public:
@@ -231,7 +248,9 @@ public:
     logPin(flashPin);
     logPin(storedPin);
     logPin(interruptPin);
-    supply(false);
+    if (!rpmh.start()) { LOG("cannot reach the supply hardware"); return; }
+    look("ldoa13", "now");
+    look("bobc1", "now");                          // ldoa13 的输入。只读，它也给别的器件供电
   }
 
   bool power() {
@@ -243,8 +262,11 @@ public:
     flash.write(0, outputEnabled);
     LOG("flash mode pin was %s, now %u", wasHigh ? "HIGH, the chip may be in flash mode" : "low", high(flash));
     flash.release();
-    if (!supply(true)) return false;
-    IOSleep(200);
+    if (!turnOn()) return false;
+    IOSleep(200);                                  // 芯片启动的时间，与三星的驱动相同
+    // 芯片有电之后引脚可能改变
+    logPin(storedPin);
+    logPin(interruptPin);
     return true;
   }
 
