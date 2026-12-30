@@ -123,7 +123,7 @@ class Gts7lBacklight : public IOService {
 
   static void run(void *self, wait_result_t) { static_cast<Gts7lBacklight *>(self)->work(); }
   void work();
-  void rest(uint64_t most);
+  void rest();
   void changed() { IOLockWakeup(lock, &state, true); }
   void publishLevel(uint32_t level);
   void publishNits();
@@ -203,14 +203,12 @@ bool Gts7lBacklight::startWith(IOService *provider, bool withoutPanel, bool useN
   return true;
 }
 
-// 没有事可做时等下一次请求，most（微秒）不为 0 时最多等这么久。系统的渐变是每秒 60 次的小步，逐条记录太多：
-// 每段变化结束后写一行，停在哪里，用了多久，发了多少条命令
-void Gts7lBacklight::rest(uint64_t most) {
-  if (!phase.open && !most) { IOLockSleep(lock, &state, THREAD_UNINT); return; }
-  const bool settling = phase.open && (!most || most >= quietMs * 1000);
+// 没有事可做时等下一次请求。系统的渐变是每秒 60 次的小步，逐条记录太多：每段变化结束后写一行，停在哪里，用了多久，发了多少条命令
+void Gts7lBacklight::rest() {
+  if (!phase.open) { IOLockSleep(lock, &state, THREAD_UNINT); return; }
   uint64_t deadline;
-  clock_interval_to_deadline(settling ? quietMs * 1000 : static_cast<uint32_t>(most), kMicrosecondScale, &deadline);
-  if (IOLockSleepDeadline(lock, &state, deadline, THREAD_UNINT) != THREAD_TIMED_OUT || !settling) return;
+  clock_interval_to_deadline(quietMs, kMillisecondScale, &deadline);
+  if (IOLockSleepDeadline(lock, &state, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) return;
   phase.open = false;
   LOG("settled: asked %lld%s, level %u%s, was %u, took %llu ms, %llu commands, slowest %llu us, %llu requests so far", inNits ? asked >> 16 : asked,
       inNits ? " nits" : "", state.panel, state.uncertain ? " (NOT accepted)" : "", phase.from, (phase.last - phase.begun) / 1000, phase.sent, phase.slowest,
@@ -224,7 +222,6 @@ void Gts7lBacklight::work() {
   for (;;) {
     uint32_t level;
     uint64_t pause;
-    if (state.expired(microseconds())) LOG("no picture since the brightness request, screen off again");
     const BacklightState::Step step = state.next(microseconds(), &level, &pause);
     if (step == BacklightState::Rest) {
       if (const uint32_t now = state.panel; now != BACKLIGHT_OFF && now != reported && !state.uncertain) {
@@ -234,7 +231,7 @@ void Gts7lBacklight::work() {
         IOLockLock(lock);
         continue;                              // 放开锁的时候可能来了新的请求
       }
-      rest(pause);
+      rest();
       continue;
     }
     if (step == BacklightState::Wait) {
@@ -262,13 +259,13 @@ void Gts7lBacklight::work() {
   }
 }
 
-// 熄屏时关掉背光，亮屏时恢复成系统请求的亮度
+// 熄屏时关掉背光，有画面时恢复成系统请求的亮度
 void Gts7lBacklight::setPower(bool on) {
   IOLockLock(lock);
   const unsigned failed = state.failures;
-  if (state.power(microseconds(), on)) {
+  if (state.power(on)) {
     LOG("screen %s, brightness %u", on ? "on" : "off", state.target);
-    if (on && state.late) LOG("%u requests of an older fade came after the screen went off, the last one %llu us later", state.late, state.latest);
+    if (on && state.early) LOG("%u brightness requests came before the picture, the first one %llu ms before", state.early, (microseconds() - state.earlySince) / 1000);
     if (failed) LOG("trying again after %u failures", failed);
     changed();
   }
@@ -290,8 +287,7 @@ IOReturn Gts7lBacklight::setProperties(OSObject *properties) {
     if (show) LOG("request %llu: brightness %lld%s, fade %llu ms, now %u, %llu sent", requests, inNits ? value >> 16 : value, inNits ? " nits" : "", length / 1000, state.panel,
                   sent);
     asked = value;
-    if (state.request(microseconds(), inNits ? backlight_level_for_nits(value) : backlight_level(value), min(length, longestFade)))
-      LOG("screen on, asked for brightness %u", state.target);
+    state.request(microseconds(), inNits ? backlight_level_for_nits(value) : backlight_level(value), min(length, longestFade));
     changed();
   } else if (show) {
     // 其他属性只是附带的信息，不产生效果
