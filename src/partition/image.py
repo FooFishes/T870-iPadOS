@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """检查系统盘镜像、打包数据卷，由 write-system.sh 在 WSL 里调用。只读系统盘，不接触平板。
 
-  image.py check <系统盘> <分区名…>    核对分区表和这些分区的内容，每个分区输出一行：名称 起始块 块数 摘要
+  image.py check <系统盘> <分区名…>    核对分区表和这些分区的内容，每个分区输出一行：名称 起始块 块数 平板上至少的块数 摘要
   image.py pack <系统盘> <输出目录>    ipados-data 里不为零的块合成 data.bin，位置写在 runs，第 0 块单独放在 head.bin
 
 摘要是把第 0 块当作全 0 算的，因为 write-system.sh 核对完其余部分才写第 0 块。ipados-data 不算摘要，输出 -。
+ipados-hashes 的块数只算校验数据，后面的块在平板上存放重启记录和启动菜单的默认项，不能覆盖。
 任何一处读不满、读错或者内容对不上都返回非 0，这时平板上还什么都没有改。
 """
 import errno
@@ -55,11 +56,12 @@ class Disk:
             sys.exit(f'系统盘里没有 {label}')
         return self.parts[label]
 
-    def steps(self, label):
-        """依次给出分区的内容：(分区里的块号, 数据)。"""
+    def steps(self, label, start=0, end=None):
+        """依次给出分区里第 start 块到第 end 块之前的内容：(分区里的块号, 数据)。"""
         first, blocks = self.part(label)
-        for at in range(0, blocks, STEP):
-            count = min(STEP, blocks - at)
+        end = blocks if end is None else end
+        for at in range(start, end, STEP):
+            count = min(STEP, end - at)
             yield at, self.read(first + at, count)
             # 分区有 100 GiB，读过的不留在文件缓存里
             os.posix_fadvise(self.file.fileno(), (first + at) * BLOCK, count * BLOCK, os.POSIX_FADV_DONTNEED)
@@ -73,25 +75,27 @@ class Disk:
 
 
 def leaves_of(disk):
-    """ipados-hashes 里每个系统分区的逐块摘要。布局见 make-disk.py：依次是目录和摘要，目录是摘要每一块的摘要。"""
-    at, blocks = disk.part('ipados-hashes')
-    end, found = at + blocks, {}
+    """ipados-hashes 里每个系统分区的逐块摘要，和它们一共占的块数。布局见 make-disk.py：依次是目录和摘要，目录是摘要每一块的摘要。"""
+    first, blocks = disk.part('ipados-hashes')
+    at, found = first, {}
     for label in HASHED:
         count = pages(disk.part(label)[1] * 32)
+        if at + pages(count * 32) + count > first + blocks:
+            sys.exit('ipados-hashes 放不下校验数据')
         directory, leaves = disk.read(at, pages(count * 32)), disk.read(at + pages(count * 32), count)
         listed = b''.join(sha(leaves[i:i + BLOCK]) for i in range(0, len(leaves), BLOCK))
         if directory != listed.ljust(len(directory), b'\0'):
             sys.exit(f'ipados-hashes 里 {label} 的校验数据不完整')
         found[label] = leaves
         at += pages(count * 32) + count
-    if at != end:
-        sys.exit('ipados-hashes 的大小不对')
-    return found
+    if any(data != ZEROS[:len(data)] for _, data in disk.steps('ipados-hashes', at - first)):
+        sys.exit('ipados-hashes 的校验数据后面应当全为 0')
+    return found, at - first
 
 
-def digest(disk, label, leaves):
+def digest(disk, label, blocks, leaves):
     whole = hashlib.sha256()
-    for at, data in disk.steps(label):
+    for at, data in disk.steps(label, 0, blocks):
         if leaves is not None:
             view = memoryview(data)
             listed = b''.join(sha(view[i:i + BLOCK]) for i in range(0, len(data), BLOCK))
@@ -103,12 +107,16 @@ def digest(disk, label, leaves):
 
 def check(path, labels):
     disk = Disk(path)
-    leaves = leaves_of(disk) if set(labels) - {'ipados-data'} else {}
+    leaves, used = leaves_of(disk) if set(labels) - {'ipados-data'} else ({}, 0)
     lines = []
     for label in labels:
-        if label != 'ipados-hashes':
+        first, blocks = disk.part(label)
+        room = blocks
+        if label == 'ipados-hashes':
+            blocks, room = used, used + plan.TAIL
+        else:
             disk.container(label)
-        lines.append((label, *disk.part(label), '-' if label == 'ipados-data' else digest(disk, label, leaves.get(label))))
+        lines.append((label, first, blocks, room, '-' if label == 'ipados-data' else digest(disk, label, blocks, leaves.get(label))))
     for line in lines:
         print(*line)
 

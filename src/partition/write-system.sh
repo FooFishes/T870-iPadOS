@@ -49,9 +49,10 @@ T
 
 plan=()
 for name in "${names[@]}"; do
-  read -r _ first blocks want < <(grep "^$name " "$PACK/system.txt") || { echo "系统盘里没有 $name，没有写入"; exit 1; }
-  device=$(target "$name" "$blocks")
-  [[ $device = /dev/block/sda3[6-9] ]] || { echo "$name：平板上的分区不对，没有写入"; exit 1; }
+  read -r _ first blocks room want < <(grep "^$name " "$PACK/system.txt") || { echo "系统盘里没有 $name，没有写入"; exit 1; }
+  # ipados-hashes 只写校验数据，room 里还包括后面要留给重启记录和菜单默认项的块
+  device=$(target "$name" "$room")
+  [[ $device = /dev/block/sda3[6-9] ]] || { echo "$name：平板上的分区不对，或者不到 $room 块，没有写入"; exit 1; }
   [[ " ${plan[*]-} " != *" $device "* ]] || { echo "两个分区名指向同一个设备 $device，没有写入"; exit 1; }
   plan+=("$name $device $first $blocks $want")
 done

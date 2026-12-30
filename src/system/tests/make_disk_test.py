@@ -76,6 +76,8 @@ class MakeDisk(unittest.TestCase):
         self.make()
         found = partitions(self.d / 'disk.img')
         self.assertEqual((found['ipados-os'], found['ipados-systemos']), (self.os, self.system))
+        hashes = found['ipados-hashes']         # 每个系统分区是 1 块目录加 3 块摘要，后面留出 65 块
+        self.assertEqual((len(hashes) // BLOCK, any(hashes[8 * BLOCK:]), any(hashes[7 * BLOCK:8 * BLOCK])), (8 + 65, False, True))
         self.assertEqual(sorted(p.name for p in self.d.iterdir()), ['disk.img', 'root.img', 'root.json'])
 
     def test_output_is_an_input(self):
@@ -102,6 +104,7 @@ class MakeDisk(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             found = partitions(self.d / 'disk.img')
             self.assertEqual((found['ipados-data'], found['ipados-os'], found['ipados-systemos']), (data, self.os, self.system))
+            self.assertEqual((len(found['ipados-hashes']) // BLOCK, any(found['ipados-hashes'][8 * BLOCK:])), (8 + 65, False))
 
     def test_data_must_be_complete(self):
         self.make()

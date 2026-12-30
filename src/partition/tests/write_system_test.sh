@@ -67,7 +67,7 @@ fresh() { # 平板上的分区里都是旧内容，比需要的大一些
     ln -s "../sda$n" "$PAD_ROOT/dev/block/by-name/$name"
     mkdir "$PAD_ROOT/sys/sda$n"; echo $((blocks * 8)) > "$PAD_ROOT/sys/sda$n/size"; echo "PARTNAME=$name" > "$PAD_ROOT/sys/sda$n/uevent"
     n=$((n + 1))
-  done <<< $'ipados-os 300\nipados-systemos 288\nipados-hashes 16\nipados-data 6100'
+  done <<< $'ipados-os 300\nipados-systemos 288\nipados-hashes 80\nipados-data 6100'
   echo "tmpfs /tmp tmpfs rw 0 0" > "$PAD_ROOT/mounts"
   rm -rf "$work/old"; cp -r "$PAD_ROOT/dev" "$work/old"
 }
@@ -85,6 +85,7 @@ written() { # 分区开头与系统盘相同，后面原有的内容不变
   for n in "$@"; do
     label=$(awk -F= '{ print $2 }' "$PAD_ROOT/sys/sda$n/uevent")
     read -r first blocks < <(python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import image; print(*image.Disk(sys.argv[2]).part(sys.argv[3]))' "$here/.." "$SYSTEM" "$label")
+    [ "$n" != 38 ] || blocks=$((blocks - 65))   # 校验数据后面的重启记录和菜单默认项要保留
     cmp -s <(dd if="$SYSTEM" bs=4096 skip="$first" count="$blocks" status=none) <(head -c $((blocks * 4096)) "$PAD_ROOT/dev/block/sda$n") || return 1
     [ "$n" = 39 ] || cmp -s <(tail -c +$((blocks * 4096 + 1)) "$work/old/block/sda$n") <(tail -c +$((blocks * 4096 + 1)) "$PAD_ROOT/dev/block/sda$n") || return 1
   done
@@ -120,7 +121,7 @@ expect "不认识的参数不写入" same 36 37 38 39
 fresh; echo "/dev/block/sda39 /mnt f2fs rw 0 0" >> "$PAD_ROOT/mounts"; sed -i "s#^/dev/block/#$PAD_ROOT/dev/block/#" "$PAD_ROOT/mounts"; run --reset-data
 expect "数据分区挂载着" bad
 expect "数据分区挂载着时系统分区也不写" same 36 37 38 39
-fresh; echo $((7 * 8)) > "$PAD_ROOT/sys/sda38/size"; run
+fresh; echo $((72 * 8)) > "$PAD_ROOT/sys/sda38/size"; run   # 校验数据 8 块，后面要留 65 块
 expect "分区太小" bad
 expect "分区太小时不写入" same 36 37 38 39
 fresh; echo PARTNAME=userdata > "$PAD_ROOT/sys/sda37/uevent"; run

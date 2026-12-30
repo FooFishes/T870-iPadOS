@@ -19,7 +19,9 @@ from pathlib import Path
 BLOCK, SEGMENT = 4096, 512          # F2FS 的段是 512 块，新分区也按它对齐
 APFS = uuid.UUID('7C3457EF-0000-11AA-AA11-00306543ECAC')
 HASHES = uuid.UUID('5B0F2D0A-6F0E-4C57-9E0B-6774376C6873')
-SYSTEM = [('ipados-os', APFS, 1483776), ('ipados-systemos', APFS, 806400), ('ipados-hashes', HASHES, 18033)]
+# ipados-hashes 的校验数据后面要留出的块：64 块重启记录（Gts7lUfs.cpp 的 prepareRecord），最后一块是启动菜单的默认项
+TAIL = 65
+SYSTEM = [('ipados-os', APFS, 1483776), ('ipados-systemos', APFS, 806400), ('ipados-hashes', HASHES, 18033 + TAIL)]
 FIELDS = '<8sIIIIQQQQ16sQIII'
 
 

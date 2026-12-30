@@ -22,6 +22,7 @@ import zlib
 
 BLOCK, ALIGN = 4096, 256
 APFS = uuid.UUID('7C3457EF-0000-11AA-AA11-00306543ECAC')
+TAIL = 65                                  # ipados-hashes 末尾留空：64 块重启记录，1 块启动菜单的默认项
 HASHES = uuid.UUID('5B0F2D0A-6F0E-4C57-9E0B-6774376C6873')  # 本项目自己的类型
 VOLUMES = {'OS': '04769D26-2CA0-4825-B443-E2E5F88300F2', 'SystemOS': '8846FE78-2910-4297-AF97-D59BB6F8FC16'}
 
@@ -150,7 +151,7 @@ def make(image, windows, disk):
                    + hashlib.sha256(directory).digest())
         print(f'{name}: 第 {at} 块起，{blocks} 块')
         at = (at + blocks + ALIGN - 1) // ALIGN * ALIGN
-    blocks = len(tables) // BLOCK
+    blocks = len(tables) // BLOCK + TAIL    # 末尾没有写过，读出来全是 0
     entries += entry(HASHES, 'ipados-hashes', at, blocks)
     disk.seek(at * BLOCK)
     disk.write(tables)

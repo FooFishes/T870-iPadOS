@@ -83,6 +83,8 @@ class Image(unittest.TestCase):
     def test_complete(self):
         lines = [line.split() for line in self.check().splitlines()]
         self.assertEqual([line[0] for line in lines], ['ipados-os', 'ipados-systemos', 'ipados-hashes', 'ipados-data'])
+        # ipados-hashes 只写 8 块校验数据，平板上还要有 65 块放别的
+        self.assertEqual([line[2:4] for line in lines], [['300', '300'], ['280', '280'], ['8', '73'], ['6000', '6000']])
         self.assertEqual(self.pack(), (self.data, [(1, 2), (1000, 2), (2047, 3), (4000, 1), (5999, 1)]))
 
     def test_written_zeros(self):
@@ -141,6 +143,33 @@ class Image(unittest.TestCase):
                 damage()
                 with self.assertRaises(SystemExit):
                     self.check()
+
+    def test_size_of_the_hash_partition(self):
+        """校验数据后面有没有空块、有多少都可以，但必须全为 0，也不能比校验数据小。"""
+        whole, at = self.disk.read_bytes(), self.at('ipados-hashes')
+        last = len(whole) // BLOCK - 1
+
+        def resize(blocks):
+            entries = bytearray(whole[2 * BLOCK:6 * BLOCK])
+            index = next(i for i in range(0, len(entries), 128) if struct.unpack_from('<Q', entries, i + 32)[0] * BLOCK == at)
+            struct.pack_into('<Q', entries, index + 40, at // BLOCK + blocks - 1)
+            self.disk.write_bytes(whole)
+            with open(self.disk, 'r+b') as f:
+                used = b''.join(entries[i:i + 128] for i in range(0, len(entries), 128) if any(entries[i:i + 16]))
+                maker.write_table(f, used, last + 1)
+
+        for blocks in (8, 9, 73, 200):
+            resize(blocks)
+            self.assertEqual(self.check('ipados-hashes').split()[2:4], ['8', '73'], blocks)
+        for blocks in (1, 7):
+            resize(blocks)
+            with self.assertRaises(SystemExit):
+                self.check('ipados-hashes')
+        for block in (8, 72):
+            resize(73)
+            self.damage(at + block * BLOCK + 100)
+            with self.assertRaises(SystemExit):
+                self.check('ipados-hashes')
 
     def test_unknown_partition(self):
         with self.assertRaises(SystemExit):
