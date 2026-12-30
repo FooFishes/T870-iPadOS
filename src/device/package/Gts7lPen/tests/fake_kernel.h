@@ -24,6 +24,8 @@ struct World {
   std::function<bool(uint8_t *, unsigned)> read; // 从芯片读
   std::function<void(const uint8_t *, size_t)> report;
   bool supplyRefuses = false;                    // 供电控制器不确认写入
+  bool publishRefuses;                              // HID 设备建不起来
+  unsigned published;
   std::function<void()> supplied;                // 供电改变以后
   unsigned busStarts = 0;
   void at(uint64_t when, std::function<void()> what) { events.emplace(when, what); }
@@ -120,5 +122,10 @@ struct I2cBus {
 };
 struct gts7l_hid_kind { const char *name; const uint8_t *descriptor; const size_t *descriptorSize; size_t reportSize; };
 struct gts7l_event_hook { void (*mine)(IOService *, void *, IOOptionBits), (*original)(IOService *, void *, IOOptionBits); uintptr_t table[222]; };
-inline IOService *gts7l_hid_publish(const gts7l_hid_kind *, OSDictionary *, gts7l_event_hook *) { static IOService device; return &device; }
+inline IOService *gts7l_hid_publish(const gts7l_hid_kind *, OSDictionary *, gts7l_event_hook *) {
+  static IOService device;
+  if (world.publishRefuses) return nullptr;
+  world.published++;
+  return &device;
+}
 inline void gts7l_hid_send(IOService *, const uint8_t *report, size_t length) { world.report(report, length); }

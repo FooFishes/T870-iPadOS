@@ -172,6 +172,7 @@ void deliver(const struct pen_sample &sample) {
 template <typename Value> void put(OSDictionary *to, const char *key, Value *value) { if (value) to->setObject(key, value); OSSafeReleaseNULL(value); }
 
 bool publishPen() {
+  if (pen) return true;
   OSDictionary *properties = OSDictionary::withCapacity(2);
   if (!properties) return false;
   // backboardd 用这两项换算压力和悬停高度
@@ -406,15 +407,21 @@ public:
   }
 };
 
-// 供电已经关掉。以后每次亮屏重新识别一次，返回它是否又能用了；试够了次数就返回 false，到重启为止不再用它
+// 完整地启动一次。芯片能用以后才让系统看到手写笔；系统收不下时芯片也不必开着
+const char *startAll(Wacom &chip) {
+  const char *failed = chip.start(4);
+  return failed ? failed : publishPen() ? nullptr : "level 4, publishing the pen";
+}
+
+// 供电已经关掉。以后每次亮屏重新识别一次，开机时还有几次补探，返回它是否又能用了；试够了次数就返回 false，到重启为止不再用它
 bool revive(Wacom &chip, struct pen_rescue *rescue) {
   const uint64_t off = milliseconds();
-  while (rescue->tries < PEN_RESCUES) {
-    while (!pen_rescue_due(rescue, gts7l_display_blank())) IOSleep(100);
+  while (!pen_rescue_over(rescue)) {
+    while (!pen_rescue_due(rescue, gts7l_display_blank(), milliseconds())) IOSleep(100);
     const uint64_t woken = milliseconds();
-    const char *failed = chip.start(4);
-    LOG("screen is on, try %u of %u: the chip %s, it took %llu ms, off for %llu s", rescue->tries, PEN_RESCUES, failed ? "is still NOT usable" : "is usable", milliseconds() - woken,
-        (woken - off) / 1000);
+    const char *failed = startAll(chip);
+    LOG("screen is on, try %u of %u, %u extra tries left: the chip %s, it took %llu ms, off for %llu s", rescue->tries, PEN_RESCUES, rescue->probes,
+        failed ? "is still NOT usable" : "is usable", milliseconds() - woken, (woken - off) / 1000);
     if (!failed) return true;
     chip.stop(failed);
   }
@@ -430,13 +437,13 @@ void runPen(void *parameter, wait_result_t) {
   chip.inspect();
   if (level < 2) return;
   struct pen_rescue rescue = {};
-  if (const char *failed = chip.start(level)) {
+  if (const char *failed = level < 4 ? chip.start(level) : startAll(chip)) {
     chip.stop(failed);
     if (level < 4) return;                         // 自检做到哪一步就停在哪一步
     pen_rescue_lost(&rescue, gts7l_display_blank(), 0);
+    pen_rescue_boot(&rescue, milliseconds());
     if (!revive(chip, &rescue)) return;
   }
-  if (level >= 4 && !publishPen()) { chip.stop("level 4, publishing the pen"); return; }
   LOG("level %u reached", level > 4 ? 4 : level);
   if (level < 4) return;
   do {

@@ -121,14 +121,42 @@ static void flaky() {
   run(500 * second);
   CHECK(world.logged("is usable") == PEN_RESCUES && !powered());
 }
-// 开机时认不出来：关掉供电，后面亮屏时再试
+// 开机时芯片来得晚，屏幕一直亮着：过几秒自己再试，不用先熄屏
+static void lateAtFirst() {
+  chip.alive = false;
+  world.at(4 * second, [] { CHECK(!powered()); chip.alive = true; draw(true); });
+  run(10 * second);
+  CHECK(powered() && gts7l_pen_near() && world.logged("is usable") == 1 && world.logged("level 4 reached") == 1 && world.published == 1 && chip.powered == 3);
+}
+// 补探也都不行：关掉供电，后面亮屏时再试
 static void notAtFirst() {
   chip.alive = false;
-  world.at(10 * second, [] { CHECK(!powered() && chip.powered == 1); chip.alive = true; });
-  world.at(15 * second, [] { draw(true); });
-  nap(20 * second);
-  run(30 * second);
-  CHECK(powered() && gts7l_pen_near() && world.logged("is usable") == 1 && world.logged("level 4 reached") == 1 && dataSince && chip.powered == 2);
+  world.at(70 * second, [] { CHECK(!powered() && chip.powered == 1 + PEN_PROBES); });
+  world.at(3600 * second, [] { CHECK(!powered() && chip.powered == 1 + PEN_PROBES); chip.alive = true; draw(true); });
+  nap(3605 * second);
+  run(3620 * second);
+  CHECK(powered() && gts7l_pen_near() && world.logged("is usable") == 1 && world.logged("level 4 reached") == 1 && dataSince && chip.powered == 2 + PEN_PROBES);
+}
+static void darkAtFirst() {                      // 开机时屏幕是黑的：不为补探上电，亮屏时试一次就够
+  chip.alive = false;
+  screenOff = true;
+  world.at(3 * second, [] { CHECK(chip.powered == 1); });
+  world.at(100 * second, [] { CHECK(!powered() && chip.powered == 1); });
+  turn(101 * second, false);
+  run(300 * second);
+  CHECK(!powered() && chip.powered == 2);
+}
+static void publishLate() {                      // 芯片是好的，HID 设备一时建不起来：同样再试，其间不留着供电
+  world.publishRefuses = true;
+  world.at(4 * second, [] { CHECK(!powered() && !gts7l_pen_near()); world.publishRefuses = false; draw(true); });
+  run(10 * second);
+  CHECK(powered() && gts7l_pen_near() && world.published == 1 && world.logged("level 4 reached") == 1);
+}
+static void publishNever() {
+  world.publishRefuses = true;
+  for (uint64_t i = 1; i <= 20; i++) nap(100 * second * i);
+  run(2100 * second);
+  CHECK(!powered() && !world.published && chip.powered == 1u + PEN_PROBES + PEN_RESCUES && world.logged("not trying again") == 1 && !world.logged("level 4 reached"));
 }
 static void supplyLate() {                       // 开机时供电控制器不确认：没有打开过，后面再试
   world.supplyRefuses = true;
@@ -142,7 +170,8 @@ static void neverAtFirst() {                     // 一直认不出来：次数�
   chip.alive = false;
   for (uint64_t i = 1; i <= 20; i++) nap(20 * second * i);
   run(500 * second);
-  CHECK(!powered() && chip.powered == 1 + PEN_RESCUES && world.logged("not trying again") == 1 && !world.logged("level 4 reached") && world.now < 200 * second);
+  // 最后一次补探到期时屏幕是黑的，和下一次亮屏合成一次
+  CHECK(!powered() && chip.powered == 0u + PEN_PROBES + PEN_RESCUES && world.logged("not trying again") == 1 && !world.logged("level 4 reached") && world.now < 200 * second);
 }
 // 没有笔的时候死机，中断引脚一直是高的：这时发现不了，熄屏或者亮屏的命令没有应答才知道。断电以后同一次亮屏就恢复
 static void hungIdle() {
@@ -200,7 +229,7 @@ static void notConfirmed() {
 
 int main() {
   static const struct { const char *name; void (*body)(); } cases[] = {{"正常", normal}, {"写字时不再回答", lost}, {"一直不回答", dead}, {"第三次才活", later},
-    {"反复坏", flaky}, {"重试途中熄屏", darkAgain}, {"开机时认不出来", notAtFirst}, {"开机时供电没有确认", supplyLate}, {"始终认不出来", neverAtFirst},
+    {"反复坏", flaky}, {"重试途中熄屏", darkAgain}, {"开机时来得晚", lateAtFirst}, {"开机时认不出来", notAtFirst}, {"开机时屏幕是黑的", darkAtFirst}, {"发布得晚", publishLate}, {"一直发布不了", publishNever}, {"开机时供电没有确认", supplyLate}, {"始终认不出来", neverAtFirst},
     {"没有笔时死机", hungIdle}, {"死机以后熄屏", hungDark}, {"反复死机", hungOften}, {"笔放在一边", farAway}, {"关供电没有确认", notConfirmed}};
   int bad = 0;
   for (const auto &c : cases) {                  // 驱动的状态是全局变量，每个用例用一个新的进程
