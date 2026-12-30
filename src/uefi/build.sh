@@ -67,6 +67,12 @@ pack() {
     option=--owner-trust-cache own=("$OUT_DIR/plugin.trustcache")
     python3 -B "$IPADOS/src/metal/trust.py" "$PLUGIN" "${own[0]}"
   fi
+  # 使用者确认过的第三方应用的信任列表（CDHash），由 src/system/ipa.py / make-data.py --ipa 生成。
+  # 作为启动时的工程(engineering)模块加载，与 Metal 插件同一机制；在内核锁定内存之前装入。
+  # 运行时无法再加（锁定后信任表只读，见 PROGRESS）。存在才加入，不影响没有它的构建。
+  if [ -f "$OUT_DIR/apps.trustcache" ]; then
+    option=--owner-trust-cache; own+=("$OUT_DIR/apps.trustcache")
+  fi
   python3 scripts/bundle-ipsw-trust.py "$trust" "$ipsw/044-76040-038.dmg.trustcache" "$ipsw/044-76034-038.dmg.trustcache" "${own[@]}" > /dev/null
   ./unixnu build payload "$option" "$trust" --unique-chip-id "$(cat "$SEED")" --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" > "$OUT_DIR/payload.txt" 2>&1
   ./unixnu bootimg --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" --dtb "$DTB" 2>&1 | tail -1

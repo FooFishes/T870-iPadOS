@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """生成 iPadOS 数据卷（/private/var）的内容，并在格式化之后补上所有者。由 make-data.sh 调用。
 
-  make-data.py pack 系统盘镜像 输出.tar [插件]  从系统卷取出 /private/var，加上首次启动需要的目录和设置；
-                                              给出的 Metal 插件（src/metal）存在时一起放入
+  make-data.py pack 系统盘镜像 输出.tar [插件] [--ipa 应用.ipa …]
+                                              从系统卷取出 /private/var，加上首次启动需要的目录和设置；
+                                              给出的 Metal 插件（src/metal）存在时一起放入；
+                                              每个 --ipa 校验后放进数据卷，并在输出目录生成 apps.trustcache
   make-data.py finish 输出.tar 数据卷镜像     写入所有者、权限和固定的卷 UUID，再逐项核对内容
 
 macOS 上改所有者需要管理员密码，所以由这里直接修改镜像里的 inode。
@@ -21,6 +23,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.dont_write_bytecode = True
 import apfs  # noqa: E402
+import ipa  # noqa: E402
 
 VOLUME_UUID = uuid.UUID('7E870DA7-A000-4B1D-9C35-54375769F150')   # 与内核补丁 data-volume.patch 一致
 SYSTEM_AT = 256                                                 # make-disk.py 里 ipados-os 的起始块
@@ -87,7 +90,50 @@ def plugin_items(bundle):
         yield entry(name, 0o755) if path.is_dir() else entry(name, 0o755 if path.name in PROGRAMS else 0o644, path.read_bytes())
 
 
-def pack(image, output, plugin=None):
+def app_items(ipas, items, out_dir):
+    """把每个 .ipa 校验后放进数据卷：应用包放 containers/Bundle/Application/<UUID>/，
+    原始 .ipa 放 mobile/Media/Install/（供设备上的安装器登记）。另把这些应用的 CDHash
+    写成一份启动信任列表模块 out_dir/apps.trustcache（构建启动镜像时交给 build.sh）。
+    加密（FairPlay）的应用会被 ipa.analyse 拒绝。"""
+    def ensure_dir(name, owner, mode):
+        if name not in items:
+            info = tarfile.TarInfo(name)
+            info.type, (info.uid, info.gid), info.mode = tarfile.DIRTYPE, owner, mode
+            items[name] = (info, b'')
+
+    def add_file(name, data, owner, mode):
+        info = tarfile.TarInfo(name)
+        (info.uid, info.gid), info.mode, info.size = owner, mode, len(data)
+        items[name] = (info, data)
+
+    cdhashes = []
+    for path in ipas:
+        app, files = ipa.read_ipa(path)
+        meta, cds = ipa.analyse(files)           # 不合格（加密、未签名、受限授权）会在这里抛出
+        cdhashes += cds
+        container = str(uuid.uuid4()).upper()
+        ensure_dir('./containers/Bundle/Application', INSTALLD, 0o755)
+        ensure_dir(f'./containers/Bundle/Application/{container}', INSTALLD, 0o755)
+        root = f'./containers/Bundle/Application/{container}/{app}'
+        for rel in sorted(files):
+            cur = root
+            ensure_dir(cur, INSTALLD, 0o755)
+            for part in rel.split('/')[:-1]:
+                cur = f'{cur}/{part}'
+                ensure_dir(cur, INSTALLD, 0o755)
+            data = files[rel]
+            add_file(f'{root}/{rel}', data, INSTALLD, 0o755 if ipa.is_macho(data) else 0o644)
+        ensure_dir('./mobile/Media', MOBILE, 0o755)
+        ensure_dir('./mobile/Media/Install', MOBILE, 0o755)
+        add_file(f'./mobile/Media/Install/{Path(path).name}', Path(path).read_bytes(), MOBILE, 0o644)
+        print(f'包含应用 {meta["name"]}（{app}），{len(cds)} 个 CDHash，容器 {container}')
+    out = Path(out_dir) / 'apps.trustcache'
+    out.write_bytes(ipa.trust_module(sorted(set(cdhashes))))
+    print(f'启动信任列表模块（{len(set(cdhashes))} 个 CDHash）：{out}')
+    print('  构建启动镜像前复制到固件 OUT_DIR/apps.trustcache；否则这些应用启动时通不过签名检查')
+
+
+def pack(image, output, plugin=None, ipas=()):
     with tempfile.TemporaryDirectory() as work:
         source = Path(work) / 'var.tar'
         subprocess.run([sys.executable, HERE / 'apfs.py', '--at', str(SYSTEM_AT), image, '/private/var', source],
@@ -118,6 +164,8 @@ def pack(image, output, plugin=None):
     if plugin and Path(plugin).is_dir():
         items.update(plugin_items(Path(plugin)))
         print('包含 Metal 插件')
+    if ipas:
+        app_items(ipas, items, Path(output).resolve().parent)
     with tarfile.open(output, 'w', format=tarfile.PAX_FORMAT) as out:
         for name in sorted(items):
             if name != '.' and name.rsplit('/', 1)[0] not in items:
@@ -175,6 +223,17 @@ def finish(source, image):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:2] not in (['pack'], ['finish']) or not 4 <= len(sys.argv) <= (5 if sys.argv[1] == 'pack' else 4):
+    args = sys.argv[1:]
+    ipas = []
+    while '--ipa' in args:
+        i = args.index('--ipa')
+        if i + 1 >= len(args):
+            sys.exit(__doc__)
+        ipas.append(args[i + 1])
+        del args[i:i + 2]
+    if args[:1] == ['pack'] and 3 <= len(args) <= 4:
+        pack(args[1], args[2], args[3] if len(args) == 4 else None, ipas)
+    elif args[:1] == ['finish'] and len(args) == 3 and not ipas:
+        finish(args[1], args[2])
+    else:
         sys.exit(__doc__)
-    {'pack': pack, 'finish': finish}[sys.argv[1]](*sys.argv[2:])
