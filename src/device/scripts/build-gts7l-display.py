@@ -23,6 +23,7 @@ from kernel_target import TRIPLE, check_object  # noqa: E402
 
 OUT = ROOT / 'build/native-legacy-display'      # 内核编译脚本固定从这里取
 PACKAGE = ROOT / 'kits/gts7lwifi/Gts7lDisplay'
+UNIXNU = ROOT.parents[4]
 CLASS = '25IOMobileFramebufferLegacy'
 OWN = '19NativeLegacyDisplay'
 FAMILY = 'com.apple.iokit.IOMobileGraphicsFamily'
@@ -265,14 +266,20 @@ def main():
         # 把画面交给插件的两个函数由 Scanout.cpp 包一层，组件里的改名
         renamed = [f'-Dnative_gop_handoff_{name}=component_gop_handoff_{name}' for name in ('call', 'memory')] if source == presenter else []
         subprocess.run([*command, *renamed, '-mgeneral-regs-only', '-Wno-unused-parameter', '-DNATIVE_LEGACY_CANCEL_SWAPS=1', '-I', str(OUT),
-                        '-I', str(component.parent)], cwd=directory, check=True)
+                        '-I', str(original.parent), '-I', str(UNIXNU / 'kits/ArmSmmu4K')], cwd=directory, check=True)
         check_object(target.read_bytes(), target.name)
         return target
 
-    component = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
-    presenter = component.with_name('NativeGOPPresenter.cpp')
+    original = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+    presenter = original.with_name('NativeGOPPresenter.cpp')
+    # 组件按 DPU 9.2 的位置提交换画面、查询是否生效（CTL 0 在 0x15000）。本机是 DPU 6.0，CTL 0 在 0x1000，按原来的地址读会引起总线错误
+    text = original.read_text(encoding='utf-8')
+    expect(text.count(',kCtlFlush=0x15018,') == 1, '显示组件里 CTL 寄存器的位置')
+    component = OUT / original.name
+    component.write_text(text.replace(',kCtlFlush=0x15018,', ',kCtlFlush=0x1018,'), encoding='utf-8')
     objects = [compile_object(path) for path in (component, presenter, PACKAGE / 'Gts7lDisplay.cpp', PACKAGE / 'Backlight.cpp',
-                                                 PACKAGE / 'Scanout.cpp', PACKAGE / 'ColorMatch.cpp', PACKAGE / 'Screenshot.cpp')]
+                                                 PACKAGE / 'Scanout.cpp', PACKAGE / 'DisplayMemory.cpp', PACKAGE / 'ColorMatch.cpp',
+                                                 PACKAGE / 'Screenshot.cpp')]
     link = OUT / 'PanelLink.o'
     ufs.compile_core(PACKAGE / 'PanelLink.c', link)
     objects.append(link)
@@ -319,7 +326,7 @@ def main():
     archive.unlink(missing_ok=True)
     subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects, OUT / 'bindings.o'], check=True)
     digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()  # noqa: E731
-    sources = [component, presenter, *sorted(PACKAGE.glob('*.c*')), *sorted(component.parent.glob('*.h'))]
+    sources = [original, presenter, *sorted(PACKAGE.glob('*.c*')), *sorted(original.parent.glob('*.h'))]
     (OUT / 'build-report.json').write_text(json.dumps(dict(
         archive_sha256=digest(archive), source_sha256={str(path.relative_to(ROOT)): digest(path) for path in sources},
         absent=sorted(absent)), indent=2) + '\n')

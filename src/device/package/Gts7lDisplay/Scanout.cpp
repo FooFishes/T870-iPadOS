@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: MIT
-// 两块画面轮流显示，以及屏幕真实的刷新时刻。
+// 换画面，以及屏幕真实的刷新时刻。
 //
-// 引导程序让显示控制器（DPU）一直读同一块内存。GPU 直接往里写时，屏幕会一半新一半旧。留给显示的内存还放得下第二帧，
-// 所以 GPU 写后面那块，写完再让 DPU 在刷新的间隙换过去。只改显示管道的取数地址并提交，其余设置保持引导程序的样子；
-// 寄存器和预期有任何不同就不启用，仍然只用一块。
+// 引导程序让显示控制器（DPU）一直读同一块内存。换画面时只改显示管道的取数地址并提交，DPU 在两次刷新之间换过去，其余设置保持
+// 引导程序的样子；寄存器和预期有任何不同就不启用。有两种用法：
+//   直接显示  DPU 直接读系统画好的画面，不用复制。内存页是分散的，由 DisplayMemory.cpp 映射成连续的
+//   两块轮流  GPU 把画面复制到引导程序留下的内存，那里放得下两帧，写完后面那块再换过去。直接显示不能用时走这条路
 //
 // 换画面和交给系统的刷新时刻要对齐：系统收到刷新通知后开始画下一帧，这时上一次切换已经生效，前一块可以写了。
 // 时刻由面板接口的行计数推算，没有用 DPU 的中断。
 //
 // 启动参数
 //   gts7l-flip=1   只记录 DPU 的状态
-//   gts7l-flip=2   启用
+//   gts7l-flip=2   两块轮流
+//   gts7l-flip=3   直接显示
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
@@ -18,6 +20,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include "../Common/Registers.h"
+#include "NativeDpuBackend.h"
 #include "NativeGOPWire.h"
 
 #define LOG(format, ...) IOLog("Gts7lScanout: " format "\n", ##__VA_ARGS__)
@@ -33,7 +36,12 @@ int sheng_dpu_vblank_register(void (*callback)(void *), void *context);
 void sheng_dpu_vblank_arm(bool enable);
 uint64_t sheng_dpu_vblank_last_abs(void);
 void gts7l_color_start(volatile uint32_t *controller, uint32_t path);   // ColorMatch.cpp
-void gts7l_scanout_start(uint64_t base, uint64_t bytes);
+void gts7l_display_frame_shown(void);                                   // Gts7lDisplay.cpp
+bool gts7l_display_memory_start(uint64_t base, uint64_t end);           // DisplayMemory.cpp
+void gts7l_display_memory_report(void);
+void native_legacy_direct_snapshot(void);                               // 显示组件：把正在直接显示的画面复制到第一块
+extern volatile uint32_t native_legacy_direct[14];                      // 它的统计，含义见 NativeLegacyDisplay.cpp
+void gts7l_scanout_start(uint64_t base, uint64_t rowBytes, uint64_t rows);
 void gts7l_scanout_show_first(void);
 void gts7l_scanout_report(void);
 uint64_t gts7l_scanout_offset(void);
@@ -59,12 +67,12 @@ enum : uint32_t { kPanelLine = 0x08, kPanelFrame = 0x0c, kPanelFrames = 0xac, kP
 constexpr uint32_t statusRegister = 0x14, clearRegister = 0x18, kUnderrun = 1u << 26, kRefresh = 1u << 27;
 
 Registers dpu;
-bool active;                        // 两块画面都在用
-uint64_t firstFrame, frameBytes;
+bool active, direct;                // 可以换画面；直接显示
+uint64_t firstFrame, frameBytes, firstRow;
 uint32_t addresses[pipeCount];      // 显示第一块时各管道的取数地址，0 表示没有用这个管道
 uint32_t path, flushBits;
 IOLock *lock;
-uint32_t shown;                     // 最近一次提交的是哪一块
+uint64_t shown;                     // 最近一次提交的画面的地址
 volatile uint64_t flips, waits, waitTicks, longestWait, stuck, tooLate;
 
 uint64_t microseconds(uint64_t ticks) {
@@ -109,17 +117,22 @@ bool findPath() {
 
 bool pending() { return dpu.read(path + kPathFlush) & flushBits; }
 
-// 从下一次刷新起显示第 which 块
-void show(uint32_t which) {
+// 从下一次刷新起显示这个地址的画面，row 是一行的字节数
+void show(uint64_t frame, uint64_t row) {
   IOLockLock(lock);
-  if (which != shown) {
-    for (uint32_t i = 0; i < pipeCount; i++)
-      if (addresses[i]) dpu.write(pipes[i].base + kPipeAddress, static_cast<uint32_t>(addresses[i] + which * frameBytes));
-    dpu.write(path + kPathFlush, flushBits);
-    shown = which;
-    __atomic_fetch_add(&flips, 1, __ATOMIC_RELAXED);
+  for (uint32_t i = 0; i < pipeCount; i++) {
+    if (!addresses[i]) continue;
+    dpu.write(pipes[i].base + kPipeAddress, static_cast<uint32_t>(frame + (addresses[i] - firstFrame)));
+    dpu.write(pipes[i].base + kPipeStride, static_cast<uint32_t>(row));
   }
+  dpu.write(path + kPathFlush, flushBits);
+  shown = frame;
+  __atomic_fetch_add(&flips, 1, __ATOMIC_RELAXED);
   IOLockUnlock(lock);
+}
+
+void showCopy(uint32_t which) {
+  if (const uint64_t frame = firstFrame + which * frameBytes; frame != shown) show(frame, firstRow);
 }
 
 // 上一次切换生效之前，GPU 要写的那块还在屏幕上
@@ -133,6 +146,43 @@ void waitForTurn(uint32_t target) {
   __atomic_fetch_add(&waitTicks, took, __ATOMIC_RELAXED);
   if (took > longestWait) longestWait = took;
   if (tries >= 40) __atomic_fetch_add(&stuck, 1, __ATOMIC_RELAXED);
+}
+
+// ---- 直接显示 ----
+
+bool backendStart(void *, uint32_t width, uint32_t height, uint32_t) {
+  LOG("the display fetches the system's frames, %ux%u", width, height);
+  return true;
+}
+
+// 组件只交来铺满屏幕的一层 BGRA。回到引导程序的内存时也走这里。
+// 系统的画面带透明度，不用处理：引导程序把混合器设成了固定的不透明（读到的混合方式是 0x400，透明度 0x00ff0000）
+bool backendPresent(void *, const native_dpu::LayerDesc *layer, uint32_t count, bool, uint64_t *) {
+  if (count != 1 || !layer->active || layer->format != native_dpu::kFmtBgra8 || layer->ubwc.active || !layer->stride || layer->stride > 0xffff) {
+    LOG("unexpected layer: %u, format %08x stride %u", count, layer->format, layer->stride);
+    return true;    // 保持原来的画面。返回 false 组件会按别的芯片的位置写寄存器
+  }
+  show(layer->iova, layer->stride);
+  if (layer->iova != firstFrame) gts7l_display_frame_shown();
+  return true;
+}
+
+bool backendLatched(void *, uint64_t *) { return !pending(); }
+
+NativeDpuBackendOps backend;
+
+bool startDirect() {
+  for (uint32_t i = 0; i < pipeCount; i++) if (addresses[i] && addresses[i] != firstFrame) return false;
+  if (!gts7l_display_memory_start(firstFrame, displayMemoryEnd)) return false;
+  backend.abiVersion = native_dpu::kBackendAbiVersion;
+  backend.structSize = sizeof(backend);
+  backend.name = "SM8250";
+  backend.start = backendStart;
+  backend.present = backendPresent;
+  backend.pollLatched = backendLatched;
+  const int status = native_dpu_register_backend(&backend);
+  if (status) LOG("backend refused: %d", status);
+  return !status;
 }
 
 // ---- 刷新时刻 ----
@@ -186,25 +236,34 @@ bool startRefresh() {
 }  // namespace
 
 extern "C" {
-void gts7l_scanout_start(uint64_t base, uint64_t bytes) {
+void gts7l_scanout_start(uint64_t base, uint64_t rowBytes, uint64_t rows) {
   uint32_t mode = 0;
   if (!PE_parse_boot_argn("gts7l-flip", &mode, sizeof(mode)) || !mode || !isThisChip()) return;
   if (!dpu.adopt(mapPhysical(controller, controllerBytes, 0))) { LOG("cannot map"); return; }
-  firstFrame = base;
-  frameBytes = round_page_64(bytes);
+  firstFrame = shown = base;
+  firstRow = rowBytes;
+  frameBytes = round_page_64(rowBytes * rows);
   logState();
   lock = IOLockAlloc();
   const bool found = lock && findPath();
   if (found) gts7l_color_start(dpu.base, path);
   const bool ready = found && startRefresh();
-  active = ready && mode == 2;
-  LOG("%s, frames at %llx and %llx, path %x, pipes %x", active ? "two frames" : "one frame", firstFrame, firstFrame + frameBytes, path, flushBits);
+  active = ready && mode >= 2;
+  direct = active && mode == 3 && startDirect();
+  LOG("%s, frames at %llx and %llx, path %x, pipes %x", direct ? "direct" : active ? "two frames" : "one frame", firstFrame, firstFrame + frameBytes, path,
+      flushBits);
 }
 
 // CPU 复制的画面和启动日志都写在第一块
-void gts7l_scanout_show_first(void) { if (active) show(0); }
+void gts7l_scanout_show_first(void) { if (active) showCopy(0); }
 
-uint64_t gts7l_scanout_offset(void) { return active ? shown * frameBytes : 0; }
+// 截图用：正在显示的画面离第一块多远
+uint64_t gts7l_scanout_offset(void) {
+  if (!active) return 0;
+  if (shown >= firstFrame && shown < firstFrame + 2 * frameBytes) return shown - firstFrame;
+  native_legacy_direct_snapshot();
+  return 0;
+}
 
 void gts7l_scanout_report(void) {
   static uint64_t seenFlips, seenWaits, seenTicks;
@@ -220,6 +279,16 @@ void gts7l_scanout_report(void) {
   LOG("%llu flips, %llu waits of %llu us, longest %llu us; %llu never took effect, %llu late refresh calls; address %08x", f - seenFlips, w - seenWaits,
       w > seenWaits ? microseconds(t - seenTicks) / (w - seenWaits) : 0, microseconds(longest), stuck, tooLate, address);
   seenFlips = f, seenWaits = w, seenTicks = t;
+  if (!direct) return;
+  static uint32_t seen[14];
+  uint32_t n[14];
+  for (uint32_t i = 0; i < 14; i++) n[i] = native_legacy_direct[i];
+  const uint32_t held = n[9] - seen[9];
+  LOG("direct: %u flips, %u mapped, %u refused, %u let go, %u copied instead, %u back; %u waited for the GPU %u us, longest %u; latch %u us, longest %u, %u late",
+      n[0] - seen[0], n[1], n[2], n[6], n[7], n[8], held, held ? (n[10] - seen[10]) / held : 0, n[11], n[0] > seen[0] ? (n[5] - seen[5]) / (n[0] - seen[0]) : 0,
+      n[4], n[3]);
+  memcpy(seen, n, sizeof(seen));
+  gts7l_display_memory_report();
 }
 
 // 插件按帧的序号决定写哪一块：奇数写第二块。它看到映射有两帧那么长才这样做
@@ -236,7 +305,7 @@ IOReturn native_gop_handoff_call(uint32_t method, task_t task, const void *in, s
   if (active && method == NGP_METHOD_COMPLETE_SWAP && in && inSize == sizeof(NGPComplete)) {
     NGPComplete done;
     memcpy(&done, in, sizeof(done));
-    if (!done.status) show(done.sequence & 1);
+    if (!done.status) showCopy(done.sequence & 1);
   }
   const IOReturn status = component_gop_handoff_call(method, task, in, inSize, out, outSize);
   if (active && method == NGP_METHOD_WAIT_SWAP && status == kIOReturnSuccess) {

@@ -31,7 +31,7 @@ bool native_aks_state_enabled(void);
 void ramoops_release_screen(void);  // ramoops-console.patch
 void gts7l_backlight_start(void);   // Backlight.cpp
 void gts7l_backlight_power(bool on);
-void gts7l_scanout_start(uint64_t base, uint64_t bytes);  // Scanout.cpp
+void gts7l_scanout_start(uint64_t base, uint64_t rowBytes, uint64_t rows);  // Scanout.cpp
 void gts7l_scanout_show_first(void);
 void gts7l_scanout_report(void);
 int proc_selfpid(void);
@@ -126,7 +126,7 @@ void startDisplay() {
   surfaces->release();
   if (IOService *nub = publishFramebuffer(video)) {
     if (enabled("fb-gpu")) startPresenter(nub);
-    if (presenter) gts7l_scanout_start(video.v_baseAddr, video.v_rowBytes * video.v_height);
+    if (presenter) gts7l_scanout_start(video.v_baseAddr, video.v_rowBytes, video.v_height);
     launch(native_legacy_display_allocate(), nub, "display");
     nub->release();
   }
@@ -147,13 +147,13 @@ uint64_t nanoseconds(uint64_t ticks) {
 constexpr unsigned intervalLimits[] = {10, 19, 36, 100};   // 毫秒，大致是 120、60、30 和 10 帧每秒；更久的算停顿
 volatile uint64_t offered, copying, intervals[5], gpuTicks, gpuCopies, gpuLongest, lateTicks;
 
-void frameOffered() {
+uint64_t frameOffered() {
   uint64_t now = mach_absolute_time(), last = offered, ms = nanoseconds(now - last) / 1000000;
   offered = now;
-  copying = now;
   unsigned i = 0;
   while (i < 4 && ms >= intervalLimits[i]) i++;
   if (last) increment(&intervals[i]);
+  return now;
 }
 
 void frameCopied() {
@@ -176,7 +176,7 @@ void reportTiming() {
   seenTicks = ticks, seenCopies = count, seenLate = late;
 }
 
-// 有画面时每隔 5 秒记录一次帧数和耗时。formats：6、7 由 GPU 复制，8、9 由 CPU 复制，后一个是半精度浮点的画面
+// 有画面时每隔 5 秒记录一次帧数和耗时。formats：5 直接显示，6、7 由 GPU 复制，8、9 由 CPU 复制，后一个是半精度浮点的画面
 void reportFrames() {
   static volatile uint64_t next;
   static uint64_t since, seenFrames, seenTicks, seenCopies;
@@ -189,8 +189,8 @@ void reportFrames() {
   uint32_t paths[10], slow = native_legacy_swapstat[12];
   for (unsigned i = 0; i < 10; i++) paths[i] = native_legacy_formats[i];
   if (since)
-    LOG("%llu frames in %llu ms: GPU %u + %u, CPU %u + %u, CPU copy %llu us; %u took over 100 ms; GPU copies %llu, done %llu, failed %llu, given up %llu",
-        frames - seenFrames, nanoseconds(now - since) / 1000000, paths[6] - seen[6], paths[7] - seen[7], paths[8] - seen[8], paths[9] - seen[9],
+    LOG("%llu frames in %llu ms: direct %u, GPU %u + %u, CPU %u + %u, CPU copy %llu us; %u took over 100 ms; GPU copies %llu, done %llu, failed %llu, given up %llu",
+        frames - seenFrames, nanoseconds(now - since) / 1000000, paths[5] - seen[5], paths[6] - seen[6], paths[7] - seen[7], paths[8] - seen[8], paths[9] - seen[9],
         count > seenCopies ? nanoseconds(ticks - seenTicks) / 1000 / (count - seenCopies) : 0, slow - seenSlow, native_gop_gpu_offers,
         native_gop_gpu_completions, native_gop_gpu_failures, native_gop_gpu_abandoned);
   reportTiming();
@@ -258,14 +258,26 @@ void native_legacy_surface_rejected(uint64_t width, uint64_t height, uint32_t fo
     LOG("surface %llux%llu format %08x planes %u stride %llu size %llu/%llu", width, height, format, planes, stride, allocation, length);
 }
 
+// 系统熄屏时提交一次空白画面，亮屏时重新提交正常画面。系统关闭显示电源的请求不会到达这里，所以用画面来判断
+static void followFrame(bool blank) {
+  if (blank != blankScreen) { blankScreen = blank; gts7l_backlight_power(!blank); }
+}
+
+// 直接显示的一帧。它不经过复制，组件不会再调用下面的函数
+void gts7l_display_frame_shown(void) {
+  increment(&transfers);
+  frameOffered();
+  followFrame(false);
+  reportFrames();
+}
+
 void native_legacy_transfer_observed(IOReturn status, const void *, uint64_t bytes) {
   uint64_t n = increment(status ? &failures : &transfers);
   if (worthLogging(n)) LOG("%s %llu, status %x, %llu bytes", status ? "failed transfer" : "frame", n, status, bytes);
   if (status) return;
-  // 系统熄屏时提交一次空白画面，亮屏时重新提交正常画面。系统关闭显示电源的请求不会到达这里，所以用画面来判断
   const bool blank = blankFrame;
   blankFrame = false;
-  if (blank != blankScreen) { blankScreen = blank; gts7l_backlight_power(!blank); }
+  followFrame(blank);
   frameCopied();
   reportFrames();
 }
@@ -289,7 +301,7 @@ void native_legacy_vsync_observed(unsigned event, unsigned) { if (event == 3) in
 // 返回 false 时这一帧由 CPU 复制，例如插件还没有启动
 bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride, uint32_t width, uint32_t height, uint32_t format) {
   if (!presenter) return false;
-  frameOffered();
+  copying = frameOffered();
   if (native_gop_gpu_offer(presenter, display, memory, stride, width, height, format)) return true;
   copying = 0;
   return false;
