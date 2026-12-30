@@ -53,7 +53,7 @@ umount "$work/data"
 # 只写了备份就断开的样子，再运行一次要能接着写完
 dd if=backup.after of="$loop" bs=4096 seek=$((last - 4)) conv=notrunc,fsync status=none
 step table | grep "上次没有写完" || fail "没有认出写到一半的分区表"
-step table | grep "不用再写" || fail "写完以后没有认出来"
+step table | grep "这次没有写入" || fail "写完以后没有认出来"
 blockdev --rereadpt "$loop"; sleep 1
 sgdisk -v "$loop" | grep -q 'No problems found' || fail "sgdisk 认为分区表有问题"
 fsck.f2fs --dry-run "$user" > fsck.txt 2>&1 || { tail -20 fsck.txt; fail "fsck 报告问题"; }

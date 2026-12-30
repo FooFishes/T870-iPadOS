@@ -81,6 +81,7 @@ try() { # $1 步骤 $2 应当成功（0）还是停下（1）$3 说明。磁盘�
 stops() { try table 1 "$1"; }
 says() { local r=0; grep -q "$1" "${2:-out.txt}" || r=1; report "说明里有：$1" $r; }
 
+
 test_table() { # 缩小以后写分区表
   prepare; passes "两份超级块一致时写入两份分区表"
   prepare; BAD_SUPER=0 stops "第一份超级块读失败"
@@ -132,7 +133,12 @@ test_interrupted() { # 上次写到一半
   prepare; put backup plan/backup.after 2; passes "备份写了两块"
   prepare; put backup plan/backup.after 5; put primary plan/primary.after 3; passes "主表写了三块"
   prepare; put backup plan/backup.after 5; FSCK=1 stops "接着写之前同样要检查文件系统"
-  prepare; put backup plan/backup.after 5; put primary plan/primary.after 6; try table 0 "两份都已经写好"
+  # 两份表都写好以后，成功还要文件系统也核对过；没有通过时说清楚是哪一部分
+  local written="put backup plan/backup.after 5; put primary plan/primary.after 6"
+  prepare; eval "$written"; try table 0 "两份都已经写好"; says "^分区表：.*没有写入"; says "^文件系统：.*通过"
+  prepare; eval "$written"; blocks 596; try table 1 "两份都已经写好，文件系统大一块"; says "^分区表：.*没有写入"; says "^文件系统：没有通过"
+  prepare; eval "$written"; FSCK=1 try table 1 "两份都已经写好，fsck 报告错误"; says "^文件系统：没有通过"
+  prepare; eval "$written"; mount_at x /data 8:3 rw; try table 1 "两份都已经写好，userdata 又挂载了"; says "^文件系统：没有通过"
   prepare; put backup other/backup.after 5; stops "备份是另一套方案的"
   prepare; put primary plan/primary.after 6; stops "主表是新的，备份却是原来的"
   prepare; printf x | dd of=dev/sda bs=4096 seek=4 conv=notrunc status=none; stops "主表有别的改动"

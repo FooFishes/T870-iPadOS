@@ -4,14 +4,16 @@
 # 方案目录由 plan.py 一次生成，整个推送到平板，不要替换里面的文件
 # check   只读：确认磁盘、分区表、文件系统与方案制定时一致
 # shrink  重做 check 的全部检查，缩小已挂载的文件系统并确认结果，然后卸载。分区表不变，这时中止也没有问题
-# table   先检查缩小后的文件系统，再写备份分区表，读回一致后再写主分区表。写到一半断开时，用同一个方案目录再运行一次就接着写完
+# table   先检查缩小后的文件系统，再写备份分区表，读回一致后再写主分区表。写到一半断开时，用同一个方案目录再运行一次就接着写完；
+#         两份都已经写好时不再写，但仍然检查文件系统。分区表和文件系统的结果分开显示，都没有问题才返回 0
 # 每一步都由 layout 重新解析分区表，与平板和 plan.env 逐项比较，所以混在一起的两套方案不会被执行
 # 平板的 shell 只有 32 位整数，所以这里只计算块数，字节数由 plan.py 算好
 # 任何一步不符合预期就停下，不自动重试。诊断留在方案目录的 fsck.txt、mount.txt、dmesg.txt
 set -eu
 cd "$1"
 disk=$2 user=$3 data=$4 step=$5
-stop() { echo "停止：$*"; exit 1; }
+part=      # 正在检查哪一部分，停下时先单独说明它没有通过
+stop() { [ -z "$part" ] || echo "$part：没有通过"; echo "停止：$*"; exit 1; }
 for f in primary.before primary.after backup.before backup.after super.before plan.env shrink layout; do
   grep -q " [ *]$f\$" SHA256SUMS || stop "清单里没有 $f"
 done
@@ -97,17 +99,17 @@ ready() { # 与制定方案时一致，可以缩小
 # （dmesg：Wrong journal entry on segno …）。fsck.f2fs 对它只提示 build_sit_entries: segno(…) is invalid，仍然返回 0，
 # 所以要看输出的内容，再实际挂载一次。处理经过见 PROGRESS.md；没有核实那些记录指向什么之前不要清除
 sound() {
-  command -v fsck.f2fs > /dev/null || stop "没有 fsck.f2fs，不能检查文件系统，分区表没有改动"
-  fsck.f2fs --dry-run "$user" > fsck.txt 2>&1 || stop "fsck 报告错误，见 fsck.txt，分区表没有改动"
-  grep -q '^Done' fsck.txt || stop "fsck 没有运行完，见 fsck.txt，分区表没有改动"
+  command -v fsck.f2fs > /dev/null || stop "没有 fsck.f2fs，不能检查文件系统，这次没有改分区表"
+  fsck.f2fs --dry-run "$user" > fsck.txt 2>&1 || stop "fsck 报告错误，见 fsck.txt，这次没有改分区表"
+  grep -q '^Done' fsck.txt || stop "fsck 没有运行完，见 fsck.txt，这次没有改分区表"
   if grep -vF -e '[Ok..]' -e 'No error was reported' fsck.txt | grep -iE 'error|invalid|fail|assert|wrong|corrupt|mismatch|\[fix\]'; then
-    stop "fsck 有上面的提示，先弄清原因，分区表没有改动"
+    stop "fsck 有上面的提示，先弄清原因，这次没有改分区表"
   fi
   if ! mount -t f2fs -o ro "$user" "$data" > mount.txt 2>&1; then
     dmesg 2> /dev/null | grep -i f2fs | tail -20 > dmesg.txt || true
-    stop "缩小后的文件系统不能挂载，见 mount.txt 和 dmesg.txt，分区表没有改动"
+    stop "缩小后的文件系统不能挂载，见 mount.txt 和 dmesg.txt，这次没有改分区表"
   fi
-  umount "$data" || stop "不能卸载 $data，分区表没有改动"
+  umount "$data" || stop "不能卸载 $data，这次没有改分区表"
 }
 
 [ "$(blockdev --getsize64 "$disk")" = "$DISK_BYTES" ] || stop "磁盘大小不对"
@@ -137,18 +139,22 @@ case $step in
     primary=$(state primary) || stop "主分区表读不出来，或者既不是原来的也不是方案里的，没有改动"
     case $primary-$backup in
       old-old) ;;
-      new-new) echo "两份分区表已经是这套方案的，不用再写，重启后生效"; exit 0 ;;
+      new-new) echo "分区表：两份都已经是这套方案的，这次没有写入。文件系统是不是好的要另外看" ;;
       # 总是先写完备份再写主表，所以主表动过时备份一定是新的
       old-* | mixed-new) echo "上次没有写完（主分区表 $primary，备份 $backup），用同一套方案接着写" ;;
       *) stop "主分区表是 $primary，备份却是 $backup，不是这里写的，没有改动" ;;
     esac
+    part=文件系统
     size_is "$EXPECTED" "这次没有改分区表"
     unused
     sound
     unused
     size_is "$EXPECTED" "这次没有改分区表"
+    part=
+    echo "文件系统：大小、占用、fsck 和只读挂载都通过"
     plan_fits after
     [ "$(state primary) $(state backup)" = "$primary $backup" ] || stop "分区表刚才被别的程序改了"
+    [ "$primary-$backup" != new-new ] || { echo "重启后生效"; exit 0; }
     if [ "$backup" != new ]; then
       dd if=backup.after of="$disk" bs=4096 seek="$BACKUP_AT" conv=notrunc,fsync 2> /dev/null || stop "备份分区表没有写成，主分区表没有改动。再运行一次 table"
       [ "$(state backup)" = new ] || stop "备份分区表读回不一致，主分区表没有改动。再运行一次 table"
