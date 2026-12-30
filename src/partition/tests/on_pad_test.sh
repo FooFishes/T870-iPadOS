@@ -45,6 +45,8 @@ D
   printf '#!/bin/bash\necho umount >> "%s/calls"\n' "$PWD" > bin/umount
   printf '#!/bin/bash\necho "F2FS-fs (sda35): Wrong journal entry on segno 66546"\n' > bin/dmesg
   printf '#!/bin/bash\n:\n' > bin/sync
+  # 可用空间由 FREE 决定，不受电脑上临时目录大小的影响
+  printf '#!/bin/bash\n[ "$3" = %%a ] && { echo "${FREE:-3000000}"; exit; }\nexec /usr/bin/stat "$@"\n' > bin/stat
   chmod +x bin/*
   sed -e "s#/proc/sys/vm/drop_caches#$PWD/proc/drop#" -e "s#/proc/mounts#$PWD/proc/mounts#g" -e "s#/sys/class/block#$PWD/class#g" "$script" > plan/on-pad.sh
   (cd plan && sha256sum primary.* backup.* plan.env on-pad.sh > SHA256SUMS)
@@ -86,8 +88,10 @@ for shell in "${shells[@]}"; do
     printf '#!/bin/bash\ngrep -v " $1 " "%s/proc/mounts" > "%s/m"; cat "%s/m" > "%s/proc/mounts"\n' "$PWD" "$PWD" "$PWD" "$PWD" > bin/umount
     chmod +x plan/shrink bin/umount
   }
-  try() { local r=0; step "$1" || r=1; [ "$(sha256sum < dev/sda)" = "$before" ] || r=2; [ $r = "$2" ]; report "$3" $?; }
+  try() { local r=0; step "$1" || r=1; [ "$(sha256sum < dev/sda)" = "$before" ] || r=2; if [ $r = "$2" ]; then r=0; else r=1; fi; report "$3" $r; }
   mounted 1800 "$PWD/dev/userdata"; try check 0 "检查通过"
+  mounted 1800 "$PWD/dev/userdata"; FREE=2097953 try check 0 "检查：可用空间刚好够"
+  mounted 1800 "$PWD/dev/userdata"; FREE=2097952 try check 1 "检查：可用空间差一块"
   mounted 1700 "$PWD/dev/sda3"; try check 1 "检查：大小与方案不同"
   mounted 1800 /dev/other; try check 1 "检查：挂载的是别的设备"
   mounted 1800 "$PWD/dev/sda3"; BAD_SUPER=1 try check 1 "检查：一份超级块读失败"
