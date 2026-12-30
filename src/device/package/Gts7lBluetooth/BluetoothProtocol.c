@@ -1,6 +1,6 @@
 #include "BluetoothProtocol.h"
 
-enum { MAKER_BROADCOM = 15, FILE_PATCH = 1, FILE_SETTINGS = 2 };
+enum { VENDOR_COMMANDS = 0x3f, MAKER_BROADCOM = 15, FILE_PATCH = 1, FILE_SETTINGS = 2 };
 enum { SETTING_ADDRESS = 2, SETTING_PORT = 17, SETTING_SLEEP = 27 };
 enum { DOWNLOAD_NO_EVENT = 1 };                                       // 下载方式的第 0 位：各段不发厂商事件
 
@@ -32,7 +32,7 @@ uint32_t bt_command(uint8_t out[BT_COMMAND_BYTES], uint16_t opcode, const void *
 
 bool bt_answers(const uint8_t *event, uint32_t length, uint16_t opcode, uint8_t *status) {
   if (length < 3 || event[0] != BT_EVENT) return false;
-  if (event[1] == BT_COMPLETE && length >= 6 && half(event + 4) == opcode) { *status = length > 6 ? event[6] : 0; return true; }
+  if (event[1] == BT_COMPLETE && length >= 6 && half(event + 4) == opcode) { *status = length > 6 ? event[6] : opcode >> 10 == VENDOR_COMMANDS ? 0 : 0xff; return true; }
   if (event[1] == BT_STATUS && length >= 7 && half(event + 5) == opcode) { *status = event[3]; return true; }
   return false;
 }
@@ -97,7 +97,7 @@ uint8_t qca_segment(const uint8_t *file, size_t length, size_t at, uint8_t param
 uint32_t bt_answer(const uint8_t *command, uint32_t length, uint8_t event[BT_ANSWER_BYTES]) {
   if (length < 4 || command[0] != BT_COMMAND) return 0;
   const uint16_t opcode = half(command + 1);
-  const uint8_t vendor = opcode >> 10 == 0x3f;
+  const uint8_t vendor = opcode >> 10 == VENDOR_COMMANDS;
   if (!vendor && opcode != BT_READ_FAULTY && opcode != BT_WRITE_FAULTY && opcode != BT_READ_PERIODIC_LIST) return 0;
   // 状态 1：没有这条命令。两条读取命令成功后还有一个字节的值：0，表示不上报、列表大小为 0
   const uint8_t value = opcode == BT_READ_FAULTY || opcode == BT_READ_PERIODIC_LIST, answer[] = {BT_EVENT, BT_COMPLETE, (uint8_t)(4 + value), 1, command[1], command[2], vendor, 0};
@@ -151,7 +151,7 @@ void bt_relay_restart(struct bt_relay *r) { empty(r); r->clearing = true; r->ask
 void bt_relay_revive(struct bt_relay *r, bool report) {
   static const uint8_t broken[] = {BT_EVENT, BT_HARDWARE_ERROR, 1, 0};
   empty(r);
-  r->owes = r->clearing = r->asked = r->silent = false;
+  r->owes = r->clearing = r->asked = r->failed = false;
   r->resets = 0;
   if (report) put(r, broken, sizeof(broken));
 }
@@ -183,16 +183,19 @@ uint32_t bt_relay_step(struct bt_relay *r, const struct bt_relay_port *port, uin
   if (r->count < BT_WAITING - BT_WAITING_ANSWERS && (length = port->from_chip(&packet))) {
     moved = true;
     uint8_t status;
-    if (r->resets && bt_answers(packet, length, BT_RESET, &status)) r->resets--;
+    if (r->resets && bt_answers(packet, length, BT_RESET, &status) && (status || packet[1] == BT_COMPLETE)) {
+      r->resets--;
+      r->failed |= r->clearing && status;
+    }
     if (packet[0] >= BT_AWAKE) r->owes |= packet[0] == BT_WAKE;
     else if (!r->clearing) {
       if (packet[0] == BT_EVENT) { count_links(&r->links, packet, length); bt_disguise(packet, length); }
       put(r, packet, length);
     }
   }
-  if (r->clearing && r->asked) {
+  if (r->clearing && r->asked && !r->failed) {
     if (!r->resets) r->clearing = false;
-    else if (now > r->limit) r->silent = true;
+    else r->failed = now > r->limit;
   }
   while (r->count && !blocked) {
     if (port->deliver(r->waiting[r->first].bytes, r->waiting[r->first].length)) { r->first = (r->first + 1) % BT_WAITING; r->count--; }

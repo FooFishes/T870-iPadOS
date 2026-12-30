@@ -51,6 +51,7 @@ struct Chip {
   bool on = false, fast = false, dead = false;                     // dead：不再回答
   bool scanning = false;                                           // 不断发来 40 字节的事件，直到复位
   unsigned starts = 0, resets = 0, commands = 0, unanswered = 0;   // unanswered：不回答接下来的几次复位
+  Bytes refusal;                                                   // 不为空时，用这个事件回答下一次复位，芯片没有真的复位
   uint64_t delay = 200;                                            // 收到命令多久以后回答，微秒
   uint64_t gap = 0;                                                // 一个包发到一半时停顿多久
   std::deque<std::pair<uint64_t, uint8_t>> out;                    // 每个字节什么时候到达
@@ -66,7 +67,7 @@ struct Chip {
     say(event, after);
   }
   void power(bool to) {
-    if (to && !on) { *this = {.on = true, .dead = dead, .starts = starts + 1, .resets = resets, .commands = commands, .unanswered = unanswered, .delay = delay, .gap = gap}; }
+    if (to && !on) { *this = {.on = true, .dead = dead, .starts = starts + 1, .resets = resets, .commands = commands, .unanswered = unanswered, .refusal = refusal, .delay = delay, .gap = gap}; }
     if (!to) { on = scanning = false; out.clear(); }
   }
   void feed(uint8_t byte, bool atFast) {
@@ -79,6 +80,7 @@ struct Chip {
     if (opcode == QCA_PATCH) { if (p[5] != QCA_SEGMENT) complete(opcode, {0, QCA_SEND}, delay); return; }
     if (opcode == QCA_SPEED) { fast = true; return; }
     if (opcode == BT_READ_VERSION) return complete(opcode, {0, 11, 0, 0, 11, 0x1d, 0, 0xee, 0x5d}, delay);
+    if (opcode == BT_RESET && !refusal.empty()) { say(refusal, delay); refusal.clear(); return; }
     if (opcode == BT_RESET) { resets++; scanning = false; if (unanswered) { unanswered--; return; } }
     if (opcode == BT_LE_SCAN) { scanning = p[4]; nextScan = scheduler.now; }
     complete(opcode, {0}, delay);
@@ -365,6 +367,25 @@ void deaf() {
   CHECK(chip.starts == 2 && clients.back().packets.size() == 1 && answers(clients.back(), BT_READ_VERSION) == 1);
 }
 
+// 芯片没有复位成功：拒绝，回答里没有结果，或者只说已经开始。这时没有分界，也要重启芯片，不能接着发新的连接的命令
+void refused() {
+  static const Bytes ways[] = {{4, 0x0e, 4, 1, 3, 0x0c, 0x0c}, {4, 0x0f, 4, 0x0c, 1, 3, 0x0c}, {4, 0x0e, 3, 1, 3, 0x0c}, {4, 0x0f, 4, 0, 1, 3, 0x0c}};
+  boot();
+  uint32_t unit = 0;
+  for (const Bytes &way : ways) {
+    const unsigned before = chip.starts, resets = chip.resets;
+    CHECK(!join(++unit) && !put(unit, command(BT_LE_SCAN, {1, 0})));
+    after(20);
+    chip.refusal = way;
+    leave(unit);
+    CHECK(!join(++unit) && !put(unit, command(BT_READ_VERSION)));
+    after(6000);
+    CHECK(chip.starts == before + 1 && chip.resets > resets && clients.back().packets.size() == 1 && answers(clients.back(), BT_READ_VERSION) == 1);
+    leave(unit);
+    after(61000);
+  }
+}
+
 // 复位没有回答，重启芯片也没有用：已经连上的新连接要知道
 void dead() {
   boot();
@@ -388,7 +409,7 @@ int main(int, char **arguments) {
     {"normal", normal}, {"timeout", [] { unsent(false, true); }}, {"bus", [] { unsent(true, true); }}, {"abort", [] { unsent(false, false); }},
     {"busy", [] { unstoppable(false); }}, {"dma", [] { unstoppable(true); }}, {"again", again}, {"reconnect", reconnect}, {"abandoned", abandoned},
     {"garbled", [] { garbled(true); }}, {"garbled-abort", [] { garbled(false); }}, {"overrun", [] { overrun(false); }}, {"overrun-dma", [] { overrun(true); }}, {"speed", speed},
-    {"full", full}, {"deaf", deaf}, {"dead", dead}, {"memory", memory},
+    {"full", full}, {"deaf", deaf}, {"refused", refused}, {"dead", dead}, {"memory", memory},
   };
   for (const auto &one : all) {
     if (arguments[1] && strcmp(arguments[1], one.name)) continue;

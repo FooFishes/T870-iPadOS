@@ -152,12 +152,13 @@ static void stalls(void) {
 static uint8_t *event;
 static unsigned resets;
 static bool speak;                                                     // 芯片回答复位
+static uint8_t good[] = {4, 0x0e, 4, 1, 3, 0x0c, 0}, *reset = good;
+static uint32_t reset_length = sizeof(good);
 static uint32_t old_or_reset(uint8_t **packet) {
-  static uint8_t reset[] = {4, 0x0e, 4, 1, 3, 0x0c, 0};
   if (waitingEvents) return chip_packet(packet);
   if (!resets || !speak) return 0;
   resets--; *packet = reset;
-  return sizeof(reset);
+  return reset_length;
 }
 static void count_resets(const uint8_t *packet, uint32_t length) { resets += length == 4 && packet[1] == 3 && packet[2] == 0x0c; send_packet(packet, length); }
 static void between(void) {
@@ -169,7 +170,7 @@ static void between(void) {
     if (busy) { waitingCommands = 1; STEPS(now + 5); CHECK(sent == 1 && sending()); }    // 正在发送前一个连接的命令，先等它发完
     bt_relay_restart(&relay); slow = false; CHECK(!relay.count);
     waitingEvents = 20; waitingCommands = 1; STEPS(now + 90 + busy * 100);
-    CHECK(sent == 1 + busy && resets == 1 && !delivered && !waitingEvents && waitingCommands == 1 && !relay.silent);
+    CHECK(sent == 1 + busy && resets == 1 && !delivered && !waitingEvents && waitingCommands == 1 && !relay.failed);
     speak = true; STEPS(now + 200);
     CHECK(!relay.clearing && !delivered && sent == 2 + busy && !waitingCommands);
     last = 23; waitingEvents = 1; STEPS(now + 50); CHECK(delivered == 1 && last == 24);
@@ -180,11 +181,23 @@ static void between(void) {
   speak = true; bt_relay_step(&relay, &both, now); CHECK(relay.clearing); bt_relay_step(&relay, &both, now); CHECK(!relay.clearing && !delivered);
   // 一直不回答
   fresh(); resets = 0; speak = false; bt_relay_restart(&relay);
-  STEPS(now + BT_RESET_LIMIT - 5); CHECK(!relay.silent); STEPS(now + 20); CHECK(relay.silent && relay.clearing && !delivered);
+  STEPS(now + BT_RESET_LIMIT - 5); CHECK(!relay.failed); STEPS(now + 20); CHECK(relay.failed && relay.clearing && !delivered);
   relay.owes = true; bt_relay_revive(&relay, true);
-  CHECK(!relay.silent && !relay.clearing && !relay.resets && !relay.owes && relay.count == 1 && !memcmp(relay.waiting[0].bytes, "\4\x10\1\0", 4));
+  CHECK(!relay.failed && !relay.clearing && !relay.resets && !relay.owes && relay.count == 1 && !memcmp(relay.waiting[0].bytes, "\4\x10\1\0", 4));
   STEPS(now + 10); CHECK(delivered == 1 && !relay.count);
   bt_relay_revive(&relay, false); CHECK(!relay.count);
+  // 回答了，但没有复位成功：新的连接的命令不能发出去。最后一种是“已经开始”，还要等真正的结果
+  static uint8_t bad[][7] = {{4, 0x0e, 4, 1, 3, 0x0c, 0x0c}, {4, 0x0f, 4, 0x0c, 1, 3, 0x0c}, {4, 0x0e, 3, 1, 3, 0x0c}, {4, 0x0f, 4, 0, 1, 3, 0x0c}};
+  for (unsigned i = 0; i < 4; i++) {
+    fresh(); resets = 0; speak = true; waitingCommands = 1; reset = bad[i]; reset_length = 3u + bad[i][2];
+    bt_relay_restart(&relay); STEPS(now + 100);
+    CHECK(relay.failed == (i < 3) && relay.clearing && sent == 1 && waitingCommands == 1 && !delivered);
+    STEPS(now + BT_RESET_LIMIT); CHECK(relay.failed && sent == 1 && waitingCommands == 1);
+    // 没有断开时，复位是系统自己要求的，结果交给它，由它决定
+    fresh(); resets = relay.resets = 1; STEPS(now + 100);
+    CHECK(!relay.failed && delivered == 1 && relay.resets == (i == 3));
+  }
+  reset = good; reset_length = sizeof(good);
 #undef STEPS
 }
 
