@@ -1,5 +1,5 @@
 // 向 RPMh（独立的供电管理硬件）提请求：给某一路供电设电压、开关，给某一段总线投票，或者读回当前值。
-// 几个驱动可以各有一个对象，硬件的请求组只有一个，由里面的锁轮流使用
+// 几个驱动可以各有一个对象，也可以用同一个请求组，由里面的锁轮流使用
 #pragma once
 #include "../Common/Registers.h"
 #include "PcieLogic.h"
@@ -9,7 +9,7 @@ struct RpmhCommand { uint32_t address, value; };
 class Rpmh {
 public:
   static constexpr unsigned most = 16;
-  // 立刻生效的请求组有两个，每个驱动用自己的一个，就不会互相打断
+  // 立刻生效的请求组有两个
   constexpr explicit Rpmh(unsigned number = 0) : group(number) {}
   bool start();
   bool find(const char *name, struct command_entry *entry) const { return database && command_db_find(database, databaseSize, name, entry); }
