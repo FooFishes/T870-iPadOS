@@ -52,7 +52,7 @@ uint32_t              finishing;           // 已经有人在做最后一步
 const char *volatile  step = "starting";   // 最后一步做到哪里
 uint32_t              syncsWanted, syncsDone;
 const char            *unsettled;          // 期限到了以后还差什么
-char                  forced[128];         // 期限到了时停在哪里
+char                  forced[200];         // 期限到了时停在哪里，还有多少没有做完
 bool                  limitPassed;
 const char *volatile  stage;               // reboot 走到哪里，没有调用时为空
 volatile int          rebootHowto;
@@ -193,8 +193,9 @@ void watch (void *, wait_result_t)
     supply = gts7l_battery_supply ();
     more = shutdown_wait_more (result, ++rounds, supply == 2);
   } while (more && !__atomic_load_n (&finishing, __ATOMIC_SEQ_CST));
-  snprintf (forced, sizeof (forced), "the time limit, %llu s after the shutdown began, stopped at: %s%s", (milliseconds () - began) / 1000,
-            stage ? stage : "stopping programs", supplies[supply]);
+  gts7l_ufs_progress (&commands, &accepted);
+  snprintf (forced, sizeof (forced), "the time limit, %llu s after the shutdown began, stopped at: %s%s; %u of %u writable volumes unmounted, %u requests waiting",
+            (milliseconds () - began) / 1000, stage ? stage : "stopping programs", supplies[supply], static_cast<unsigned> (__builtin_popcount (counted.released)), counted.before, accepted);
   if (__atomic_load_n (&finishing, __ATOMIC_SEQ_CST)) { return; }
   gts7l_gpu_stop ();
   gts7l_finish (restart ? kPERestartCPU : kPEHaltCPU, FINISH_LIMIT);

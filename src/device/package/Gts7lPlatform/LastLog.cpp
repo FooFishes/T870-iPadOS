@@ -120,7 +120,13 @@ void prepare (void *mode, wait_result_t)
   if (good) { last_ready (&turn); }
   LOG ("last record %s, previous start %s", good ? "ready" : "unavailable", previous ? "left one" : "left none");
   // 存文件时随时可能重启。从这里到清空之间已经写了新的，就不能再清
-  if (previous && save (bytes, size) && last_clear_begin (&turn)) {
+  const bool    saved = previous && save (bytes, size);
+  if (saved) {
+    // 上一次没有收尾完时，这里是恢复的结果：文件系统退回它最后一个完整的状态，数据卷又挂上了，刚刚那次写入也得到了闪存的确认
+    char  text[200];
+    if (!last_ended (bytes, size, text, sizeof (text))) { LOG ("the previous start did not end completely (%s); the data volume is mounted and takes writes again", text); }
+  }
+  if (saved && last_clear_begin (&turn)) {
     empty (area, size);
     if (put (area)) { __atomic_store_n (&unsaved, false, __ATOMIC_SEQ_CST); }
     last_clear_end (&turn);
@@ -145,7 +151,7 @@ void fill (uint8_t *bytes, size_t length)
   proc_selfname (name, sizeof (name));
   used += scnprintf (text, length, "%s%u after %u s, process %s, called from", later ? LAST_LATER : LAST_FIRST, restartType, seconds (), name);
   for (uintptr_t caller : callers) { used += scnprintf (text + used, length - used, " %lx", caller); }
-  used += scnprintf (text + used, length - used, "\nended by: %s\nstorage: %s\nvolumes: %s\n---- panic\n", endedBy, storageProblem ? storageProblem : "everything written", volumeState);
+  used += scnprintf (text + used, length - used, "\nended by: %s" LAST_STORAGE "%s" LAST_VOLUMES "%s\n---- panic\n", endedBy, storageProblem ? storageProblem : LAST_WRITTEN, volumeState);
 
   size_t  panicked = debug_buf_base && debug_buf_ptr > debug_buf_base ? static_cast<size_t> (debug_buf_ptr - debug_buf_base) : 0;
   if (panicked > length / 4) { panicked = length / 4; }

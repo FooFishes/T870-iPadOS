@@ -11,6 +11,30 @@ size_t last_newest(const uint8_t *area, size_t size) {
   return starts(area, LAST_FIRST, LENGTH(LAST_FIRST)) ? 0 : size;
 }
 
+// 从 at 开始找 name，把它后面直到行尾的内容接在 text 后面。内容正好是 wanted 时返回 true
+static bool ended(const uint8_t *area, size_t size, size_t at, const char *name, size_t length, const char *wanted, char *text, size_t room) {
+  size_t used = __builtin_strlen(text), same = 0;
+  enum { Head = 1024 };                                  // 这几行都在开头
+  const size_t end = size - at > Head ? at + Head : size;
+  while (at + length < end && !starts(area + at, name, length)) at++;
+  if (at + length >= end) return false;
+  if (used && used + 2 < room) { text[used++] = ','; text[used++] = ' '; }
+  for (size_t i = 1; i < length && used + 1 < room; i++) if (name[i] != ':') text[used++] = (char)area[at + i];
+  for (at += length; at < end && area[at] != '\n'; at++) {
+    if (used + 1 < room) text[used++] = (char)area[at];
+    if (same <= __builtin_strlen(wanted)) same = wanted[same] && (char)area[at] == wanted[same] ? same + 1 : (size_t)-1;
+  }
+  text[used] = 0;
+  return same == __builtin_strlen(wanted);
+}
+bool last_ended(const uint8_t *area, size_t size, char *text, size_t room) {
+  const size_t at = last_newest(area, size);
+  text[0] = 0;
+  if (at == size) return false;
+  const bool storage = ended(area, size, at, LAST_STORAGE, LENGTH(LAST_STORAGE), LAST_WRITTEN, text, room);
+  return ended(area, size, at, LAST_VOLUMES, LENGTH(LAST_VOLUMES), LAST_LEFT, text, room) && storage;
+}
+
 size_t last_length(const uint8_t *bytes, size_t size) {
   while (size > 1 && bytes[size - 1] == '\n' && bytes[size - 2] == '\n') size--;
   return size;

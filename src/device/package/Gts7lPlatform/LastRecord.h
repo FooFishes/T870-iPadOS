@@ -20,6 +20,12 @@ extern "C" {
 size_t last_newest(const uint8_t *area, size_t size);
 // 把最新的一条放到前一半，放不下时去掉控制台日志里较早的部分。没有记录时什么都不做
 void last_keep(uint8_t *area, size_t size);
+// 最新一条记录里，闪存和各个卷最后的情况。都收尾好了返回 true。结果写进 text，内容是 “storage …, volumes …”
+#define LAST_STORAGE "\nstorage: "
+#define LAST_VOLUMES "\nvolumes: "
+#define LAST_WRITTEN "everything written"
+#define LAST_LEFT    "unmounted"
+bool last_ended(const uint8_t *area, size_t size, char *text, size_t room);
 // 去掉末尾填充的换行之后的长度，留一个换行
 size_t last_length(const uint8_t *bytes, size_t size);
 

@@ -54,6 +54,27 @@ int main(void) {
   memset(area, 'x', SIZE); memcpy(area, LAST_FIRST, sizeof LAST_FIRST - 1);
   last_keep(area, SIZE); CHECK(area[HALF - 1] == 'x' && area[HALF] == '\n' && area[SIZE - 1] == '\n');
   memset(area, '\n', SIZE); CHECK(last_length(area, SIZE) == 1);
+  // 上一次收尾好了没有
+  static const struct { const char *text; bool clean; const char *told; } ends[] = {
+    {LAST_FIRST "0 after 9 s\nended by: the system\nstorage: everything written\nvolumes: unmounted\n---- panic\n", true, "storage everything written, volumes unmounted"},
+    {LAST_FIRST "0 after 9 s\nended by: the system\nstorage: everything written\nvolumes: unmounted?\n---- panic\n", false, "storage everything written, volumes unmounted?"},
+    {LAST_FIRST "0 after 9 s\nended by: the system\nstorage: everything\nvolumes: unmounted\n---- panic\n", false, "storage everything, volumes unmounted"},
+    {LAST_FIRST "1 after 9 s\nended by: autoreset\nstorage: everything written\nvolumes: in use\n---- panic\n", false, "storage everything written, volumes in use"},
+    {LAST_FIRST "1 after 9 s\nstorage: requests did not stop\nvolumes: unmounting volumes\n", false, "storage requests did not stop, volumes unmounting volumes"},
+    {LAST_FIRST "1 after 9 s\nvolumes: unmounted\n", false, "volumes unmounted"},
+    {LAST_FIRST "1 after 9 s", false, ""}, {"no record, boot 12", false, ""}};
+  for (unsigned i = 0; i < sizeof ends / sizeof *ends; i++) {
+    char told[200], little[24];
+    memset(area, '\n', SIZE); memcpy(area, ends[i].text, strlen(ends[i].text));
+    CHECK(last_ended(area, SIZE, told, sizeof told) == ends[i].clean && !strcmp(told, ends[i].told));
+    CHECK(last_ended(area, SIZE, little, sizeof little) == ends[i].clean && strlen(little) < sizeof little && !strncmp(little, ends[i].told, strlen(little)));
+  }
+  // 两条都在时看更新的那一条
+  memset(area, '\n', SIZE); memcpy(area, ends[0].text, strlen(ends[0].text));
+  const char *const later = LAST_LATER "7 after 1 s\nstorage: x\nvolumes: y\n";
+  memcpy(area + HALF, later, strlen(later));
+  char told[200];
+  CHECK(!last_ended(area, SIZE, told, sizeof told) && !strcmp(told, "storage x, volumes y"));
   // 清空旧记录和重启赶在一起。没有准备好时不能写；接手以后不能再清空；正在清空时先等，等不到才强行接手
   struct last_gate g = {0};
   CHECK(last_take(&g, false) == LAST_OFF && last_take(&g, true) == LAST_OFF && !last_clear_begin(&g));
