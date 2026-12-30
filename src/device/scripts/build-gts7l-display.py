@@ -272,7 +272,7 @@ def main():
     component = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
     presenter = component.with_name('NativeGOPPresenter.cpp')
     objects = [compile_object(path) for path in (component, presenter, PACKAGE / 'Gts7lDisplay.cpp', PACKAGE / 'Backlight.cpp',
-                                                 PACKAGE / 'Scanout.cpp', PACKAGE / 'Screenshot.cpp')]
+                                                 PACKAGE / 'Scanout.cpp', PACKAGE / 'ColorMatch.cpp', PACKAGE / 'Screenshot.cpp')]
     link = OUT / 'PanelLink.o'
     ufs.compile_core(PACKAGE / 'PanelLink.c', link)
     objects.append(link)

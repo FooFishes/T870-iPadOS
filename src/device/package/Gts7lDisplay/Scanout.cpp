@@ -32,6 +32,7 @@ IOMemoryDescriptor *native_gop_handoff_memory(void);
 int sheng_dpu_vblank_register(void (*callback)(void *), void *context);
 void sheng_dpu_vblank_arm(bool enable);
 uint64_t sheng_dpu_vblank_last_abs(void);
+void gts7l_color_start(volatile uint32_t *controller, uint32_t path);   // ColorMatch.cpp
 void gts7l_scanout_start(uint64_t base, uint64_t bytes);
 void gts7l_scanout_show_first(void);
 void gts7l_scanout_report(void);
@@ -193,7 +194,9 @@ void gts7l_scanout_start(uint64_t base, uint64_t bytes) {
   frameBytes = round_page_64(bytes);
   logState();
   lock = IOLockAlloc();
-  const bool ready = lock && findPath() && startRefresh();
+  const bool found = lock && findPath();
+  if (found) gts7l_color_start(dpu.base, path);
+  const bool ready = found && startRefresh();
   active = ready && mode == 2;
   LOG("%s, frames at %llx and %llx, path %x, pipes %x", active ? "two frames" : "one frame", firstFrame, firstFrame + frameBytes, path, flushBits);
 }
