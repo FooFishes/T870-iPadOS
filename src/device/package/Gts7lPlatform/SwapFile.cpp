@@ -5,9 +5,9 @@
 //
 // 启动参数
 //   gts7l-swap=1            启用。要同时有 kern.swap_all_apps=1 和 vm_compressor=4，内核才会使用交换文件
-//   gts7l-swap-test=<MiB>   只用于测试：占住这么多可以换出的内存，写满压缩不了的内容，反复读回核对 20 轮，然后释放。
-//                           每一轮写出这期间换出、换入了多少页；一直是 0 就说明内存还够，什么也没有验证
-//                           内存不够时系统会先结束后台程序，所以不要和别的测试一起做
+//   gts7l-swap-test=<MiB>   只用于测试：从空闲内存里拿走这么多，两分钟以后还回去，等于换成一台内存更小的平板。
+//                           iPadOS 只换出应用的内存（kern.swap_all_apps），驱动自己占的内存从来不换出，
+//                           所以这期间要打开几个应用。每 10 秒写出换出、换入了多少页；一直是 0 就是没有用到交换文件
 //   gts7l-swap-test-at=<秒> 开机多久以后开始测试，默认 90
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
@@ -17,9 +17,11 @@ extern "C" {
 #include <sys/vnode.h>
 extern int       vm_swapfile_create_needed;   // 只用它的地址，建文件的线程在上面等待
 extern int       vm_num_swap_files;
-extern vm_map_t  kernel_map;
-kern_return_t    kmem_alloc_pageable_external (vm_map_t map, vm_offset_t *address, vm_size_t size);
-void             kmem_free_external (vm_map_t map, vm_offset_t address, vm_size_t size);
+extern unsigned  vm_page_free_count, vm_page_free_min;
+extern uint32_t  vm_page_donate_count;        // 还没有压缩的、可以换出的页
+extern uint32_t  c_late_swapout_count;        // 压缩以后等着换出的段
+struct vm_page   *vm_page_grab (void);
+void             vm_page_release (struct vm_page *page, boolean_t queuesLocked);
 void             gts7l_swap_start (void);
 }
 
@@ -33,58 +35,38 @@ static bool HaveSwapFolder ()
   return writable;
 }
 
-// 第 page 页应有的内容。每页都不同，也没有规律，所以既压缩不了，也不会读到别的页却没有发现
-static uint64_t next (uint64_t *state)
+static void ReportSwap (unsigned taken)
 {
-  *state ^= *state << 13; *state ^= *state >> 7; *state ^= *state << 17;
-  return *state;
+  vm_statistics64_data_t  now = {};
+  mach_msg_type_number_t  size = HOST_VM_INFO64_COUNT;
+  if (vm_stats (&now, &size) != KERN_SUCCESS) { IOLog ("Gts7lPlatform: swap test: the counters cannot be read\n"); return; }
+  IOLog ("Gts7lPlatform: swap test: %u MiB taken, %u free; %llu pages swapped out and %llu in since the start; %u pages and %u segments may be swapped out\n",
+         taken, static_cast<unsigned> (ptoa_64 (vm_page_free_count) >> 20), now.swapouts, now.swapins, vm_page_donate_count, c_late_swapout_count);
 }
-static uint64_t seed (uint64_t page) { return (page + 1) * 0x9e3779b97f4a7c15ull; }
 
 static void TestSwap (void *, wait_result_t)
 {
-  constexpr unsigned  chunk = 256, most = 32;          // 每块 256 MiB，最多 8 GiB
-  constexpr size_t    words = (chunk << 20) / sizeof (uint64_t), pageWords = PAGE_MAX_SIZE / sizeof (uint64_t);
-  static uint64_t     *blocks[most];
-  unsigned            wanted = 0, at = 90, count = 0;
+  constexpr unsigned  perMiB = (1u << 20) / PAGE_MAX_SIZE;
+  unsigned            wanted = 0, at = 90, taken = 0;
   PE_parse_boot_argn ("gts7l-swap-test", &wanted, sizeof (wanted));
   PE_parse_boot_argn ("gts7l-swap-test-at", &at, sizeof (at));
+  wanted = min (wanted, 6144u) * perMiB;
+  struct vm_page  **pages = IONewZero (struct vm_page *, wanted);
+  if (pages == nullptr) { IOLog ("Gts7lPlatform: swap test: NOT run, no memory for the list\n"); return; }
   uint64_t  uptime;
   absolutetime_to_nanoseconds (mach_absolute_time (), &uptime);
   if (uptime / NSEC_PER_SEC < at) { IOSleep ((at - static_cast<unsigned> (uptime / NSEC_PER_SEC)) * 1000); }
-  for (; (count < most) && (count * chunk < wanted); count++) {
-    // 不用 IOMallocPageable：它和所有驱动共用 16 个 96 MiB 的区域，占满了别的驱动就申请不到
-    vm_offset_t  address = 0;
-    if (kmem_alloc_pageable_external (kernel_map, &address, chunk << 20) != KERN_SUCCESS) { break; }
-    uint64_t  *block = blocks[count] = reinterpret_cast<uint64_t *> (address);
-    for (size_t i = 0; i < words; i += pageWords) {
-      uint64_t  state = seed (count * (words / pageWords) + i / pageWords);
-      for (size_t k = 0; k < pageWords; k++) { block[i + k] = next (&state); }
-    }
-    if (count % 4 == 3) { IOLog ("Gts7lPlatform: swap test: %u of %u MiB written\n", (count + 1) * chunk, wanted); }
+  ReportSwap (0);
+  for (unsigned tenth = 1; tenth <= 1200; tenth++) {
+    // 拿到刚好低于 vm_page_free_min 为止：这时内核会叫醒回收线程，腾出来以后再接着拿。别人始终还有保留的页可用
+    while ((taken < wanted) && (vm_page_free_count >= vm_page_free_min) && ((pages[taken] = vm_page_grab ()) != nullptr)) { taken++; }
+    IOSleep (100);
+    if (tenth % 100 == 0) { ReportSwap (taken / perMiB); }
   }
-  if (count == 0) { IOLog ("Gts7lPlatform: swap test: NOT run, no memory to hold\n"); return; }
-  IOLog ("Gts7lPlatform: swap test: holding %u of %u MiB\n", count * chunk, wanted);
-  for (unsigned round = 1; round <= 20; round++) {
-    uint64_t  pages = 0, wrong = 0, before, after;
-    absolutetime_to_nanoseconds (mach_absolute_time (), &before);
-    for (unsigned n = 0; n < count; n++) {
-      for (size_t i = 0; i < words; i += pageWords, pages++) {
-        uint64_t  state = seed (n * (words / pageWords) + i / pageWords), different = 0;
-        for (size_t k = 0; k < pageWords; k++) { different |= blocks[n][i + k] ^ next (&state); }
-        if ((different != 0) && (wrong++ < 8)) { IOLog ("Gts7lPlatform: swap test: page %llu is WRONG\n", pages); }
-      }
-    }
-    absolutetime_to_nanoseconds (mach_absolute_time (), &after);
-    vm_statistics64_data_t  swapped = {};
-    mach_msg_type_number_t  size = HOST_VM_INFO64_COUNT;
-    const bool              counted = vm_stats (&swapped, &size) == KERN_SUCCESS;
-    IOLog ("Gts7lPlatform: swap test: round %u, %llu pages read back, %llu WRONG, %llu ms, %lld pages swapped out and %lld in since the start\n", round, pages, wrong,
-           (after - before) / NSEC_PER_MSEC, counted ? static_cast<int64_t> (swapped.swapouts) : -1, counted ? static_cast<int64_t> (swapped.swapins) : -1);
-    IOSleep (5000);
-  }
-  while (count > 0) { kmem_free_external (kernel_map, reinterpret_cast<vm_offset_t> (blocks[--count]), chunk << 20); }
-  IOLog ("Gts7lPlatform: swap test: finished, the memory is free again\n");
+  for (unsigned i = 0; i < taken; i++) { vm_page_release (pages[i], false); }
+  IODelete (pages, struct vm_page *, wanted);
+  IOLog ("Gts7lPlatform: swap test: finished, the memory is given back\n");
+  ReportSwap (0);
 }
 
 static void PrepareSwap (void *, wait_result_t)
