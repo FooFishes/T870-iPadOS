@@ -7,7 +7,8 @@
   --remember 0|1|2           0 不访问闪存（默认）；1 读取上次的选择；2 另外保存新的选择
   --qemu                     选择程序编译成 QEMU 测试版，这样的镜像不能上机
 
-iPadOS 的 boot.img 由 src/uefi/build.sh 生成。环境变量 UEFI 是 Mu-Silicium 目录，从中取屏幕字体。
+iPadOS 的 boot.img 由 src/uefi/build.sh 生成。环境变量 UEFI 是 Mu-Silicium 目录（默认在 WORK 里，WORK 默认 ~/unixnu），从中取屏幕字体。
+输出不能是任何一个输入。先在内存里做好并核对，再换掉原来的输出；失败时原来的文件不变。
 输出和 boot 分区一样大（68 MiB），含有三星、苹果的程序，不得提交。做好后用 verify.py 检查。
 
 镜像里的内核 = 安卓内核（只改第一条指令）+ 选择程序 + BootShim 和 UEFI + iPadOS 的 payload，整个用 gzip 压缩。
@@ -61,7 +62,39 @@ def gunzip(blob):
     if blob[:2] != b"\x1f\x8b":
         return blob, b""
     d = zlib.decompressobj(31)
-    return d.decompress(blob) + d.flush(), d.unused_data
+    try:
+        data = d.decompress(blob)
+    except zlib.error as error:
+        sys.exit(f"gzip 数据损坏：{error}")
+    if not d.eof:                        # 少了结尾时 zlib 不报错，照样给出前面的内容
+        sys.exit("gzip 数据不完整")
+    return data, d.unused_data
+
+
+def separate(*paths):
+    """这些路径要各不相同。换个写法、符号链接和硬链接指向同一个文件也不行。"""
+    for i, one in enumerate(paths):
+        for two in paths[i + 1:]:
+            if one.resolve() == two.resolve() or one.exists() and two.exists() and one.samefile(two):
+                sys.exit(f"{one} 和 {two} 是同一个文件")
+
+
+def publish(files):
+    """先把每个文件写到旁边的临时文件并读回核对，全部成功再依次换上。"""
+    parts = []
+    try:
+        for path, data in files:
+            target = path.resolve()
+            part = target.with_name(f"{target.name}.part{os.getpid()}")
+            parts.append((part, target))
+            part.write_bytes(data)
+            if part.read_bytes() != data:
+                sys.exit(f"{path} 写入后读回不一致")
+        for part, target in parts:
+            os.replace(part, target)
+    finally:
+        for part, _ in parts:
+            part.unlink(missing_ok=True)
 
 
 def font_header(uefi):
@@ -75,8 +108,8 @@ def font_header(uefi):
             "static const uint8_t font[][FONT_HEIGHT] = {\n" + "".join(f"  {{{r}}},\n" for r in rows) + "};\n")
 
 
-def compile_stage(uefi, qemu, keep=None):
-    """编译选择程序，返回按基址 0 排好的内容。"""
+def compile_stage(uefi, qemu):
+    """编译选择程序，返回按基址 0 排好的内容，和带符号的 ELF 文件。"""
     package = HERE.parent / "uefi/Platforms/Samsung/gts7lwifiPkg/Include"
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
@@ -92,9 +125,7 @@ def compile_stage(uefi, qemu, keep=None):
         if " U " in subprocess.run(["llvm-nm", elf], check=True, capture_output=True, text=True).stdout:
             sys.exit("选择程序里有没有定义的符号")
         subprocess.run(["llvm-objcopy", "-O", "binary", "--only-section=.stage", elf, work / "stage.bin"], check=True)
-        if keep:
-            keep.write_bytes(elf.read_bytes())
-        return (work / "stage.bin").read_bytes()
+        return (work / "stage.bin").read_bytes(), elf.read_bytes()
 
 
 def combine(android, stage, firmware, payload, choice, timeout, remember):
@@ -139,7 +170,7 @@ def main():
     a = p.parse_args()
     if not 1 <= a.timeout <= 60:
         sys.exit("等待时间要在 1 到 60 秒之间")
-    a.output.unlink(missing_ok=True)       # 中途失败时不留下上一次的结果
+    separate(a.android, a.ipados, a.output, *([a.elf] if a.elf else []))
 
     whole, version, android, end = boot_image(a.android)
     if version != 2 or len(whole) != PARTITION or whole[-64:-60] != b"AVBf":
@@ -151,10 +182,13 @@ def main():
         sys.exit("iPadOS 镜像里没有 BootShim 和 payload")
 
     kernel, _ = gunzip(android["kernel"])
-    stage = compile_stage(os.environ.get("UEFI", Path.home() / "unixnu/Mu-Silicium"), a.qemu, a.elf)
+    work = Path(os.environ.get("WORK") or Path.home() / "unixnu")
+    stage, elf = compile_stage(os.environ.get("UEFI") or work / "Mu-Silicium", a.qemu)
     image = combine(kernel, stage, firmware, payload, CHOICES[a.default], int(a.timeout * 1000), a.remember)
     squeeze = zlib.compressobj(9, zlib.DEFLATED, 31)
     packed = squeeze.compress(image) + squeeze.flush()
+    if gunzip(packed) != (image, b""):
+        sys.exit("压缩后解不出原来的内容")
 
     header = bytearray(whole[:PAGE])
     struct.pack_into("<I", header, 8, len(packed))
@@ -168,7 +202,7 @@ def main():
         sys.exit(f"镜像太大：{len(out)} 字节，最多 {vbmeta}")
     used = len(out)
     out = out.ljust(vbmeta, b"\0") + whole[vbmeta:]
-    a.output.write_bytes(out)
+    publish([(a.output, bytes(out)), *([(a.elf, elf)] if a.elf else [])])
     print(f"安卓内核 {len(kernel)}，选择程序 {len(stage)}，UEFI {len(firmware)}，payload {len(payload)}；解压后 {len(image)}，压缩后 {len(packed)} 字节")
     print(f"{a.output}：用了 {used / 1e6:.1f} MB，上限 {vbmeta / 1e6:.1f} MB；默认 {a.default}，等待 {a.timeout:g} 秒，remember {a.remember}" + ("，QEMU 测试版" if a.qemu else ""))
 
