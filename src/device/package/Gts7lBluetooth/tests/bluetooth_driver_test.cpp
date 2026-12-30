@@ -1,0 +1,251 @@
+// 运行整个驱动：串口停住、DMA 出错。run.sh 对每个情形各运行一次，SHOW=1 时显示驱动的日志
+#include "bluetooth_fakes.h"
+#include "BluetoothProtocol.h"
+#include "../Gts7lPcie/PcieDevice.h"
+
+Scheduler scheduler;
+std::vector<std::string> lines;
+uint8_t shared[8192];
+int gIODTPlane;
+void *const kernel_task = nullptr;
+
+[[noreturn]] void failed(int line, const std::string &what) {
+  printf("第 %d 行：%s（%.3f 秒）\n", line, what.c_str(), static_cast<double>(scheduler.now) / 1e6);
+  for (size_t i = lines.size() > 12 ? lines.size() - 12 : 0; i < lines.size(); i++) printf("  %s", lines[i].c_str());
+  fflush(stdout);
+  _exit(1);
+}
+unsigned logged(const char *text) { return static_cast<unsigned>(std::count_if(lines.begin(), lines.end(), [&](const auto &line) { return line.find(text) != std::string::npos; })); }
+
+namespace pcie { bool connect() { return true; } bool powered() { return true; } }
+extern "C" void gts7l_clock_vote(uint32_t) {}
+extern "C" bool gts7l_serial_group_open(void) { return true; }
+extern "C" void gts7l_bluetooth_start(void);
+bool PE_parse_boot_argn(const char *, void *value, int) { *static_cast<uint32_t *>(value) = 2; return true; }
+
+// 最小的固件和设置文件
+asm(R"(.data
+.globl gts7l_bluetooth_patch_start, gts7l_bluetooth_patch_end, gts7l_bluetooth_settings_start, gts7l_bluetooth_settings_end
+gts7l_bluetooth_patch_start: .byte 1, 0x54, 2, 0
+.fill 10, 1, 0
+.byte 1
+.fill 585, 1, 0x55
+gts7l_bluetooth_patch_end: .byte 0
+gts7l_bluetooth_settings_start: .byte 2, 46, 0, 0
+.byte 2, 0, 6, 0
+.fill 14, 1, 0
+.byte 17, 0, 3, 0
+.fill 11, 1, 0
+.byte 27, 0, 1, 0
+.fill 9, 1, 0
+gts7l_bluetooth_settings_end: .byte 0
+.text
+)");
+
+// ---- 芯片 ----
+
+typedef std::vector<uint8_t> Bytes;
+struct Chip {
+  bt_framer in = {};
+  bool on = false, fast = false, dead = false;                     // dead：不再回答
+  bool scanning = false;                                           // 不断发来 40 字节的事件，直到复位
+  unsigned starts = 0, resets = 0, commands = 0, unanswered = 0;   // unanswered：不回答接下来的几次复位
+  uint64_t delay = 200;                                            // 收到命令多久以后回答，微秒
+  uint64_t gap = 0;                                                // 一个包发到一半时停顿多久
+  std::deque<std::pair<uint64_t, uint8_t>> out;                    // 每个字节什么时候到达
+  uint64_t nextScan = 0;
+
+  void say(const Bytes &packet, uint64_t after) {
+    uint64_t at = std::max(scheduler.now + after, out.empty() ? 0 : out.back().first);
+    for (size_t i = 0; i < packet.size(); i++) out.emplace_back(at += (i == packet.size() / 2 ? gap : 0) + 3, packet[i]);
+  }
+  void complete(uint16_t opcode, Bytes values, uint64_t after) {
+    Bytes event = {4, 0x0e, static_cast<uint8_t>(values.size() + 3), 1, static_cast<uint8_t>(opcode), static_cast<uint8_t>(opcode >> 8)};
+    event.insert(event.end(), values.begin(), values.end());
+    say(event, after);
+  }
+  void power(bool to) {
+    if (to && !on) { *this = {.on = true, .dead = dead, .starts = starts + 1, .resets = resets, .commands = commands, .unanswered = unanswered, .delay = delay, .gap = gap}; }
+    if (!to) { on = scanning = false; out.clear(); }
+  }
+  void feed(uint8_t byte, bool atFast) {
+    if (!on || atFast != fast || !bt_frame(&in, byte) || dead) return;
+    const uint8_t *p = in.packet;
+    if (p[0] != BT_COMMAND) return;
+    const uint16_t opcode = static_cast<uint16_t>(p[1] | p[2] << 8);
+    commands++;
+    if (opcode == QCA_PATCH && p[4] == QCA_TELL_VERSION) return complete(opcode, {0, 0x19, 12, 0x10, 0, 0, 0, 0x2b, 0x0d, 0, 2, 0, 2, 0x0a, 0x40}, delay);
+    if (opcode == QCA_PATCH) { if (p[5] != QCA_SEGMENT) complete(opcode, {0, QCA_SEND}, delay); return; }
+    if (opcode == QCA_SPEED) { fast = true; return; }
+    if (opcode == BT_READ_VERSION) return complete(opcode, {0, 11, 0, 0, 11, 0x1d, 0, 0xee, 0x5d}, delay);
+    if (opcode == BT_RESET) { resets++; scanning = false; if (unanswered) { unanswered--; return; } }
+    if (opcode == BT_LE_SCAN) { scanning = p[4]; nextScan = scheduler.now; }
+    complete(opcode, {0}, delay);
+  }
+  void advance() {
+    for (; scanning && nextScan <= scheduler.now; nextScan += 3000) { Bytes event(43, 0xee); event[0] = 4; event[1] = BT_LE_EVENT; event[2] = 40; event[3] = 2; say(event, 0); }
+  }
+} chip;
+
+// ---- 串口引擎 ----
+
+struct Engine {
+  bool active = false, fast = false, receiving = false;
+  bool stuck = false, busError = false;                            // 对方一直不让发；下一次发送时 DMA 出错
+  bool cancels = true, aborts = true, resets = true;               // 这几种停止的办法有没有用
+  unsigned reused = 0;                                             // 引擎还在读缓冲区的时候，内容或者命令被改了
+  uint32_t status = 0, dma = 0, dmaIn = 0, received = 0, length = 0;
+  uint64_t done = 0, slow = 0;                                     // slow：每个包多用多少微秒
+  Bytes sending;
+
+  void feed(size_t count) { for (size_t i = 0; i < count; i++) chip.feed(sending[i], fast); }
+  void stop(uint32_t bit) { if (active) { feed(length / 2); active = false; } status |= bit; }
+  void advance() {
+    chip.advance();
+    if (active && !sending.empty() && memcmp(shared, sending.data(), length)) { reused++; sending.assign(shared, shared + length); }
+    if (active && !sending.empty() && !stuck && scheduler.now >= done) {
+      if (busError) { dma |= 4; return; }
+      active = false; status |= 1; dma |= 1;
+      feed(length);
+    }
+  }
+  uint32_t read(unsigned offset) {
+    advance();
+    switch (offset) {
+    case 0x40: return active;
+    case 0x68: return 0x203;
+    case 0xe28: return 0x20204800;
+    case 0x610: return status;
+    case 0x640: return 1u << 4;
+    case 0xc40: return dma;
+    case 0xd54: return received;
+    case 0xd40:
+      if (receiving && !chip.out.empty() && chip.out.front().first <= scheduler.now) {
+        for (received = 0; received < 2048 && !chip.out.empty() && chip.out.front().first <= scheduler.now; chip.out.pop_front()) shared[4096 + received++] = chip.out.front().second;
+        receiving = false; dmaIn |= 3;
+      }
+      return dmaIn;
+    default: return 0;
+    }
+  }
+  void write(unsigned offset, uint32_t value) {
+    advance();
+    switch (offset) {
+    case 0x270: if (active) reused++; else length = value; break;
+    case 0x600: if (active) reused++; else { active = true; status = 0; sending.clear(); } break;
+    case 0x604: if ((value & 4) && cancels) stop(1 << 4); if ((value & 2) && aborts) stop(1 << 5); break;
+    case 0x618: status &= ~value; break;
+    case 0xc3c: sending.assign(shared, shared + length); done = scheduler.now + slow + length * 10ull * 1000000 / (fast ? 3200000 : 115200); break;
+    case 0xc44: dma &= ~value; break;
+    case 0xc58: if (resets) { dma |= 8; } break;
+    case 0xd3c: receiving = true; dmaIn = 0; break;
+    case 0xd44: dmaIn &= ~value; break;
+    case 0xd58: dmaIn |= 8; receiving = false; break;
+    }
+  }
+} engine;
+
+uint32_t readRegister(uint64_t address) {
+  if (address >= 0x998000 && address < 0x99c000) return engine.read(static_cast<unsigned>(address - 0x998000));
+  return address == 0x9c0004 ? 0x20050000 : 0;
+}
+void writeRegister(uint64_t address, uint32_t value) {
+  if (address >= 0x998000 && address < 0x99c000) engine.write(static_cast<unsigned>(address - 0x998000), value);
+  if (address == 0x117738) engine.fast = value == 64;
+  if (address == 0xf54c004) chip.power(value & 2);
+}
+
+// ---- 系统的蓝牙服务 ----
+
+kern_ctl_reg control;
+errno_t ctl_register(kern_ctl_reg *registration, kern_ctl_ref *out) { control = *registration; *out = nullptr; return 0; }
+struct Client { uint32_t unit; std::vector<Bytes> packets; };
+std::deque<Client> clients;
+errno_t ctl_enqueuedata(kern_ctl_ref, uint32_t unit, void *data, size_t length, uint32_t) {
+  const uint8_t *from = static_cast<uint8_t *>(data);
+  for (Client &c : clients) if (c.unit == unit) { c.packets.emplace_back(from, from + length); return 0; }
+  return EINVAL;
+}
+void after(double milliseconds) { scheduler.block(scheduler.now + static_cast<uint64_t>(milliseconds * 1000)); }
+errno_t join(uint32_t unit) { sockaddr_ctl address = {unit}; clients.push_back({unit, {}}); const errno_t e = control.ctl_connect(nullptr, &address, nullptr); if (e) clients.pop_back(); return e; }
+void leave(uint32_t unit) { control.ctl_disconnect(nullptr, unit, nullptr); }
+errno_t put(uint32_t unit, const Bytes &bytes) { return control.ctl_send(nullptr, unit, nullptr, new mbuf{bytes}, 0); }
+Bytes command(uint16_t opcode, Bytes values = {}) { Bytes c(BT_COMMAND_BYTES); c.resize(bt_command(c.data(), opcode, values.data(), static_cast<uint8_t>(values.size()))); return c; }
+unsigned answers(const Client &c, uint16_t opcode) { uint8_t status; return static_cast<unsigned>(std::count_if(c.packets.begin(), c.packets.end(), [&](const Bytes &p) { return bt_answers(p.data(), static_cast<uint32_t>(p.size()), opcode, &status); })); }
+unsigned errors(const Client &c) { return static_cast<unsigned>(std::count(c.packets.begin(), c.packets.end(), Bytes{4, 0x10, 1, 0})); }
+void boot() {
+  gts7l_bluetooth_start();
+  after(5000);
+  CHECK(logged("interface registered") == 1 && chip.starts == 1);
+}
+
+// ---- 情形 ----
+
+void normal() {
+  boot();
+  CHECK(!join(1) && !put(1, command(BT_RESET)) && !put(1, command(BT_READ_VERSION)));
+  after(50);
+  CHECK(answers(clients[0], BT_RESET) == 1 && answers(clients[0], BT_READ_VERSION) == 1 && clients[0].packets.size() == 2 && join(2) == EBUSY);
+  after(61000);
+  CHECK(logged("rounds in a minute") == 1 && chip.starts == 1 && !engine.reused);
+}
+
+// 一个包没有发完。芯片只收到一半，所以要重新启动它，并告诉系统；期间不能再碰缓冲区
+void unsent(bool bus, bool cancels) {
+  boot();
+  CHECK(!join(1) && !put(1, command(BT_RESET)));
+  after(50);
+  engine.stuck = !bus; engine.busError = bus; engine.cancels = cancels;
+  for (int i = 0; i < 5; i++) CHECK(!put(1, command(BT_READ_ADDRESS, {static_cast<uint8_t>(i)})));
+  after(700);
+  CHECK(!engine.reused && !engine.active);
+  CHECK(put(1, command(BT_READ_ADDRESS)) == EIO);                  // 已经停用，写入的一方马上知道
+  engine.stuck = engine.busError = false; engine.cancels = true;
+  after(10000);
+  CHECK(chip.starts > 1 && chip.starts <= 4 && errors(clients[0]) == 1 && !answers(clients[0], BT_READ_ADDRESS));
+  CHECK(!put(1, command(BT_READ_VERSION)));                        // 恢复以后，同一个连接还能用
+  after(50);
+  CHECK(answers(clients[0], BT_READ_VERSION) == 1 && !engine.reused);
+}
+
+// 引擎和 DMA 停不下来：整个接口停用，不碰缓冲区，也不反复重启芯片。以后好了，有人要用时自己恢复
+void unstoppable(bool resets) {
+  boot();
+  CHECK(!join(1));
+  engine.stuck = true; engine.cancels = engine.aborts = resets; engine.resets = !resets;
+  CHECK(!put(1, command(BT_READ_ADDRESS)));
+  after(8000);
+  CHECK(!engine.reused && chip.starts == 1 && errors(clients[0]) == 1 && put(1, command(BT_READ_ADDRESS)) == EIO);
+  leave(1);
+  for (int i = 0; i < 30; i++) { CHECK(join(2) == ENXIO); after(10000); }
+  CHECK(!engine.reused && chip.starts == 1 && logged("restarting the chip") <= 7);
+  engine = {};
+  CHECK(join(2) == ENXIO);
+  after(70000);
+  CHECK(!join(3) && !put(3, command(BT_READ_VERSION)));
+  after(100);
+  CHECK(answers(clients[1], BT_READ_VERSION) == 1 && clients[1].packets.size() == 1);
+}
+
+// 每次重启以后很快又出错：每分钟最多重启一轮
+void again() {
+  boot();
+  CHECK(!join(1));
+  for (int i = 0; i < 300; i++) { engine.stuck = !put(1, command(BT_READ_ADDRESS)); after(700); engine.stuck = false; after(300); }
+  CHECK(!engine.reused && chip.starts > 2 && chip.starts <= 7);
+}
+
+int main(int, char **arguments) {
+  static const struct { const char *name; void (*run)(); } all[] = {
+    {"normal", normal}, {"timeout", [] { unsent(false, true); }}, {"bus", [] { unsent(true, true); }}, {"abort", [] { unsent(false, false); }},
+    {"busy", [] { unstoppable(false); }}, {"dma", [] { unstoppable(true); }}, {"again", again},
+  };
+  for (const auto &one : all) {
+    if (arguments[1] && strcmp(arguments[1], one.name)) continue;
+    if (!arguments[1]) { printf("%s ", one.name); continue; }
+    one.run();
+    fflush(stdout);
+    _exit(0);
+  }
+  return 0;
+}

@@ -10,7 +10,7 @@ extern "C" {
 
 // 串口上每个包的第一个字节是类型
 enum { BT_COMMAND = 1, BT_DATA = 2, BT_VOICE = 3, BT_EVENT = 4, BT_STREAM = 5, BT_SLEEP = 0xfe, BT_WAKE = 0xfd, BT_AWAKE = 0xfc };
-enum { BT_COMPLETE = 0x0e, BT_STATUS = 0x0f, BT_VENDOR = 0xff, BT_CONNECTED = 0x03, BT_DISCONNECTED = 0x05, BT_VOICE_CONNECTED = 0x2c, BT_LE_EVENT = 0x3e, BT_LE_CONNECTED = 0x01, BT_LE_CONNECTED_MORE = 0x0a };
+enum { BT_COMPLETE = 0x0e, BT_STATUS = 0x0f, BT_VENDOR = 0xff, BT_CONNECTED = 0x03, BT_DISCONNECTED = 0x05, BT_HARDWARE_ERROR = 0x10, BT_VOICE_CONNECTED = 0x2c, BT_LE_EVENT = 0x3e, BT_LE_CONNECTED = 0x01, BT_LE_CONNECTED_MORE = 0x0a };
 enum { BT_RESET = 0x0c03, BT_READ_FAULTY = 0x0c5a, BT_WRITE_FAULTY = 0x0c5b, BT_READ_COMMANDS = 0x1002, BT_READ_LE_FEATURES = 0x2003, BT_READ_PERIODIC_LIST = 0x204a, BT_LE_SCAN = 0x200c, BT_READ_VERSION = 0x1001, BT_READ_ADDRESS = 0x1009, QCA_PATCH = 0xfc00, QCA_LOGGING = 0xfc17, QCA_SPEED = 0xfc48 };
 enum { BT_PACKET_BYTES = 2052, BT_ANSWER_BYTES = 260, BT_COMMAND_BYTES = 260 };
 
@@ -71,6 +71,8 @@ struct bt_relay_port {
   bool (*deliver)(const uint8_t *packet, uint32_t length);             // 交给系统。返回 false 表示系统来不及读，稍后再试
 };
 void bt_relay_restart(struct bt_relay *relay);                         // 蓝牙服务重新连接：丢掉要交给前一个的包
+// 芯片已经断电重启，以前的内容都不会再来。report：告诉系统芯片出过错（标准的“硬件错误”事件），它要重新初始化
+void bt_relay_revive(struct bt_relay *relay, bool report);
 uint32_t bt_relay_step(struct bt_relay *relay, const struct bt_relay_port *port, uint64_t now);   // 返回之后等几毫秒，0 表示马上再来
 
 // 串口没有接中断，只能询问有没有收到数据。有来往时每毫秒一次，安静以后逐级放慢，收到的第一个包最多晚这么久。

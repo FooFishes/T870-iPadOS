@@ -144,7 +144,16 @@ static void put(struct bt_relay *r, const uint8_t *packet, uint32_t length) {
   copy(r->waiting[at].bytes, packet, length);
 }
 
-void bt_relay_restart(struct bt_relay *r) { r->first = r->count = r->links = 0; }
+static void empty(struct bt_relay *r) { r->first = r->count = r->links = 0; r->blocked = false; }
+
+void bt_relay_restart(struct bt_relay *r) { empty(r); }
+
+void bt_relay_revive(struct bt_relay *r, bool report) {
+  static const uint8_t broken[] = {BT_EVENT, BT_HARDWARE_ERROR, 1, 0};
+  empty(r);
+  r->owes = false;
+  if (report) put(r, broken, sizeof(broken));
+}
 
 uint32_t bt_relay_step(struct bt_relay *r, const struct bt_relay_port *port, uint64_t now) {
   uint8_t *packet;
