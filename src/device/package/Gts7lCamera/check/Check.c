@@ -76,11 +76,19 @@ static void photo(id self, SEL name, id output, id result, id error) {
   link_log("check: photo of %ld bytes, starts with %02x%02x%02x%02x", data ? CFDataGetLength(data) : 0, b ? b[0] : 0, b ? b[1] : 0, b ? b[2] : 0, b ? b[3] : 0);
 }
 
+// 会话被系统中断或出错时，原因只在通知里
+static void notice(id self, SEL name, id message) {
+  (void)self; (void)name;
+  show("notice", call(message, "name"));
+  show("because", call(message, "userInfo"));
+}
+
 static id delegate(void) {
   id type = objc_allocateClassPair(objc_getClass("NSObject"), "CameraCheck", 0);
   class_addMethod(type, sel_registerName("captureOutput:didOutputSampleBuffer:fromConnection:"), (void *)frame, "v40@0:8@16^{opaqueCMSampleBuffer=}24@32");
   class_addMethod(type, sel_registerName("captureOutput:didDropSampleBuffer:fromConnection:"), (void *)dropped, "v40@0:8@16^{opaqueCMSampleBuffer=}24@32");
   class_addMethod(type, sel_registerName("captureOutput:didFinishProcessingPhoto:error:"), (void *)photo, "v40@0:8@16@24@32");
+  class_addMethod(type, sel_registerName("notice:"), (void *)notice, "v24@0:8@16");
   objc_registerClassPair(type);
   return call(type, "new");
 }
@@ -100,7 +108,7 @@ static void run(void) {
   for (CFIndex i = 0; i < found; i++) {
     id device = (id)CFArrayGetValueAtIndex(devices, i);
     show("camera", call(device, "localizedName"));
-    show("formats", call(device, "formats"));
+    link_log("check: %ld formats", count(call(device, "formats"), "count"));
   }
   if (!found) return;
   id error = NULL, device = (id)CFArrayGetValueAtIndex(devices, 0);
@@ -123,6 +131,14 @@ static void run(void) {
   if (canPhoto) call1(session, "addOutput:", stills);
   call(session, "commitConfiguration");
   link_log("check: input %d, video output %d, photo output %d", canInput, canOutput, canPhoto);
+  id center = call(objc_getClass("NSNotificationCenter"), "defaultCenter");
+  const CFStringRef names[] = {CFSTR("AVCaptureSessionWasInterruptedNotification"), CFSTR("AVCaptureSessionRuntimeErrorNotification")};
+  for (int i = 0; i < 2; i++)
+    SEND(void, id, SEL, CFStringRef, id)(center, sel_registerName("addObserver:selector:name:object:"), target, sel_registerName("notice:"), names[i], NULL);
+  // 系统只让占满屏幕的应用使用相机，这个程序没有画面，所以申请与其他应用同时使用
+  const bool shared = yes(session, "isMultitaskingCameraAccessSupported");
+  if (shared) SEND(void, signed char)(session, sel_registerName("setMultitaskingCameraAccessEnabled:"), 1);
+  link_log("check: sharing the camera %d", shared);
   call(session, "startRunning");
   link_log("check: started, running %d, interrupted %d", yes(session, "isRunning"), yes(session, "isInterrupted"));
   for (int i = 0; i < 6; i++) {

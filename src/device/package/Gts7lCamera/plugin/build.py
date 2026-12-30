@@ -25,7 +25,8 @@ CHECK = 'sleepd'                                               # 测试程序代
 # 沙盒与系统自带的「相机」相同（MobileSlideShow），否则后台程序默认的沙盒不允许它找相机服务
 CHECK_ENTITLEMENTS = {'platform-application': True, 'com.apple.private.avfoundation.background-camera-access': True,
                       'com.apple.private.tcc.allow': ['kTCCServiceCamera'], 'com.apple.private.security.no-container': True,
-                      'seatbelt-profiles': ['MobileSlideShow']}
+                      'seatbelt-profiles': ['MobileSlideShow'],
+                      'com.apple.developer.avfoundation.multitasking-camera-access': True}
 FRAMEWORKS = '/System/Library/Frameworks'
 LIBRARIES = {
     f'{FRAMEWORKS}/CoreFoundation.framework/CoreFoundation': r'CF\w+|kCF\w+|__CFConstantStringClassReference',
