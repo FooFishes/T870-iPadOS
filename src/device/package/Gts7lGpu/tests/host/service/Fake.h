@@ -9,6 +9,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include <sys/mman.h>
 #include "NativeAdrenoRing.h"
 
 typedef int OSReturn;
@@ -52,11 +53,24 @@ enum : uint32_t { GpuSqeBytes = 0x10000, GpuRingBytes = 0x8000, GpuPageBytes = 4
 enum : unsigned { ArmSmmu4KRead = 1, ArmSmmu4KWrite = 2 };
 enum : uint32_t { NativeAdrenoDeviceClientIova = 1 };
 
+// 每块内存占用自己的页，测试才能把它设为不可访问，查出不该有的读写
+template <class T> struct PageAllocator {
+  typedef T value_type;
+  T *allocate(size_t n) {
+    void *p = mmap(nullptr, n * sizeof(T), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) throw std::bad_alloc();
+    return static_cast<T *>(p);
+  }
+  void deallocate(T *p, size_t n) { munmap(p, n * sizeof(T)); }
+  bool operator==(const PageAllocator &) const { return true; }
+  bool operator!=(const PageAllocator &) const { return false; }
+};
+
 // 记下每块内存的去向。析构不会取消映射，与真的一样：所以还在映射中的对象不能放在栈上
 struct NativeAdrenoMemory {
-  std::vector<uint32_t> words;
+  std::vector<uint32_t, PageAllocator<uint32_t>> words;
   bool held = false;
-  IOReturn allocate(size_t bytes, unsigned, bool, size_t) { if (held) return kIOReturnBusy; words.assign(bytes / 4, 0); held = true; return 0; }
+  IOReturn allocate(size_t bytes, unsigned, bool, size_t) { if (held) return kIOReturnBusy; words = decltype(words)(bytes / 4, 0); held = true; return 0; }
   IOReturn release() { held = false; return 0; }
   volatile void *mapping() { return words.data(); }
 };
