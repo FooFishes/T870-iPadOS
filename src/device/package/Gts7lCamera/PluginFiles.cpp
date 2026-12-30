@@ -22,6 +22,10 @@ const File files[] = {
 };
 // CMCapture 把相机列表存在这里，只要系统版本不变就一直用旧的，里面没有我们的相机。换成空表，它会重新生成
 const char cache[] = "/private/var/mobile/Library/Preferences/com.apple.cameracapture.volatile.plist";
+// 系统把「有没有相机」的答案也存着，装上相机以前存下的是「没有」，「相机」图标会一直隐藏。第一次有相机时清空一次，系统会重新查询。
+// seen 记下已经清过。改了相机的数量或朝向时要换掉里面的内容
+const char answers[] = "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
+const char seen[] = "/private/var/ngpu/camera/seen", seenText[] = "front and rear\n";
 const char empty[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict/></plist>\n";
 
 bool enabled(const char *name) {
@@ -98,7 +102,13 @@ extern "C" void gts7l_camera_write(void) {
     const int error = f.start == f.end ? ENOENT : write(f, 0755, 0, context);
     LOG("%s: %s (%d)", f.path, error < 0 ? "written" : error ? "failed" : "unchanged", error);
   }
-  const auto *text = reinterpret_cast<const uint8_t *>(empty);
-  const int error = write({cache, text, text + sizeof(empty) - 1}, 0600, 501, context);
+  const auto *text = reinterpret_cast<const uint8_t *>(empty), *mark = reinterpret_cast<const uint8_t *>(seenText);
+  int error = write({cache, text, text + sizeof(empty) - 1}, 0600, 501, context);
   LOG("camera list %s (%d)", error > 0 ? "not reset" : "reset", error);
+  vnode_t node = nullptr;
+  const bool stored = !vnode_open(answers, FREAD, 0, 0, &node, context);       // 新的数据分区上还没有这个文件，不用清
+  if (stored) vnode_close(node, FREAD, context);
+  if (write({seen, mark, mark + sizeof(seenText) - 1}, 0644, 0, context) != -1 || !stored) return;
+  error = write({answers, text, text + sizeof(empty) - 1}, 0644, 501, context);
+  LOG("stored device answers %s (%d)", error > 0 ? "not reset" : "reset", error);
 }
