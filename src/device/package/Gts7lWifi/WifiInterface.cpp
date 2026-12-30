@@ -289,10 +289,11 @@ extern "C" void wifi_system_link(int up) {
   announceLink(up);
 }
 
-void wifi::handlers(struct nw_wifi_events *events) {
-  stateLock = IOLockAlloc();
+bool wifi::handlers(struct nw_wifi_events *events) {
+  if (!(stateLock = IOLockAlloc())) return false;
   events->scan_done = wifi_system_scanned; events->connect_done = joined; events->link_lost = lost;
   events->rx_packet = receive; events->rx_flush = deliver;
+  return true;
 }
 
 void wifi::publish(const uint8_t *address) {

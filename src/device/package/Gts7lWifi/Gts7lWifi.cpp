@@ -284,7 +284,7 @@ void scanned() {
   pcie::write(4, 2, pcie::read(4, 2) | 6);
   nw_wifi_set_platform(&platform);
   static struct nw_wifi_events events;
-  wifi::handlers(&events);
+  if (!wifi::handlers(&events)) { LOG("no memory for the interface"); halt(); }
   scanEnded = events.scan_done;
   events.scan_done = scanned;
   nw_wifi_set_events(&events);
