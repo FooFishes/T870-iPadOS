@@ -38,8 +38,10 @@ struct Kind {
   uint32_t latency, offset;   // 单位是帧
   uint32_t source;            // 声音来源；0 表示没有这个选项。录音之前 VirtualAudio 会选 imi1（第一个内置麦克风），选不上就不录
 };
-constexpr Kind microphone = {"Digital Mic", "Tab S7 Microphone", "input", fourcc("micr"), 48, 960, fourcc("imi1")},
+constexpr Kind microphone = {"Digital Mic", "Tab S7 Microphone", "input", fourcc("micr"), 48, 1440, fourcc("imi1")},
   speaker = {"Speaker", "Tab S7 Speaker", "output", fourcc("spkr"), 48, 480, 0};
+// 系统读到的位置比现在晚 offset 帧。一段 480 帧，又可能晚到 AUDIO_FEED_SLACK，写好之前不能被读到，否则会读到上一圈的旧声音
+static_assert(microphone.offset > 480 + AUDIO_FEED_SLACK, "读取的余量不够");
 }  // namespace
 
 class Gts7lAudioDevice : public IOAudio2Device {

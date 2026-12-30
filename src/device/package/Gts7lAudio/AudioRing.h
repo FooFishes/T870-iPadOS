@@ -26,7 +26,7 @@ void audio_fill_tone(int16_t *ring, int16_t amplitude);
 void audio_ring_write(int16_t *ring, uint64_t frame, const int16_t *source, uint32_t count);
 // 收到的一段数据应当放在哪里。ADSP 和系统计时器用同一个晶振，速度一致，所以平时一段接一段；
 // 开始时，或者与现在相差太多时，重新对准：这一段的末尾就是现在
-#define AUDIO_FEED_SLACK 720u       // 15 毫秒，要小于系统读取时留的余量（Gts7lAudio.cpp 的 offset）
+#define AUDIO_FEED_SLACK 720u       // 15 毫秒。加上一段的长度，要小于系统读取时留的余量（Gts7lAudio.cpp 的 offset）
 struct audio_feed { uint64_t next; bool running; uint32_t jumps; };
 uint64_t audio_feed_place(struct audio_feed *feed, uint64_t now, uint32_t count);
 
