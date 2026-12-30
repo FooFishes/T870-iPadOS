@@ -195,6 +195,7 @@ static void searched(void) {
 static void join(const struct nw_control_view *view) {
   size_t length = 0;
   const uint8_t *ssid = nw_control_get(view, NW_CONTROL_ATTR_SSID, &length);
+  s.port->began();
   s.state = stateIdle; s.listing = s.scanned = s.haveNext = s.haveReplay = s.installed = 0; s.groupLength = 0;
   ask_state();                                                 // 握手要用到自己的地址
   if (!ssid || !length || length > 32) return report(NW_CONTROL_INVALID);
@@ -384,6 +385,14 @@ static void reply(const struct nw_control_view *view) {
   }
 }
 
+// 断开的是不是现在的连接。换网络时，前一个接入点的断开可能在新的加入开始以后才报告，不能让新的加入停下来
+static int about_this_ap(const struct nw_control_view *view) {
+  static const uint8_t none[6];
+  size_t length = 0;
+  const uint8_t *from = nw_control_get(view, NW_CONTROL_ATTR_BSSID, &length);
+  return s.state != stateSearching && (!from || length != 6 || !memcmp(from, none, 6) || !memcmp(from, s.ap, 6));
+}
+
 static void event(const struct nw_control_view *view) {
   size_t length = 0;
   uint32_t value = 0;
@@ -413,6 +422,7 @@ static void event(const struct nw_control_view *view) {
     return;
   case NW_CONTROL_DISCONNECTED:
     nw_control_get_u32(view, NW_CONTROL_ATTR_REASON, &value);
+    if (s.state != stateIdle && !about_this_ap(view)) { s.port->log(6, "station: the previous network was left, reason %u", value); return; }
     s.port->log(6, "station: disconnected, reason %u", value);
     if (s.state == stateIdle) return;
     // 握手中途被断开，几乎总是因为密码不对：接入点看到签名不符就不再回答

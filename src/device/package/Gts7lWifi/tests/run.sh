@@ -16,11 +16,24 @@ station() {
   "$OUT/station"
 }
 system() { gcc -Wall -Wextra -Werror "${FLAGS[@]}" -I"$COMPONENT/include" wifi_system_test.c ../WifiSystem.c -o "$OUT/system"; "$OUT/system"; }
+# 整个 WifiInterface.cpp：复制到一个假的源码目录里，内核的头文件都换成 interface_fakes.h
+interface() {
+  local tree=$OUT/fake name
+  mkdir -p "$tree"; cp ../WifiInterface.cpp ../WifiInterface.h ../WifiSystem.h "$tree/"
+  for name in NetworkClasses.h libkern/c++/OSUnserialize.h net/{bpf,ethernet,if,if_arp,if_dl,if_media,if_types,kpi_interface}.h sys/{kauth,kern_event,kpi_mbuf,proc,sockio,systm}.h; do
+    mkdir -p "$tree/$(dirname "$name")"; echo '#include "interface_fakes.h"' > "$tree/$name"
+  done
+  gcc -Wall -Wextra -Werror "${FLAGS[@]}" -I"$COMPONENT/include" -c ../WifiSystem.c -o "$OUT/system.o"
+  # 内核的头文件写在 extern "C" 里，假的里面有模板，所以先包含一次
+  g++ -std=gnu++20 -Wall -Wextra -Werror -Wno-missing-field-initializers -Wno-format-security "${FLAGS[@]}" -I. -I"$tree" -I"$COMPONENT/include" -include interface_fakes.h \
+    wifi_interface_test.cpp "$tree/WifiInterface.cpp" "$OUT/system.o" -o "$OUT/interface"
+  ASAN_OPTIONS=detect_leaks=0 "$OUT/interface"          # 它建立的服务本来就一直存在
+}
 # 编译脚本的增量编译，用现做的几个小文件
 build() { python3 -B build_test.py; }
-# 四部分互不相关，同时进行
+# 各部分互不相关，同时进行
 PARTS=()
-for part in memory station system build; do (set -e; $part) & PARTS+=($!); done
+for part in memory station system interface build; do (set -e; $part) & PARTS+=($!); done
 RESULT=0
 for part in "${PARTS[@]}"; do wait "$part" || RESULT=1; done
 exit $RESULT

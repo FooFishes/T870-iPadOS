@@ -304,13 +304,25 @@ static void bandwidth(void) {
   frequency(&m, 1574); pass(&m, 100);
   CHECK(level && governor_memory_settled(&m));
 
-  // 一直失败：次数有限，间隔不短于 20 毫秒；恢复以后，负载改变时会再试
+  // 一直失败，负载也不变：先逐次放慢，然后每半分钟只试一次
+  m = fresh(); refusals = 1000000; level = false;
+  alarmAt = governor_memory_run(&m);
+  pass(&m, 10000);
+  CHECK(requests == GOVERNOR_MEMORY_TRIES);
+  pass(&m, 600000);
+  CHECK(requests >= GOVERNOR_MEMORY_TRIES + 19 && requests <= GOVERNOR_MEMORY_TRIES + 21);
+  // 硬件恢复以后，负载仍然不变也会得到需要的带宽，之后不再请求
+  refusals = 0;
+  pass(&m, GOVERNOR_MEMORY_PROBE + 100);
+  CHECK(level && governor_memory_settled(&m) && !m.failures && !alarmAt);
+
+  // 一直失败而负载不断改变：不比每 2 秒一次更密；恢复以后，负载改变时马上再试
   m = fresh(); refusals = 1000000;
   alarmAt = governor_memory_run(&m);
-  pass(&m, 60000);
-  CHECK(requests == GOVERNOR_MEMORY_TRIES && !alarmAt);
+  pass(&m, 10000);
+  const int before = requests;
   for (int i = 0; i < 10000; i++) { frequency(&m, i % 2 ? 1574 : 800); pass(&m, 1); }
-  CHECK(requests <= GOVERNOR_MEMORY_TRIES + 10 && requests > GOVERNOR_MEMORY_TRIES);
+  CHECK(requests <= before + 6 && requests > before);
   refusals = 0;
   frequency(&m, 1574); pass(&m, 2500);
   frequency(&m, 800); pass(&m, 2500);

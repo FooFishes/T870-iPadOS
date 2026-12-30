@@ -8,7 +8,7 @@ static int checks, failures;
 #define CHECK(condition) do { checks++; if (!(condition)) { failures++; printf("失败 %s:%d %s\n", __FILE__, __LINE__, #condition); } } while (0)
 
 static struct nw_bss_info air[3];
-static int found, scans, joins, leaves, power = 1, link_up, refuse;
+static int found, scans, joins, leaves, power = 1, link_up, refuse, asked;
 static struct nw_wifi_status status = {.state = NW_STA_IDLE};
 static uint8_t scan_name[32]; static size_t scan_length;
 static char password[65]; static size_t password_length;
@@ -19,7 +19,7 @@ static int held, unlocked;                                           // 正拿�
 int nw_wifi_scan(const uint8_t *ssid, size_t length) { scans++; scan_length = length; if (length) memcpy(scan_name, ssid, length); return refuse; }
 int nw_wifi_bss_get(int index, struct nw_bss_info *out) { if (index < 0 || index >= found) return -2; *out = air[index]; return 0; }
 int nw_wifi_connect(const uint8_t *ssid, size_t length, const uint8_t *bssid, const char *pass, size_t bytes) {
-  (void)bssid; joins++; memset(password, 0, sizeof(password)); password_length = bytes;
+  (void)bssid; joins++; memset(password, 0, sizeof(password)); password_length = bytes; asked = !refuse;
   if (pass) memcpy(password, pass, bytes);
   status.ssid_len = (uint8_t)length; memcpy(status.ssid, ssid, length);
   return refuse;
@@ -54,6 +54,8 @@ static int ask(int set, uint32_t type, const void *bytes, uint32_t length) {
   request = (struct wifi_request){type, 0, length, box};
   return set ? wifi_system_set(&request) : wifi_system_get(&request);
 }
+// 网卡的线程取走加入请求，开始处理
+static void begin(void) { CHECK(asked); asked = 0; wifi_system_began(); }
 static uint32_t word(const uint8_t *bytes, unsigned at) { uint32_t v; memcpy(&v, bytes + at, 4); return v; }
 static uint16_t half(const uint8_t *bytes, unsigned at) { uint16_t v; memcpy(&v, bytes + at, 2); return v; }
 
@@ -132,6 +134,7 @@ static void joining(void) {
   joins = 2;
   CHECK(ask(0, 106, NULL, 16) == 0 && word(box, 0) == 1 && (int32_t)word(box, 12) == -80 && ask(0, 106, NULL, 15) == 22);
   CHECK(!memcmp(address, shown, 6));
+  begin();
   status.state = NW_STA_UP; status.signal_dbm = -47; status.freq_mhz = 5180; status.tx_rate_100kbps = 8667; memcpy(status.bssid, air[0].bssid, 6);
   wifi_system_joined(NW_RES_OK);
   CHECK(link_up && event_count == 4 && events[0].code == 2 && events[1].code == 3 && events[2].code == 9 && !events[2].length);
@@ -154,12 +157,14 @@ static void joining(void) {
   memcpy(status.bssid, air[0].bssid, 6);
   CHECK(ask(0, 103, NULL, 1228) == 0 && word(box, 8) == 36);
   event_count = 0;
+  status.state = NW_STA_IDLE;
   wifi_system_lost(7);
   CHECK(!link_up && event_count == 3 && events[2].code == 4 && events[2].data[0] == 1 && events[2].data[0x10] == 1 && word(events[2].data, 0x14) == 7);
   wifi_system_lost(7);
   CHECK(event_count == 3);                                            // 只报告一次
   status.state = NW_STA_IDLE; event_count = 0;
   CHECK(ask(1, 20, join, 856) == 0 && event_count == 0);
+  begin();
   wifi_system_joined(NW_RES_BAD_KEY);
   CHECK(!link_up && event_count == 1 && events[0].code == 9 && !events[0].length);
   CHECK(ask(0, 21, NULL, 0) == 0 && request.value == 21);
@@ -183,6 +188,7 @@ static void order(void) {
 
   // 连上以后换网络，请求被拒：原来的连接、地址和系统看到的状态都不变
   CHECK(ask(1, 20, join, 856) == 0);
+  begin();
   status.state = NW_STA_UP; memcpy(status.bssid, home, 6);
   wifi_system_joined(NW_RES_OK);
   CHECK(link_up && !memcmp(shown, own, 6));
@@ -199,23 +205,39 @@ static void order(void) {
   status.state = NW_STA_AUTH; event_count = 0;
   wifi_system_joined(NW_RES_OK); wifi_system_joined(NW_RES_REJECTED); wifi_system_lost(3);
   CHECK(!link_up && event_count == 0 && result_now() == 1);
-  // 密码错误时先报告被断开，再报告确切的原因
+  // 网卡还没有开始处理新的请求，这时的失败说的是前一次，即使状态看不出来
   status.state = NW_STA_IDLE;
+  wifi_system_joined(NW_RES_REJECTED); wifi_system_joined(NW_RES_BAD_KEY);
+  CHECK(event_count == 0 && result_now() == 1);
+  // 密码错误时先报告被断开，再报告确切的原因
+  begin();
   wifi_system_joined(NW_RES_REJECTED);
   CHECK(event_count == 1 && events[0].code == 9 && result_now() == 5);
   wifi_system_joined(NW_RES_BAD_KEY);
   CHECK(event_count == 2 && events[1].code == 9 && result_now() == 21);
   // 之后仍能加入
   CHECK(ask(1, 20, join, 856) == 0);
+  begin();
   status.state = NW_STA_UP; event_count = 0;
   wifi_system_joined(NW_RES_OK);
   CHECK(link_up && event_count == 4 && result_now() == 1);
+  // 新的连接已经建立，前一个连接的断开才送到：不能把新的连接当成断开
+  event_count = 0;
+  wifi_system_lost(3);
+  CHECK(link_up && event_count == 0);
   // 连接以后更换密钥失败，组件只报告一次失败
   status.state = NW_STA_IDLE; event_count = 0;
   wifi_system_joined(NW_RES_FAILED);
   CHECK(!link_up && event_count == 3 && events[2].code == 4 && events[2].data[0x10] == 1);
   wifi_system_lost(3); wifi_system_joined(NW_RES_FAILED);
   CHECK(event_count == 3);
+
+  // 一直没有开始处理，组件自己的期限到了：要告诉系统，否则它会一直等
+  CHECK(ask(1, 20, join, 856) == 0);
+  status.state = NW_STA_IDLE; event_count = 0;
+  wifi_system_joined(NW_RES_TIMEOUT);
+  CHECK(!link_up && event_count == 1 && events[0].code == 9 && result_now() == 9);
+  begin();
 
   // 关闭以后才送到的成功和失败，不管组件的状态有没有来得及改变
   for (int late = 0; late < 2; late++) {
@@ -239,6 +261,25 @@ static void order(void) {
   status.state = NW_STA_IDLE; power = 0;
   CHECK(radio() && ask(1, 19, on, 24) == 0 && !power);               // 已经打开时不打扰网卡
   power = 1;
+
+  // 打开以后才发现失败：告诉系统一次，它读到的是关闭；再打开一次就再试。系统自己不停地再打开时，只报告几次
+  event_count = 0;
+  CHECK(!wifi_system_check() && event_count == 0);
+  for (int i = 0; i < 6; i++) {
+    status.state = NW_STA_OFF; event_count = 0; power = 0;
+    CHECK(wifi_system_check() && event_count == (i < 3) && !radio());
+    CHECK(!wifi_system_check() && event_count == (i < 3));
+    if (i < 3) CHECK(events[0].code == 1);
+    CHECK(ask(1, 19, on, 24) == 0 && power);
+    status.state = NW_STA_IDLE;
+    CHECK(!wifi_system_check());
+  }
+  status.state = NW_STA_SCANNING; CHECK(!wifi_system_check());
+  status.state = NW_STA_OFF; event_count = 0; CHECK(wifi_system_check() && event_count == 1);
+  // 系统自己关闭的不是失败
+  CHECK(ask(1, 19, off, 24) == 0);
+  event_count = 0; CHECK(!wifi_system_check() && event_count == 0);
+  CHECK(ask(1, 19, on, 24) == 0); status.state = NW_STA_IDLE;
   CHECK(!unlocked && !held);
   event_count = 0;
 }

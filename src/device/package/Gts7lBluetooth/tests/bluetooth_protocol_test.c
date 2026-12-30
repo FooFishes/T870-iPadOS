@@ -137,10 +137,6 @@ static void stalls(void) {
   CHECK(fromSystem == 50 + BT_WAITING_ANSWERS && !delivered);
   slow = false; run_until(now + 100);
   CHECK(fromChip == 100 && fromSystem == 55 && delivered == 105 && last == 100 && !relay.blocked && relay.stalls == 1 && relay.longest >= 7990 && relay.longest <= 8010);
-  // 蓝牙服务重新连接：不能收到给前一个的包
-  slow = true; waitingEvents = 3; run_until(now + 10); CHECK(relay.count == 3);
-  bt_relay_restart(&relay); last = 103; slow = false; waitingEvents = 1; run_until(now + 10);
-  CHECK(delivered == 106 && last == 104 && !relay.count);
   // 串口发一个包要 400 毫秒（芯片让我们等待）：期间芯片的包照常交给系统
   fresh(); sendTakes = 400; waitingCommands = 2; waitingEvents = 20; run_until(now + 300);
   CHECK(sent == 1 && delivered == 20);
@@ -152,7 +148,46 @@ static void stalls(void) {
   run_until(now + 20); CHECK(sent == 2 && sentAwake == 1);
 }
 
+// 两个连接之间用一条复位命令划清：它的回答之前，芯片的包都不交出去，系统的命令也不发
 static uint8_t *event;
+static unsigned resets;
+static bool speak;                                                     // 芯片回答复位
+static uint32_t old_or_reset(uint8_t **packet) {
+  static uint8_t reset[] = {4, 0x0e, 4, 1, 3, 0x0c, 0};
+  if (waitingEvents) return chip_packet(packet);
+  if (!resets || !speak) return 0;
+  resets--; *packet = reset;
+  return sizeof(reset);
+}
+static void count_resets(const uint8_t *packet, uint32_t length) { resets += length == 4 && packet[1] == 3 && packet[2] == 0x0c; send_packet(packet, length); }
+static void between(void) {
+  static const struct bt_relay_port both = {system_packet, old_or_reset, sending, count_resets, give};
+#define STEPS(until) for (const uint64_t end = (until); now < end;) { const uint32_t wait = bt_relay_step(&relay, &both, now); CHECK(wait <= 20); now += wait ? wait : 1; }
+  for (unsigned busy = 0; busy < 2; busy++) {
+    fresh(); resets = 0; speak = false; sendTakes = busy ? 100 : 0;
+    slow = true; waitingEvents = 3; STEPS(now + 10); CHECK(relay.count == 3);
+    if (busy) { waitingCommands = 1; STEPS(now + 5); CHECK(sent == 1 && sending()); }    // 正在发送前一个连接的命令，先等它发完
+    bt_relay_restart(&relay); slow = false; CHECK(!relay.count);
+    waitingEvents = 20; waitingCommands = 1; STEPS(now + 90 + busy * 100);
+    CHECK(sent == 1 + busy && resets == 1 && !delivered && !waitingEvents && waitingCommands == 1 && !relay.silent);
+    speak = true; STEPS(now + 200);
+    CHECK(!relay.clearing && !delivered && sent == 2 + busy && !waitingCommands);
+    last = 23; waitingEvents = 1; STEPS(now + 50); CHECK(delivered == 1 && last == 24);
+  }
+  // 前一个连接自己的复位还没有回答：要等到两次都回答
+  fresh(); resets = 0; speak = false; relay.resets = resets = 1;
+  bt_relay_restart(&relay); STEPS(now + 10); CHECK(resets == 2 && relay.clearing);
+  speak = true; bt_relay_step(&relay, &both, now); CHECK(relay.clearing); bt_relay_step(&relay, &both, now); CHECK(!relay.clearing && !delivered);
+  // 一直不回答
+  fresh(); resets = 0; speak = false; bt_relay_restart(&relay);
+  STEPS(now + BT_RESET_LIMIT - 5); CHECK(!relay.silent); STEPS(now + 20); CHECK(relay.silent && relay.clearing && !delivered);
+  relay.owes = true; bt_relay_revive(&relay, true);
+  CHECK(!relay.silent && !relay.clearing && !relay.resets && !relay.owes && relay.count == 1 && !memcmp(relay.waiting[0].bytes, "\4\x10\1\0", 4));
+  STEPS(now + 10); CHECK(delivered == 1 && !relay.count);
+  bt_relay_revive(&relay, false); CHECK(!relay.count);
+#undef STEPS
+}
+
 static uint32_t one_event(uint8_t **packet) { *packet = event; const uint32_t length = event ? event[2] + 3u : 0; event = NULL; return length; }
 static bool take(const uint8_t *packet, uint32_t length) { (void)packet; (void)length; return true; }
 static uint32_t links_after(const char *bytes, uint32_t length) {
@@ -206,7 +241,7 @@ static void files(const char *folder) {
 }
 
 int main(int count, char **arguments) {
-  framing(); answers(); idle(); stalls(); links(); files(count > 1 ? arguments[1] : ".");
+  framing(); answers(); idle(); stalls(); between(); links(); files(count > 1 ? arguments[1] : ".");
   printf("%u 项检查，%u 项失败\n", checks, failures);
   return failures != 0;
 }

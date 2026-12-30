@@ -13,16 +13,17 @@ constexpr uint32_t clockOff = 1u << 31;
 constexpr uint32_t fromPll = 6u << 8 | 1, fractional = 2u << 12;  // GPLL0 的一半，300 MHz，不分频，再乘以 M/N
 
 enum : unsigned {
-  forceDefault = 0x20, outputControl = 0x24, clockGating = 0x28, sendClock = 0x48, receiveClock = 0x4c, firmwareRevision = 0x68, clockSelect = 0x7c,
+  forceDefault = 0x20, engineState = 0x40, outputControl = 0x24, clockGating = 0x28, sendClock = 0x48, receiveClock = 0x4c, firmwareRevision = 0x68, clockSelect = 0x7c,
   byteGranularity = 0x254, dmaMode = 0x258, sendFormat = 0x25c, txPacking0 = 0x260, txPacking1 = 0x264, sendBits = 0x268, stopBits = 0x26c,
   sendLength = 0x270, receiveFormat = 0x280, rxPacking0 = 0x284, rxPacking1 = 0x288, receiveBits = 0x28c, idleBits = 0x294, sendParity = 0x2a4,
-  receiveParity = 0x2a8, flowControl = 0x2ac, sendCommand = 0x600, sendStatus = 0x610, sendStatusEnable = 0x614, sendStatusClear = 0x618,
+  receiveParity = 0x2a8, flowControl = 0x2ac, sendCommand = 0x600, sendControl = 0x604, sendStatus = 0x610, sendStatusEnable = 0x614, sendStatusClear = 0x618,
   receiveCommand = 0x630, receiveControl = 0x634, receiveStatus = 0x640, receiveStatusEnable = 0x644, receiveStatusClear = 0x648,
   receiveLevel = 0x810, holdLevel = 0x814, eventEnable = 0xe18, interruptEnable = 0xe1c, depths = 0xe28, dmaConfig = 0xe30,
 };
 constexpr unsigned dmaTx = 0xc30, dmaRx = 0xd30;                 // 发送和接收各有一组同样的寄存器
 enum : unsigned { dmaLow = 0, dmaHigh = 4, dmaAttribute = 8, dmaLength = 0xc, dmaStatus = 0x10, dmaClear = 0x14, dmaEnable = 0x1c, dmaReceived = 0x24, dmaReset = 0x28 };
 constexpr uint32_t protocolSerial = 2, startCommand = 1u << 27, manageFlow = 1u << 7, cancelCommand = 1u << 2, cancelDone = 1u << 4;
+constexpr uint32_t abortCommand = 1u << 1, abortDone = 1u << 5, sendActive = 1u << 0;
 constexpr uint32_t dmaDone = 1u << 0, dmaEnd = 1u << 1, dmaBusError = 1u << 2, dmaResetDone = 1u << 3;
 constexpr unsigned rxOffset = 4096;                              // 缓冲区前半发送，后半接收
 }  // namespace
@@ -129,8 +130,39 @@ bool SerialPort::setSpeed(uint32_t baud) {
 
 void SerialPort::hold(bool stop) { engine.write(flowControl, stop ? 1u << 31 | 1u << 1 : 0); }
 
+bool SerialPort::waitFor(unsigned offset, uint32_t bit) {
+  for (int i = 0; i < 2000 && !(engine.read(offset) & bit); i++) IODelay(10);
+  return engine.read(offset) & bit;
+}
+
+// 让正在进行的发送停下来，确认引擎和 DMA 都空闲以后才返回 true。先取消，不行再中止，然后复位发送用的 DMA：
+// 次序和期限来自 Linux 的 qcom_geni_serial_stop_tx_dma 和 geni_i2c_tx_fsm_rst，本机的 Gts7lTouch/I2cBus.cpp 也是这样
+bool SerialPort::stopSending() {
+  if (engine.read(engineState) & sendActive) {
+    engine.write(sendStatusClear, ~0u);
+    engine.write(sendControl, cancelCommand);
+    if (!waitFor(sendStatus, cancelDone)) {
+      engine.write(sendControl, abortCommand);
+      waitFor(sendStatus, abortDone);
+    }
+  }
+  engine.write(dmaTx + dmaClear, ~0u);
+  engine.write(dmaTx + dmaReset, 1);
+  const bool reset = waitFor(dmaTx + dmaStatus, dmaResetDone);
+  const bool idle = reset && !(engine.read(engineState) & sendActive);
+  if (!idle) logState("the sender did not stop");
+  engine.write(dmaTx + dmaClear, ~0u);
+  engine.write(sendStatusClear, ~0u);
+  return idle;
+}
+
+bool SerialPort::recover() {
+  if (stuck && stopSending()) { stuck = false; inFlight = 0; }
+  return !stuck;
+}
+
 bool SerialPort::begin(const uint8_t *data, unsigned length) {
-  if (inFlight || !length || length > batch) return false;
+  if (stuck || inFlight || !length || length > batch) return false;
   memcpy(bytes, data, length);
   barrier();
   engine.write(sendStatusClear, ~0u);
@@ -149,11 +181,16 @@ bool SerialPort::begin(const uint8_t *data, unsigned length) {
 }
 
 bool SerialPort::sending() {
-  if (!inFlight) return false;
-  sent = engine.read(sendStatus) & 1;
-  if (!sent && mach_absolute_time() <= deadline && !(engine.read(dmaTx + dmaStatus) & dmaBusError)) return true;
-  if (!sent) { logState("send"); LOG("a packet of %u bytes was not sent", inFlight); }
-  inFlight = 0;
+  if (stuck || !inFlight) return false;
+  const bool refused = engine.read(dmaTx + dmaStatus) & dmaBusError;
+  sent = !refused && (engine.read(sendStatus) & 1);
+  if (!sent && !refused && mach_absolute_time() <= deadline) return true;
+  if (sent) { inFlight = 0; return false; }
+  // 引擎还在读缓冲区，不能接着放下一个包。这里就让它停下，免得一直占着总线
+  stuck = true;
+  logState("send");
+  const bool stopped = stopSending();
+  LOG("a packet of %u bytes was not sent: %s, the sender %s", inFlight, refused ? "bus error" : "timeout", stopped ? "stopped" : "is still busy");
   return false;
 }
 
@@ -176,6 +213,6 @@ unsigned SerialPort::receive(uint8_t *data) {
 }
 
 void SerialPort::logState(const char *when) {
-  LOG("%s: tx %08x dma %08x, rx %08x dma %08x length %u, lines %08x, clock %08x", when, engine.read(sendStatus), engine.read(dmaTx + dmaStatus),
+  LOG("%s: state %08x, tx %08x dma %08x, rx %08x dma %08x length %u, lines %08x, clock %08x", when, engine.read(engineState), engine.read(sendStatus), engine.read(dmaTx + dmaStatus),
       engine.read(receiveStatus), engine.read(dmaRx + dmaStatus), engine.read(dmaRx + dmaReceived), engine.read(0x908), clocks.read(clockStatus));
 }

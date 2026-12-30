@@ -11,6 +11,7 @@ struct station_port {
   int (*request)(const void *bytes, size_t length);         // 把一条请求交给 cfg80211，结果以后从 station_receive 回来
   void (*random)(void *bytes, size_t length);
   void (*log)(int level, const char *format, ...);
+  void (*began)(void);                                      // 开始处理一次加入请求
   void (*chosen)(const struct nw_bss_info *network);        // 选中了这个接入点，即将连接
 };
 void station_start(const struct station_port *port, uint64_t session);

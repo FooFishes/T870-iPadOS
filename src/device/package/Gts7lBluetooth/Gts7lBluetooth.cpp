@@ -135,18 +135,26 @@ bool download(const char *name, const uint8_t *file, size_t length, bool silent)
   return true;
 }
 
-bool startChip() {
-  const size_t patchLength = static_cast<size_t>(gts7l_bluetooth_patch_end - gts7l_bluetooth_patch_start),
-               settingsLength = static_cast<size_t>(gts7l_bluetooth_settings_end - gts7l_bluetooth_settings_start);
-  bool silent = false;
-  if (!qca_patch_valid(gts7l_bluetooth_patch_start, patchLength, &silent) ||
+size_t patchLength, settingsLength;
+bool silentPatch;                                                  // 见 qca_patch_valid
+
+// 只在开机时做一次
+bool prepare() {
+  patchLength = static_cast<size_t>(gts7l_bluetooth_patch_end - gts7l_bluetooth_patch_start);
+  settingsLength = static_cast<size_t>(gts7l_bluetooth_settings_end - gts7l_bluetooth_settings_start);
+  if (!qca_patch_valid(gts7l_bluetooth_patch_start, patchLength, &silentPatch) ||
       !qca_settings_prepare(gts7l_bluetooth_settings_start, settingsLength, address, QCA_SPEED_3200000)) { LOG("the firmware is missing or damaged"); return false; }
   // 芯片的供电和 Wi-Fi 共用，由 PCIe 的第 2 步打开；蓝牙自己只另外需要开关引脚和串口（本机设备树的 bt_qca6390，Linux 的 pwrseq-qcom-wcn 也是这样分的）。
   // 所以链路没有建立时照样启动，但要等 PCIe 的几次重试都结束：重试会再次操作 Wi-Fi 的开关，它和蓝牙的开关要相隔 100 毫秒以上
   const bool link = pcie::connect();
   if (!link && !pcie::powered()) { LOG("the supplies shared with Wi-Fi are off"); return false; }
   if (!link) LOG("the link to Wi-Fi is down, continuing with the shared supplies");
-  if (!port.start() || !port.setSpeed(115200) || !power()) return false;
+  return port.start();
+}
+
+bool bootChip() {
+  receivedAt = receivedLength = 0;
+  if (!port.setSpeed(115200) || !power()) return false;
 
   struct qca_version version = {};
   constexpr uint8_t tellVersion = QCA_TELL_VERSION;
@@ -168,7 +176,7 @@ bool startChip() {
   port.hold(false);
   if (!ok) return false;
   discard(300);                                                    // Linux 对这颗芯片也等这么久
-  if (!download("firmware", gts7l_bluetooth_patch_start, patchLength, silent)) { port.logState("firmware"); return false; }
+  if (!download("firmware", gts7l_bluetooth_patch_start, patchLength, silentPatch)) { port.logState("firmware"); return false; }
   IOSleep(10);
   if (!download("settings", gts7l_bluetooth_settings_start, settingsLength, false)) return false;
   constexpr uint8_t quiet[] = {0x14, 0};                          // 否则芯片会不断发来调试记录
@@ -178,13 +186,26 @@ bool startChip() {
   return true;
 }
 
+// 开机和出错以后都从这里开始。只涉及蓝牙自己的部分：开关引脚、串口和芯片里的固件。和 Wi-Fi 共用的供电不动，
+// 芯片上的 Wi-Fi 也不受影响（Linux 的 hci_qca.c 在命令没有回答时同样只重启蓝牙这一半）
+bool startChip() {
+  for (int i = 0; i < 3; i++) {
+    if (i) IOSleep(2000);
+    if (port.recover() && bootChip()) return true;
+  }
+  return false;
+}
+
 // ---- 系统的蓝牙服务连接的接口 ----
 
 kern_ctl_ref control;
 IOLock *lock;                                                      // 保护下面几项
 uint32_t client;                                                   // 连接的编号，0 表示没有
 uint32_t queueHead, queueTail;
-bool restart;                                                      // 刚连接，丢掉以前没拼完、没交出去的包
+bool restart;                                                      // 刚断开，丢掉以前没拼完、没交出去的包，见 bt_relay_restart
+bool broken;                                                       // 芯片或串口出错而且还没有恢复：不接受连接和数据
+bool wanted;                                                       // 这期间有人想用，可以再试一次
+uint32_t queuePeak, queueWaits, queueLongest;                      // 队列里最多有多少字节；系统因为队列满而等待的次数，最长一次有多少毫秒
 constexpr unsigned queueBytes = 32768;                             // 2 的整数次方
 uint8_t queue[queueBytes];                                         // 系统写入、还没有处理的字节
 
@@ -201,29 +222,41 @@ void wake() {
   thread_wakeup(&awake);
 }
 
+uint64_t milliseconds() {
+  uint64_t value;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &value);
+  return value / 1000000;
+}
+
 errno_t connectClient(kern_ctl_ref, struct sockaddr_ctl *address, void **) {
   IOLockLock(lock);
-  const bool busy = client;
-  if (!busy) { client = address->sc_unit; queueHead = queueTail = 0; restart = true; }
+  const errno_t error = broken ? ENXIO : client ? EBUSY : 0;
+  if (broken) wanted = true;
+  if (!error) { client = address->sc_unit; queueHead = queueTail = 0; }
   IOLockUnlock(lock);
-  LOG("%s: %s", proc_best_name(current_proc()), busy ? "refused, already in use" : "connected");
-  if (!busy) wake();
-  return busy ? EBUSY : 0;
+  LOG("%s: %s", proc_best_name(current_proc()), !error ? "connected" : error == EBUSY ? "refused, already in use" : "refused, the chip has failed");
+  if (error != EBUSY) wake();
+  return error;
 }
 errno_t disconnectClient(kern_ctl_ref, uint32_t unit, void *) {
   IOLockLock(lock);
-  if (client == unit) client = 0;
+  if (client == unit) { client = 0; queueHead = queueTail = 0; restart = true; }
   IOLockUnlock(lock);
   LOG("disconnected");
+  wake();
   return 0;
 }
-errno_t receiveClient(kern_ctl_ref, uint32_t, void *, mbuf_t packet, int) {
+errno_t receiveClient(kern_ctl_ref, uint32_t unit, void *, mbuf_t packet, int) {
   size_t length = 0;
   for (mbuf_t part = packet; part; part = mbuf_next(part)) length += mbuf_len(part);
   errno_t error = ENOBUFS;
-  for (int i = 0; i < 1000 && length <= queueBytes && error; i++) {
+  const uint64_t began = milliseconds();
+  for (int i = 0; i < 1000 && length <= queueBytes && error == ENOBUFS; i++) {
+    if (i) IOSleep(1);
     IOLockLock(lock);
-    if (queueBytes - (queueHead - queueTail) >= length) {
+    if (client != unit) error = ENOTCONN;                          // 等待的时候断开了：队列已经属于后一个连接
+    else if (broken) { error = EIO; wanted = true; }
+    else if (queueBytes - (queueHead - queueTail) >= length) {
       for (size_t at = 0; at < length;) {
         const uint32_t to = queueHead % queueBytes;
         const size_t bytes = min(length - at, queueBytes - to);
@@ -231,12 +264,15 @@ errno_t receiveClient(kern_ctl_ref, uint32_t, void *, mbuf_t packet, int) {
         queueHead += static_cast<uint32_t>(bytes); at += bytes;
       }
       error = 0;
+      if (queueHead - queueTail > queuePeak) queuePeak = queueHead - queueTail;
     }
+    if (!i) queueWaits += error == ENOBUFS;
+    else if (milliseconds() - began > queueLongest) queueLongest = static_cast<uint32_t>(milliseconds() - began);
     IOLockUnlock(lock);
-    if (error) IOSleep(1);
   }
   mbuf_freem(packet);
-  if (error) LOG("%zu bytes from the system were not accepted", length); else wake();
+  if (error == ENOBUFS) LOG("%zu bytes from the system were not accepted", length);
+  if (error != ENOBUFS && error != ENOTCONN) wake();
   return error;
 }
 // 系统按串口的习惯读取和设置 termios。速率由驱动决定，这里只需要接受
@@ -263,12 +299,12 @@ uint32_t fromSystem(uint8_t **packet) {
   return length;
 }
 uint32_t fromChip(uint8_t **packet) {
-  const uint32_t length = nextPacket();
+  const uint32_t length = broken ? 0 : nextPacket();
   *packet = incoming.packet;
   if (length) trace("chip:", incoming.packet, length);
   return length;
 }
-bool sending() { return port.sending(); }
+bool sending() { return port.sending() || port.failed() || broken; }   // 出错以后不再取系统的命令，见 repair
 void send(const uint8_t *packet, uint32_t length) {
   if (!port.begin(packet, length)) LOG("a packet of %u bytes was not sent", length);
   // 短的包不到 0.2 毫秒就能发完，在这里等；长的包发送期间先做别的
@@ -287,10 +323,25 @@ bool deliver(const uint8_t *packet, uint32_t length) {
 constexpr struct bt_relay_port relayPort = {.from_system = fromSystem, .from_chip = fromChip, .sending = sending, .send = send, .deliver = deliver};
 struct bt_relay relay;
 
-uint64_t milliseconds() {
-  uint64_t value;
-  absolutetime_to_nanoseconds(mach_absolute_time(), &value);
-  return value / 1000000;
+// 有包没有发完，或者芯片不再回答：停止收发，重启芯片，再告诉系统要重新初始化。重启不成功，或者不到一分钟又出错，就一直停用，
+// 此后有人想用时再试。每分钟最多试一轮
+uint64_t nextRepair;
+void repair() {
+  // 前一个连接已经结束，后一个的命令还没有发给芯片：重启成功就等于划清了界限，后一个不需要知道
+  const bool between = relay.clearing && !broken;
+  LOG("restarting the chip: %s", port.failed() ? "a packet was not sent" : broken ? "trying again" : "it did not answer a reset");
+  IOLockLock(lock);
+  wanted = false;
+  if (!between) { broken = true; queueHead = queueTail = 0; outgoing.have = 0; }
+  IOLockUnlock(lock);
+  const bool early = milliseconds() < nextRepair, ok = !early && startChip();
+  if (!early) nextRepair = milliseconds() + 60000;
+  IOLockLock(lock);
+  broken = !ok;
+  if (!ok) queueHead = queueTail = 0;
+  bt_relay_revive(&relay, client && !(between && ok));
+  IOLockUnlock(lock);
+  LOG("%s", ok ? "the chip works again" : "the chip did not recover, the interface is disabled");
 }
 
 [[noreturn]] void relayForever() {
@@ -302,24 +353,28 @@ uint64_t milliseconds() {
     const bool fresh = restart;
     if (fresh) { restart = false; outgoing.have = 0; }
     relay.connected = client;
+    const bool again = broken && wanted;
+    const uint32_t peak = queuePeak, waits = queueWaits, longest = queueLongest;
     IOLockUnlock(lock);
     if (fresh) bt_relay_restart(&relay);
+    if (!broken ? port.failed() || relay.silent : again && milliseconds() >= nextRepair) repair();
     const uint64_t now = milliseconds();
     const uint32_t wait = bt_relay_step(&relay, &relayPort, now);
     if (now >= nextReport) {
-      if (nextReport) LOG("%u rounds in a minute, %u devices, the system was slow to read %u times, longest %u ms", rounds, relay.links, relay.stalls, relay.longest);
+      if (nextReport) LOG("%u rounds in a minute, %u devices, the system was slow to read %u times, longest %u ms; its queue held up to %u bytes and was full %u times, longest %u ms",
+                          rounds, relay.links, relay.stalls, relay.longest, peak, waits, longest);
       nextReport = now + period;
       rounds = 0;
     }
-    if (wait) pause(wait);
+    if (wait) pause(broken ? 100 : wait);
   }
 }
 
 void run(void *, wait_result_t) {
-  if (!startChip()) { LOG("not started"); return; }
+  if (!prepare() || !startChip()) { LOG("not started"); return; }
   if (mode < 2) return;
 
-  lock = IOLockAlloc();
+  if (!(lock = IOLockAlloc())) { LOG("no memory for the interface"); return; }
   struct kern_ctl_reg registration = {};
   strlcpy(registration.ctl_name, "com.apple.uart.sk.bluetooth", sizeof(registration.ctl_name));
   registration.ctl_flags = CTL_FLAG_REG_SOCK_STREAM;

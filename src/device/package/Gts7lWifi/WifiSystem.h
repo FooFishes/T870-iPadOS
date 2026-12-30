@@ -23,10 +23,12 @@ int wifi_system_set(struct wifi_request *request);
 enum { WIFI_SET_JOIN = 20 };
 void wifi_system_describe_join(const struct wifi_request *request, char *text, size_t size);   // 写进日志的说明：认证方式和密钥长度，没有名称和密钥
 void wifi_system_only(const char *name);                              // 测试用：只列出和加入这一个网络，空名称表示不限制
-void wifi_system_scanned(void);                                        // 以下四个是网卡的消息
+void wifi_system_scanned(void);                                        // 以下五个是网卡的消息，都来自网卡的工作线程
+void wifi_system_began(void);                                          // 开始处理系统最近一次的加入请求，此后的两种消息都属于它
 void wifi_system_chosen(const struct nw_bss_info *network);          // 即将连接这个接入点
 void wifi_system_joined(int result);
 void wifi_system_lost(int reason);
+int wifi_system_check(void);                                          // 网卡就绪以后，工作线程不时调用。返回 1 表示刚发现无线没有打开
 
 // 由使用者提供
 void wifi_system_event(uint32_t code, const void *data, size_t length);

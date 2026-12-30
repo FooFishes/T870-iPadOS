@@ -42,7 +42,9 @@ static void say(int level, const char *format, ...) {
 }
 static struct nw_bss_info picked;
 static void chosen(const struct nw_bss_info *network) { picked = *network; }
-static const struct station_port port = {request, randomBytes, say, chosen};
+static unsigned began;
+static void begin(void) { began++; }
+static const struct station_port port = {request, randomBytes, say, begin, chosen};
 
 static unsigned operation(unsigned n) { return n < sentCount ? sent[n].view.header.operation : 0; }
 static const uint8_t *part(unsigned n, unsigned attribute, size_t *length) { return n < sentCount ? nw_control_get(&sent[n].view, attribute, length) : NULL; }
@@ -285,6 +287,28 @@ int main(void) {
   CHECK(!signed_by_station(0, 0x10a, 1));
   event(NW_CONTROL_DISCONNECTED); nw_control_put(&b, NW_CONTROL_ATTR_BSSID, near, 6); nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, 15); deliver();
   CHECK(sentCount == 1 && operation(0) == NW_CONTROL_REPORT_RESULT && number(0, NW_CONTROL_ATTR_STATUS_CODE) == NW_CONTROL_AUTH_FAILED);
+
+  // 换网络时，前一个接入点的断开晚到：新的加入照常进行，自己的接入点断开时仍然停止
+  const unsigned before = began;
+  ask_join("correct horse");
+  CHECK(began == before + 1);
+  event(NW_CONTROL_DISCONNECTED); nw_control_put(&b, NW_CONTROL_ATTR_BSSID, far, 6); nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, 3); deliver();
+  CHECK(!sentCount);
+  event(NW_CONTROL_DISCONNECTED); nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, 3); deliver();
+  CHECK(!sentCount);
+  reach_handshake("correct horse");
+  event(NW_CONTROL_DISCONNECTED); nw_control_put(&b, NW_CONTROL_ATTR_BSSID, far, 6); nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, 3); deliver();
+  CHECK(!sentCount);
+  first_and_second("correct horse");
+  CHECK(signed_by_station(0, 0x10a, 1));
+  event(NW_CONTROL_DISCONNECTED); nw_control_put(&b, NW_CONTROL_ATTR_BSSID, "\0\0\0\0\0", 6); nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, 15); deliver();
+  CHECK(sentCount == 1 && operation(0) == NW_CONTROL_REPORT_RESULT && number(0, NW_CONTROL_ATTR_STATUS_CODE) == NW_CONTROL_AUTH_FAILED);
+  // 正在查看网络列表时晚到的断开，不影响接着查看
+  ask_join("correct horse");
+  const uint32_t listing = sent[1].view.header.sequence;
+  event(NW_CONTROL_DISCONNECTED); nw_control_put(&b, NW_CONTROL_ATTR_BSSID, near, 6); nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, 3); deliver();
+  open_message(NW_CONTROL_REPLY, NW_CONTROL_GET_BSS, listing, 0); put_network(near, name, -50, rsn, sizeof(rsn)); deliver();
+  CHECK(sentCount == 1 && operation(0) == NW_CONTROL_GET_BSS && number(0, NW_CONTROL_ATTR_BSS_INDEX) == 1);
 
   // 广播里的加密方式被人改过：离开
   reach_handshake("correct horse"); first_and_second("correct horse");

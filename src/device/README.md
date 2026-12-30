@@ -94,7 +94,7 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 
 ## 蓝牙固件
 
-固件 `htbtfw20.tlv` 和设置 `htnv20.bin` 取自平板自己的分区备份，放在 `t870/firmware/bt`，不在仓库里；没有它们时照样能编译，只是没有蓝牙。协议部分用 `package/Gts7lBluetooth/tests/run.sh` 检查。
+固件 `htbtfw20.tlv` 和设置 `htnv20.bin` 取自平板自己的分区备份，放在 `t870/firmware/bt`，不在仓库里；没有它们时照样能编译，只是没有蓝牙。协议部分和整个驱动（串口和芯片是模拟的）用 `package/Gts7lBluetooth/tests/run.sh` 检查。
 
 ## 协处理器
 
