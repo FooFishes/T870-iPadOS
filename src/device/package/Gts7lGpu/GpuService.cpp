@@ -370,7 +370,8 @@ bool gpu_service_leave_secure_mode() {
 // coherent 为假时用不经过缓存的映射做对照：那种映射应当读到旧数据，否则说明测试分辨不出差别
 enum class Measured { Yes, NoMemory, Stopped };   // NoMemory：映射不了或者取消不了，GPU 本身没有停
 constexpr unsigned coherenceTries = 3;
-// 每次测量用一块。命令没有做完时 GPU 可能还会读写它，所以 CPU 不再碰这块内存，映射也留着，等复位确认以后才收回
+// 每次测量用一块。命令没有做完时 GPU 可能还会读写它，所以 CPU 不再碰这块内存，映射也留着，等复位确认以后才收回。
+// 解除映射没有成功时，GPU 仍能找到这块内存：内存和地址都不能再用，直到解除成功
 struct TestPage {
   NativeAdrenoMemory memory;
   uint64_t handle = 0;
@@ -382,11 +383,27 @@ struct TestPage {
   }
 };
 static TestPage testPages[2 * coherenceTries];
+constexpr uint64_t testIova = 0x40000000;   // 远离片上缓存占用的低地址和内核的其他内存，各进程的地址从 4 GiB 开始，也不会用到这里
+
+// 收回还在映射中的自检页。全部收回、地址可以再用时返回真
+static bool releaseTestPages() {
+  for (TestPage &page : testPages) {
+    if (!page.mapped) continue;
+    if (const IOReturn status = page.release()) {
+      LOG("coherence test: unmap error %x, its memory is NOT given back and address %llx is not used again", status, testIova);
+      return false;
+    }
+    LOG("coherence test: its memory is given back");
+  }
+  return true;
+}
+
 static Measured measureCoherence(bool coherent, TestPage &page, gpu_coherence *result) {
   constexpr unsigned Lines = 64, Step = lineBytes / 4, Rounds = 16, Batch = 32, PageWords = 1024;
   NativeAdrenoVm *vm = NativeAdrenoGpuContextVm();
-  const uint64_t iova = 0x40000000;   // 远离片上缓存占用的低地址和内核的其他内存，测完就取消
+  const uint64_t iova = testIova;
   *result = {};
+  if (!releaseTestPages()) return Measured::NoMemory;
   IOReturn status = vm ? page.memory.allocate(2 * 4 * PageWords, outputBits, true, 0x10000) : kIOReturnNotReady;
   if (!status) status = vm->map(&page.memory, 0, iova, ArmSmmu4KRead | ArmSmmu4KWrite, coherent, coherent ? 3 : 2, &page.handle);
   page.mapped = !status;
@@ -442,15 +459,6 @@ static Measured measureCoherence(bool coherent, TestPage &page, gpu_coherence *r
   return !ran ? Measured::Stopped : removed ? Measured::NoMemory : Measured::Yes;
 }
 
-// 自检的命令没有做完：复位。总线确认停下、新的命令也做完以后，旧命令不会再碰那块内存，这时才收回；否则一直留着
-static bool recoverTestPages() {
-  if (!recover("coherence test")) return false;
-  IOReturn removed = kIOReturnSuccess;
-  for (TestPage &page : testPages) if (page.mapped) removed = page.release();
-  LOG("coherence test: memory given back after the restart, unmap %x", removed);
-  return true;
-}
-
 bool gpu_service_test_coherence() {
   uint32_t wanted = 1;
   PE_parse_boot_argn("gts7l-gpu-coherent", &wanted, sizeof wanted);
@@ -460,7 +468,12 @@ bool gpu_service_test_coherence() {
     Measured measured = measureCoherence(false, testPages[2 * i], &plain);
     if (measured == Measured::Yes) measured = measureCoherence(true, testPages[2 * i + 1], &cached);
     // 没有打开一致内存时，公共组件按原来的办法清理缓存，只是慢一些
-    if (measured == Measured::Stopped) return recoverTestPages();
+    if (measured == Measured::Stopped) {
+      if (!recover("coherence test")) return false;
+      // 总线确认停下、新的命令也做完了，旧命令不会再碰那块内存。收不回来时 GPU 照常使用，只是那块内存一直留着
+      releaseTestPages();
+      return true;
+    }
     if (measured == Measured::NoMemory) return true;
     verdict = gpu_coherence_judge(&plain, &cached);
     if (verdict == GPU_COHERENT) native_adreno_io_coherent = 1;

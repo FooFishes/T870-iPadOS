@@ -164,6 +164,26 @@ void timeouts() {
     }
 }
 
+// 复核里的情况：解除映射失败。GPU 恢复了，那块内存却没有收回，两件事要分开说；地址在解除成功之前不能再用
+void quarantine() {
+  for (const bool timeout : {true, false}) {
+    boot();
+    check(gpu_service_start_interrupts(), "中断正常");
+    if (timeout) core.stuckAfter = core.executed + 40;
+    space.stuck = true;
+    check(gpu_service_test_coherence(), "GPU 本身正常，可以继续使用");
+    NativeAdrenoMemory *const kept = heldBlocks() == 1 && space.mapped.size() == 1 ? space.mapped.begin()->second : nullptr;
+    check(kept && kept->held, "解除不了时一直留着");
+    check(!said("given back after") && !said("memory is given back"), "没有收回就不能说收回了");
+    check(!timeout || (said("after the restart: working") && said("NOT given back")), "分开报告恢复和收回");
+    // 再测一次：地址还被占着，不能映射新的内存，旧的也不能释放
+    check(gpu_service_test_coherence() && said("NOT given back"), "地址隔离时不再测");
+    check(kept && kept->held && heldBlocks() == 1 && space.mapped.size() == 1 && space.mapped.begin()->second == kept, "旧的内存和地址都不动");
+    space.stuck = false;
+    check(gpu_service_test_coherence() && said("memory is given back") && !heldBlocks() && space.mapped.empty(), "解除成功以后才能再用");
+  }
+}
+
 // 报告里的情况：八种应答组合
 void restarts() {
   for (unsigned first = 0; first < 8; first++)
@@ -188,6 +208,7 @@ void restarts() {
 
 static void maintained(uintptr_t address) { core.cleaned += core.uses(address); }
 IOReturn NativeAdrenoVm::unmap(uint64_t handle) {
+  if (stuck) return kIOReturnBusy;
   unmapped++;
   core.givenBackEarly += core.busy && !core.resets;
   core.busy = nullptr;
@@ -238,6 +259,7 @@ int main() {
   normal();
   interrupts();
   timeouts();
+  quarantine();
   restarts();
   printf("%s：%u 项检查，%u 项失败\n", failures ? "FAIL" : "PASS", checks, failures);
   return failures != 0;

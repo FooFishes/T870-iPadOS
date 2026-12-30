@@ -77,6 +77,7 @@ struct NativeAdrenoMemory {
 struct NativeAdrenoVm {
   std::map<uint64_t, NativeAdrenoMemory *> mapped;
   unsigned unmapped = 0;
+  bool stuck = false;              // 解除映射总是失败
   IOReturn map(NativeAdrenoMemory *memory, size_t, uint64_t iova, unsigned, bool, unsigned, uint64_t *handle) {
     if (mapped.count(iova)) return kIOReturnBusy;
     mapped[iova] = memory;
