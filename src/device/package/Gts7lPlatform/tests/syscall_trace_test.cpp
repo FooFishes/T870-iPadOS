@@ -90,6 +90,7 @@ int      proc_selfpid (void) { return pidOf (self); }
 void     proc_selfname (char *name, int size) { snprintf (name, size, "%s", self % 1000 == 999 ? "other" : "watched"); }
 void     proc_name (int, char *name, int) { *name = 0; }
 void     fill_taskprocinfo (task_t, struct proc_taskinfo *) {}
+int      kernel_sysctlbyname (const char *, void *, size_t *, void *, size_t) { return 0; }
 int      copyin (uint64_t from, void *to, size_t size) { CHECK (held == 0); if (from < 0x1000) { return EFAULT; } memcpy (to, (void *)from, size); return 0; }
 int      copyinstr (uint64_t, void *, size_t, size_t *) { return EFAULT; }
 int      PE_parse_boot_argn (const char *name, void *value, int size)

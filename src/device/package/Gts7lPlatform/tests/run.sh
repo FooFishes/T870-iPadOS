@@ -17,7 +17,7 @@ files() {
 trace() {
   # 内核的头文件都换成 tests/fake/kernel.h
   local header
-  for header in IOKit/IOLib.h IOKit/IOLocks.h pexpert/pexpert.h sys/errno.h sys/proc.h sys/proc_info.h sys/systm.h kern/clock.h kern/thread.h; do
+  for header in IOKit/IOLib.h IOKit/IOLocks.h pexpert/pexpert.h sys/errno.h sys/proc.h sys/proc_info.h sys/systm.h sys/sysctl.h libkern/sysctl.h kern/clock.h kern/thread.h; do
     mkdir -p "$OUT/include/${header%/*}"; echo '#include "kernel.h"' > "$OUT/include/$header"
   done
   ${CXX:-g++} -std=gnu++17 -O1 "${flags[@]}" -pthread -I "$OUT/include" -I tests/fake tests/syscall_trace_test.cpp SyscallTrace.cpp -o "$OUT/trace" && "$OUT/trace"

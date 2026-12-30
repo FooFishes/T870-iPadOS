@@ -17,6 +17,7 @@ typedef struct task *task_t;
 typedef struct thread *thread_t;
 typedef struct lock IOSimpleLock;
 typedef int wait_result_t;
+struct xsw_usage { uint64_t xsu_total, xsu_avail, xsu_used; };
 struct proc_taskinfo { uint64_t pti_total_user, pti_total_system; int pti_faults; };
 
 void IOLog (const char *format, ...);
@@ -41,5 +42,6 @@ int      copyin (uint64_t from, void *to, size_t size);
 int      copyinstr (uint64_t from, void *to, size_t size, size_t *length);
 int      PE_parse_boot_argn (const char *name, void *value, int size);
 int      scnprintf (char *text, size_t size, const char *format, ...);
+int      kernel_sysctlbyname (const char *name, void *old, size_t *size, void *value, size_t length);
 char     *strnstr (const char *text, const char *wanted, size_t size);
 }
