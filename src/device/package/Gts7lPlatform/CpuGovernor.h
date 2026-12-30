@@ -47,6 +47,26 @@ bool governor_wants_memory(unsigned mhz);
 // 表里第一个不低于 mhz 的档位
 unsigned governor_row(const uint16_t *table, unsigned rows, unsigned mhz);
 
+// 内存带宽分两档。请求要等硬件确认，可能失败：失败后隔一段时间再试，间隔逐次变长。
+// 连续失败 GOVERNOR_MEMORY_TRIES 次后不再主动试，需要改变时才再试，仍然不比最长的间隔更密
+enum governor_memory_level { GOVERNOR_MEMORY_UNKNOWN, GOVERNOR_MEMORY_SLOW, GOVERNOR_MEMORY_FAST };
+enum { GOVERNOR_MEMORY_TRIES = 8 };
+struct governor_memory {
+  enum governor_memory_level confirmed;   // 硬件最后确认的。请求失败后是 UNKNOWN：可能一部分已经改变
+  bool unusable;
+  unsigned failures;                      // 连续失败的次数
+  uint64_t millisecond, retry;            // 在 retry 之前不再请求
+  unsigned changes, refused;              // 累计
+  // 由使用者提供：大核现在是否需要；请求一次，1 成功，0 没有成功，-1 这台机器不能用；计数器的读数
+  bool (*wanted)(void);
+  int (*request)(bool fast);
+  uint64_t (*clock)(void);
+};
+// 需要的档位是否已经得到确认。可以在中断里调用
+bool governor_memory_settled(const struct governor_memory *memory);
+// 请求到需要和硬件一致为止。会等硬件，只能在线程里调用，同一时间只能有一个。返回应当在什么时候再来，0 表示不需要
+uint64_t governor_memory_run(struct governor_memory *memory);
+
 #ifdef __cplusplus
 }
 #endif

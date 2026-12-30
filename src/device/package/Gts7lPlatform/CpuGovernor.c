@@ -125,3 +125,27 @@ unsigned governor_cache_mhz(bool big, unsigned mhz) {
 
 // 设备树 qcom,cpu4-llcc-ddr-lat：1286 MHz 以上需要的带宽超过引导程序留下的那一票
 bool governor_wants_memory(unsigned mhz) { return mhz > 1286; }
+
+static enum governor_memory_level level_of(bool fast) { return fast ? GOVERNOR_MEMORY_FAST : GOVERNOR_MEMORY_SLOW; }
+static enum governor_memory_level confirmed(const struct governor_memory *m) { return __atomic_load_n(&m->confirmed, __ATOMIC_SEQ_CST); }
+bool governor_memory_settled(const struct governor_memory *m) { return m->unusable || confirmed(m) == level_of(m->wanted()); }
+
+uint64_t governor_memory_run(struct governor_memory *m) {
+  enum { most = 5 };
+  // 等硬件的时候需要可能又变了，所以做完再看一次。变得太快时先停在快的一档，下一次变化时再说
+  for (int i = 0; i < most && !m->unusable; i++) {
+    const bool fast = i == most - 1 || m->wanted();
+    if (confirmed(m) == level_of(fast)) return 0;
+    if (m->clock() < m->retry) return m->retry;
+    const int result = m->request(fast);
+    if (result < 0) { m->unusable = true; return 0; }
+    __atomic_store_n(&m->confirmed, result ? level_of(fast) : GOVERNOR_MEMORY_UNKNOWN, __ATOMIC_SEQ_CST);
+    if (result) { m->changes++; m->failures = 0; m->retry = 0; continue; }
+    m->refused++;
+    // 20、80、320、1280，然后一直是 2000 毫秒
+    m->retry = m->clock() + (m->failures < 4 ? 20u << 2 * m->failures : 2000) * m->millisecond;
+    if (m->failures < GOVERNOR_MEMORY_TRIES) m->failures++;
+    return m->failures < GOVERNOR_MEMORY_TRIES ? m->retry : 0;
+  }
+  return 0;
+}

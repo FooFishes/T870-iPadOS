@@ -115,32 +115,61 @@ bool openBuses() {
   return true;
 }
 
-// 处理器到内存的几段总线，用 Linux 为最高频配的带宽。和 PCIe 的投票用同一个硬件，所以放在这里。
-// 处理器跟随负载时，gts7l_memory_vote 让前三票在最高和启动时读到的值之间切换。不低于启动时的值，因为屏幕也靠它
-RpmhCommand fastVotes[3], slowVotes[3];
-bool votesKnown;
+bool thisChip() {
+  static int known = -1;
+  if (known < 0) known = isThisChip();
+  return known;
+}
 
-void openProcessorBuses() {
-  uint32_t wanted = 0;
-  if (!PE_parse_boot_argn("gts7l-memory-bus", &wanted, sizeof(wanted)) || !wanted) return;
+// 处理器到内存的几段总线，用 Linux 为最高频配的带宽。和 PCIe 的投票用同一个硬件，所以放在这里，但不依赖 PCIe：先来的线程打开它。
+// 处理器跟随负载时，gts7l_memory_vote 让前三票在最高和启动时读到的值之间切换。不低于启动时的值，因为屏幕也靠它
+struct ProcessorBus { Bus bus; uint32_t address, before, vote; bool seen, voted; };
+ProcessorBus processorBuses[] = {{{"SH4", 32}, 0, 0, 0, false, false}, {{"SH0", 16}, 0, 0, 0, false, false}, {{"MC0", 4}, 0, 0, 0, false, false}, {{"ACV", 0}, 0, 0, 0, false, false}};
+RpmhCommand fastVotes[3], slowVotes[3];
+enum MemoryBus : int { memoryUnusable = -1, memoryWaiting = 0, memoryReady = 1 };
+int memoryBus = memoryWaiting;
+
+// 建立链路和处理器调频在两个线程上
+bool busy;
+struct Turn {
+  Turn() { while (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) IOSleep(1); }
+  ~Turn() { __atomic_clear(&busy, __ATOMIC_RELEASE); }
+};
+
+// 还有哪一段没有成功，下次调用时再试。返回 false 表示这一段本机没有，或者启动时没有人投过票，不能降下来
+bool openProcessorBus(ProcessorBus &b) {
   constexpr uint32_t bandwidth = 8368000, everyVote = 1u << 30 | 1u << 29, ourPriority = 1u << 3;
-  constexpr Bus path[] = {{"SH4", 32}, {"SH0", 16}, {"MC0", 4}, {"ACV", 0}};
-  unsigned known = 0;
-  for (const Bus &bus : path) {
-    struct command_entry entry;
-    if (!rpmh.find(bus.name, &entry)) { LOG("%s is not in the command database", bus.name); continue; }
-    uint32_t before = 0;
-    rpmh.read(entry.address, &before);
-    const uint32_t vote = bus.bytes ? bus_vote(&entry, bus.bytes, 0, bandwidth) : everyVote | ourPriority;
-    const RpmhCommand command = {entry.address, vote};
-    const bool accepted = vote && rpmh.write(&command, 1);
-    LOG("memory bus %s at %05x: %08x, vote %08x %s", bus.name, entry.address, before, vote, accepted ? "accepted" : "FAILED");
-    if (bus.bytes && accepted && (before & 1u << 29)) {
-      fastVotes[known] = command;
-      slowVotes[known++] = {entry.address, before | everyVote};
-    }
+  struct command_entry entry;
+  if (!rpmh.find(b.bus.name, &entry)) { LOG("%s is not in the command database", b.bus.name); return false; }
+  // 原来的值只在投票之前读，之后读到的是自己的票
+  if (!b.seen && !(b.seen = rpmh.read(entry.address, &b.before))) { LOG("memory bus %s at %05x: no answer", b.bus.name, entry.address); return true; }
+  b.address = entry.address;
+  b.vote = b.bus.bytes ? bus_vote(&entry, b.bus.bytes, 0, bandwidth) : everyVote | ourPriority;
+  const RpmhCommand command = {b.address, b.vote};
+  b.voted = b.vote && rpmh.write(&command, 1);
+  LOG("memory bus %s at %05x: %08x, vote %08x %s", b.bus.name, b.address, b.before, b.vote, b.voted ? "accepted" : "FAILED");
+  return b.vote && b.before & 1u << 29;
+}
+
+int openProcessorBuses() {
+  const int known = __atomic_load_n(&memoryBus, __ATOMIC_ACQUIRE);
+  if (known != memoryWaiting) return known;
+  uint32_t wanted = 0;
+  if (!PE_parse_boot_argn("gts7l-memory-bus", &wanted, sizeof(wanted)) || !wanted || !thisChip()) return memoryUnusable;
+  Turn turn;
+  if (memoryBus != memoryWaiting || !rpmh.start()) return memoryBus;
+  bool usable = true, all = true;
+  unsigned i = 0;
+  for (ProcessorBus &b : processorBuses) {
+    const bool switches = b.bus.bytes != 0, able = b.voted || openProcessorBus(b);
+    if (!switches) continue;                                                              // ACV 只投一次，不随负载改变
+    usable &= able; all &= b.voted;
+    fastVotes[i] = {b.address, b.vote};
+    slowVotes[i++] = {b.address, b.before | 1u << 30 | 1u << 29};
   }
-  __atomic_store_n(&votesKnown, known == 3, __ATOMIC_RELEASE);
+  const int state = !usable ? memoryUnusable : all ? memoryReady : memoryWaiting;
+  __atomic_store_n(&memoryBus, state, __ATOMIC_RELEASE);
+  return state;
 }
 
 // 等寄存器里的几位变成想要的值，最多 20 毫秒
@@ -231,11 +260,16 @@ bool connectRadio() {
   return up;
 }
 
+bool openRpmh() {
+  Turn turn;
+  return rpmh.start();
+}
+
 // 走到第 steps 步为止；每一步都成功才返回 true
 bool bringUp(unsigned steps) {
-  if (!isThisChip()) { LOG("not an SM8250"); return false; }
+  if (!thisChip()) { LOG("not an SM8250"); return false; }
   LOG("step 1: state");
-  if (!rpmh.start() || !clocks.adopt(mapPhysical(clocksBase, 0xa0000, 0))) { LOG("cannot map the registers"); return false; }
+  if (!openRpmh() || !clocks.adopt(mapPhysical(clocksBase, 0xa0000, 0))) { LOG("cannot map the registers"); return false; }
   openProcessorBuses();
   logState();
   constexpr Pin pins[] = {reset, clockRequest, wake, radioEnable};
@@ -347,9 +381,10 @@ void pcie::logErrors() {
   LOG("link %08x, root port %08x, device %08x, control %08x", port.read(linkStatus), port.read(command), configuration.read(command), control.read(systemControl));
 }
 
-// 只能在线程里调用。gts7l-memory-bus 没有打开，或者启动时没有全部成功，返回 false
-extern "C" bool gts7l_memory_vote(bool fast) {
-  return __atomic_load_n(&votesKnown, __ATOMIC_ACQUIRE) && rpmh.write(fast ? fastVotes : slowVotes, 3);
+// 只能在线程里调用。1 表示硬件已经确认；0 表示这次没有成功，可以再试；-1 表示 gts7l-memory-bus 没有打开，或者本机不能用
+extern "C" int gts7l_memory_vote(bool fast) {
+  const int state = openProcessorBuses();
+  return state == memoryReady ? rpmh.write(fast ? fastVotes : slowVotes, 3) : state;
 }
 
 // 由 Gts7lPlatform 在 bsd_init 里调用

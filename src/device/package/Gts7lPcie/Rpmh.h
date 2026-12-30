@@ -11,7 +11,7 @@ public:
   static constexpr unsigned most = 16;
   // 立刻生效的请求组有两个
   constexpr explicit Rpmh(unsigned number = 0) : group(number) {}
-  bool start();
+  bool start();                                                  // 已经打开时直接返回 true
   bool find(const char *name, struct command_entry *entry) const { return database && command_db_find(database, databaseSize, name, entry); }
   // 按顺序执行，前一条完成后才开始下一条。全部得到确认才算成功
   bool write(const RpmhCommand *commands, unsigned count);

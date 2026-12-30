@@ -32,7 +32,7 @@ int kernel_sysctlbyname(const char *name, void *old, size_t *size, void *value, 
 #define LOG(format, ...) IOLog("Gts7lPerformance: " format "\n", ##__VA_ARGS__)
 
 void schedulerTest(const char *setting);        // SchedulerTest.cpp
-extern "C" bool gts7l_memory_vote(bool fast);   // Gts7lPcie，不能用时返回 false
+extern "C" int gts7l_memory_vote(bool fast);    // Gts7lPcie。1 成功，0 这次没有成功，-1 不能用
 
 namespace {
 constexpr unsigned cores = 8, domains = 3, classes = PERFCONTROL_CLASS_MAX;
@@ -77,25 +77,29 @@ unsigned cacheRows, cacheRow, cacheWanted[domains], cacheChanges;
 
 timer_call_data_t memoryTimer;
 thread_call_t memoryCall;
-bool memoryFollows, memoryWanted[domains], memoryFast = true;
-unsigned memoryChanges, memoryFailures;
+bool memoryFollows, memoryWanted[domains];
 uint64_t millisecond;
 
 bool wantsMemory() { return __atomic_load_n(&memoryWanted[1], __ATOMIC_SEQ_CST) || __atomic_load_n(&memoryWanted[2], __ATOMIC_SEQ_CST); }
-
-// 投票要等硬件确认，只能在线程里做。等待期间需要可能又变了，所以做完再看一次
-void voteMemory(thread_call_param_t, thread_call_param_t) {
-  for (int i = 0; i < 4; i++) {
-    const bool fast = wantsMemory();
-    if (fast == memoryFast) return;
-    if (!cpufreqSimulated() && !gts7l_memory_vote(fast)) { memoryFailures++; return; }
-    __atomic_store_n(&memoryFast, fast, __ATOMIC_SEQ_CST);
-    memoryChanges++;
-  }
-  // 需要变得太快，下一次变化时再说，先保持快的
-  if (!memoryFast && (cpufreqSimulated() || gts7l_memory_vote(true))) memoryFast = true;
+int requestMemory(bool fast) { return cpufreqSimulated() ? 1 : gts7l_memory_vote(fast); }
+struct governor_memory bandwidth = {.wanted = wantsMemory, .request = requestMemory, .clock = mach_absolute_time};
+const char *memoryState() {
+  static const char *const names[] = {"not confirmed", "slow", "fast"};
+  return memoryFollows && !bandwidth.unusable ? names[bandwidth.confirmed] : "fixed";
 }
-void memoryDue(timer_call_param_t, timer_call_param_t) { if (wantsMemory() != memoryFast) thread_call_enter(memoryCall); }
+
+// 投票要等硬件确认，只能在线程里做。同一时间只能有一个线程在做，否则记下的可能不是硬件最后收到的，之后就不会再请求。
+// 所以 memoryCall 有 ONCE：运行期间定时器又到，会在返回后再运行一次
+void voteMemory(thread_call_param_t, thread_call_param_t) {
+  const unsigned before = bandwidth.failures;
+  const uint64_t next = governor_memory_run(&bandwidth);
+  const unsigned failures = bandwidth.failures;
+  if (before && !failures) LOG("memory bandwidth: %s after %u failures", memoryState(), before);
+  if (!before && failures) LOG("memory bandwidth: the request was not confirmed, trying again");
+  if (before < failures && failures == GOVERNOR_MEMORY_TRIES) LOG("memory bandwidth: gave up after %u failures until the load changes", failures);
+  if (next) timer_call_enter(&memoryTimer, next, TIMER_CALL_SYS_BACKGROUND);
+}
+void memoryDue(timer_call_param_t, timer_call_param_t) { if (!governor_memory_settled(&bandwidth)) thread_call_enter(memoryCall); }
 
 // 域的档位变了以后，缓存取三个域里最高的需要，内存看大核。需要变快时立刻申请，变慢时等 200 毫秒
 void follow(unsigned index, unsigned mhz, uint64_t now) {
@@ -149,7 +153,8 @@ void enableLevel(unsigned level) {
     if (rows) cpufreqRequest(cacheDomain, cacheRow);
     __atomic_store_n(&cacheRows, rows, __ATOMIC_RELEASE);
   }
-  if (level >= 6 && !memoryFollows && memoryCall) __atomic_store_n(&memoryFollows, cpufreqSimulated() || gts7l_memory_vote(true), __ATOMIC_RELEASE);
+  // 第一次请求没有成功也开始跟随，由 voteMemory 再试。以前会一直停在启动时的带宽
+  if (level >= 6 && !memoryFollows && memoryCall) { voteMemory(nullptr, nullptr); __atomic_store_n(&memoryFollows, !bandwidth.unusable, __ATOMIC_RELEASE); }
   for (unsigned d = 0; d < domains; d++) {
     const IOInterruptState state = IOSimpleLockLockDisableInterrupt(governed[d].lock);
     follow(d, governed[d].state.mhz[governed[d].state.row], mach_absolute_time());
@@ -175,7 +180,8 @@ bool startGovernor() {
     cpufreqRequest(d, rows - 1);
   }
   cacheLock = IOSimpleLockAlloc();
-  memoryCall = thread_call_allocate(voteMemory, nullptr);
+  memoryCall = thread_call_allocate_with_options(voteMemory, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+  bandwidth.millisecond = millisecond;
   timer_call_setup(&memoryTimer, memoryDue, nullptr);
   memoryWanted[1] = memoryWanted[2] = true;
   enableLevel(cpufreqMode());
@@ -192,7 +198,7 @@ void climb() {
     IOSleep(seconds * 1000);
     cpufreqMemorySpeed(&cache, &memory);
     LOG("level %u under load on cpu %d: 1 MiB %llu ps, 32 MiB %llu ps per read, cache runs at %u MHz, memory %s", level, cpu_number(), cache, memory, cpufreqRunning(cacheDomain),
-        memoryFast ? "fast" : "slow");
+        memoryState());
     if (level >= 6) return;
     LOG("level %u starts now", level + 1);
     enableLevel(level + 1);
@@ -314,7 +320,7 @@ void reportFrequency(uint64_t length) {
     lastChecks[d] = checks;
   }
   if (cacheRows) IOLog("FREQUENCY cache asked %u, running %u, %u changes in total; memory %s, %u votes, %u refused\n", cacheTable[cacheRow], cpufreqRunning(cacheDomain), cacheChanges,
-                       !memoryFollows ? "fixed" : memoryFast ? "fast" : "slow", memoryChanges, memoryFailures);
+                       memoryState(), bandwidth.changes, bandwidth.refused);
 }
 
 void report(void *, wait_result_t) {

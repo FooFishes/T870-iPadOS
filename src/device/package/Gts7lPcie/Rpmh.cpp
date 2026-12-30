@@ -16,8 +16,9 @@ struct Turn {
 }  // namespace
 
 bool Rpmh::start() {
+  if (database) return true;
   Registers source;
-  if (!sets.adopt(mapPhysical(setsBase, 0x2000, 0)) || !source.adopt(mapPhysical(databaseBase, databaseSize))) return false;
+  if ((!sets.base && !sets.adopt(mapPhysical(setsBase, 0x2000, 0))) || !source.adopt(mapPhysical(databaseBase, databaseSize))) return false;
   database = static_cast<uint8_t *>(IOMallocData(databaseSize));
   for (unsigned at = 0; database && at < databaseSize; at += 4) *reinterpret_cast<uint32_t *>(database + at) = source.read(at);
   source.release();

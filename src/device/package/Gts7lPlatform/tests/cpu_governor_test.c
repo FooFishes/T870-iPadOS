@@ -239,7 +239,90 @@ static void tables(void) {
   CHECK(!governor_wants_memory(1286) && governor_wants_memory(1382));
 }
 
+// 内存带宽：定时器、线程和硬件都是假的，决策是真的。
+// 大核的频率按 Performance.cpp 的做法改变需要：要快时马上来，要慢时等 200 毫秒
+static uint64_t clockNow, alarmAt;
+static bool wants, level;                     // 大核的需要；硬件实际在哪一档
+static int requests, refusals, broken;        // 发出的次数；接下来还要拒绝几次；拒绝时已经降下了一部分
+static bool memory_wanted(void) { return wants; }
+static int memory_request(bool fast) {
+  requests++;
+  clockNow += MS / 20;
+  if (refusals < 0) return -1;
+  if (refusals) { refusals--; if (broken) level = false; return 0; }
+  level = fast;
+  return 1;
+}
+static uint64_t memory_clock(void) { return clockNow; }
+static struct governor_memory fresh(void) {
+  clockNow = 1000 * MS; alarmAt = 0; requests = refusals = broken = 0; wants = level = true;
+  return (struct governor_memory){.millisecond = MS, .wanted = memory_wanted, .request = memory_request, .clock = memory_clock};
+}
+static void frequency(struct governor_memory *m, unsigned mhz) {
+  if (governor_wants_memory(mhz) == wants) return;
+  wants = !wants;
+  alarmAt = clockNow + (wants ? 0 : 200 * MS);
+  (void)m;
+}
+static void pass(struct governor_memory *m, double ms) {
+  const uint64_t end = clockNow + (uint64_t)(ms * MS);
+  while (alarmAt && alarmAt <= end) {
+    if (clockNow < alarmAt) clockNow = alarmAt;
+    alarmAt = 0;
+    if (governor_memory_settled(m)) continue;
+    const uint64_t next = governor_memory_run(m);
+    if (next) alarmAt = next;
+  }
+  if (clockNow < end) clockNow = end;
+}
+
+static void bandwidth(void) {
+  struct governor_memory m = fresh();
+  CHECK(!governor_memory_run(&m) && requests == 1 && m.confirmed == GOVERNOR_MEMORY_FAST);
+  frequency(&m, 800); pass(&m, 300);
+  CHECK(!level && governor_memory_settled(&m) && requests == 2);
+  // 升档时第一次请求失败，之后一直是高负载，需要不再改变
+  refusals = 1;
+  frequency(&m, 1574);
+  for (int i = 0; i < 10000; i++) { frequency(&m, i % 2 ? 1574 : 2300); pass(&m, 1); }
+  CHECK(level && requests == 4 && governor_memory_settled(&m) && !m.failures && m.refused == 1);
+
+  // 启动时第一次请求就失败，之后仍然跟随
+  m = fresh(); level = false; refusals = 1;
+  alarmAt = governor_memory_run(&m);
+  CHECK(alarmAt > clockNow && !m.unusable);
+  pass(&m, 100);
+  CHECK(level && requests == 2);
+  for (int i = 0; i < 100; i++) { frequency(&m, i % 2 ? 1574 : 800); pass(&m, 300); CHECK(level == wants); }
+
+  // 降档失败时可能已经降了一部分，之后又需要快的：不能以为还在快的一档
+  m = fresh();
+  governor_memory_run(&m);
+  refusals = broken = 1;
+  frequency(&m, 800); pass(&m, 201);
+  CHECK(!level && requests == 2 && !governor_memory_settled(&m));
+  frequency(&m, 1574); pass(&m, 100);
+  CHECK(level && governor_memory_settled(&m));
+
+  // 一直失败：次数有限，间隔不短于 20 毫秒；恢复以后，负载改变时会再试
+  m = fresh(); refusals = 1000000;
+  alarmAt = governor_memory_run(&m);
+  pass(&m, 60000);
+  CHECK(requests == GOVERNOR_MEMORY_TRIES && !alarmAt);
+  for (int i = 0; i < 10000; i++) { frequency(&m, i % 2 ? 1574 : 800); pass(&m, 1); }
+  CHECK(requests <= GOVERNOR_MEMORY_TRIES + 10 && requests > GOVERNOR_MEMORY_TRIES);
+  refusals = 0;
+  frequency(&m, 1574); pass(&m, 2500);
+  frequency(&m, 800); pass(&m, 2500);
+  CHECK(governor_memory_settled(&m) && !level && !m.failures);
+
+  // 本机不能用：不再问
+  m = fresh(); refusals = -1;
+  CHECK(!governor_memory_run(&m) && m.unusable && governor_memory_settled(&m) && !governor_memory_run(&m) && requests == 1);
+}
+
 int main(void) {
+  bandwidth();
   tables();
   rest();
   borrowed();
