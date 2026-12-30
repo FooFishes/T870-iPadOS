@@ -1,4 +1,4 @@
-// 电源管理芯片的寄存器，只读。经 SPMI 仲裁器 v5 的观察通道，不影响其他使用者；没有写入的功能
+// 电源管理芯片的寄存器，经 SPMI 仲裁器 v5。读取用观察通道，不影响其他使用者；写入是另一个类，只有确实要写的地方才用
 #pragma once
 #include "../Common/Registers.h"
 
@@ -11,4 +11,15 @@ public:
   int channel(unsigned chip, unsigned peripheral);
   // 从通道读 1 到 4 个相邻的寄存器，低地址在低位
   bool read(int channel, uint8_t offset, unsigned count, uint32_t *value);
+};
+
+// 写一个外设的寄存器。能写哪些地址由使用者自己限制，写完要读回来核对
+class SpmiWriter {
+  Registers port;
+
+public:
+  // 同一个外设可能对应几个通道，只有归应用处理器所有的那个可以写。没有时返回 false
+  bool open(unsigned chip, unsigned peripheral);
+  // 写 1 到 4 个相邻的寄存器，低位在低地址。返回仲裁器有没有确认
+  bool write(uint8_t offset, unsigned count, uint32_t value);
 };

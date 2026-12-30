@@ -23,7 +23,7 @@ def load(name):
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     platform, ufs = load('build-gts7l-platform.py'), load('build-gts7l-ufs.py')
-    objects = [OUT / f'{name}.o' for name in ('PowerLogic', 'Gts7lPower', 'PowerOff', 'Spmi')]
+    objects = [OUT / f'{name}.o' for name in ('PowerLogic', 'Gts7lPower', 'PowerOff', 'Spmi', 'Thermistors')]
     ufs.compile_core(SOURCE / 'PowerLogic.c', objects[0])
     for target in objects[1:]:
         ufs.compile_object(platform, SOURCE / f'{target.stem}.cpp', target)

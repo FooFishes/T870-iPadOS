@@ -19,15 +19,12 @@
 #include "PowerOff.h"
 
 namespace {
-// 设备树 qcom,spmi@c440000 的 core、cnfg 和 chnls，EE 为 0
-constexpr uint64_t coreBase = 0xc440000, ownerBase = 0xc408000, writeBase = 0xc600000;
-constexpr unsigned channelMap = 0x900, ownerMap = 0x2700, ponAddress = 0x008, writeStride = 0x10000, channels = 512;
-enum ChannelRegister : unsigned { command = 0x00, config = 0x04, status = 0x08, writeData = 0x10 };
+constexpr unsigned chip = 0, peripheral = 0x08;      // PM8150 的 PON
 constexpr uint8_t subtype = 0x05;
 constexpr uint32_t secondGeneration = 4;
 
 Spmi *pmic;
-Registers writer;
+SpmiWriter writer;
 struct lease channel;         // 读按键的线程用同一个通道，关机时收回
 int ponChannel = -1;
 uint32_t level, menu;
@@ -36,11 +33,7 @@ bool ready;
 bool readPon(uint8_t at, uint32_t *value) { return pmic->read(ponChannel, at, 1, value); }
 
 void writePon(uint8_t at, uint32_t value) {
-  if (at != PON_CONTROL && at != PON_ENABLE && at != PON_SPARE) return;
-  writer.write(config, 0);
-  writer.write(writeData, value);
-  writer.write(command, static_cast<uint32_t>(at) << 4);
-  for (int i = 0; i < 1000 && !(writer.read(status) & 1); i++) IODelay(1);
+  if (at == PON_CONTROL || at == PON_ENABLE || at == PON_SPARE) writer.write(at, 1, value);   // 有没有写成功由 PowerLogic.c 读回来判断
 }
 
 constexpr struct pon port = {readPon, writePon, [](unsigned microseconds) { IODelay(microseconds); }};
@@ -51,19 +44,9 @@ void show(const char *when) {
   IOLog("Gts7lPower: %s: ps-hold type %02x enable %02x%s\n", when, type, on, good ? "" : " (cannot read)");
 }
 
-// 同一个外设可能对应几个通道，只有归应用处理器所有的那个可以写
 bool prepare() {
-  Registers core, owners;
   uint32_t kind = 0;
-  if (!readPon(subtype, &kind) || kind != secondGeneration) return false;
-  bool found = false;
-  if (core.adopt(mapPhysical(coreBase, 0x2000)) && owners.adopt(mapPhysical(ownerBase, 0x4000)))
-    for (unsigned i = 0; i < channels && !found; i++)
-      if ((core.read(channelMap + 4 * i) >> 8 & 0xfff) == ponAddress && (owners.read(ownerMap + 4 * i) & 7) == 0)
-        found = writer.adopt(mapPhysical(writeBase + writeStride * static_cast<uint64_t>(i), 0x4000, 0));
-  core.release();
-  owners.release();
-  return found;
+  return readPon(subtype, &kind) && kind == secondGeneration && writer.open(chip, peripheral);
 }
 
 void forgetRecovery() {

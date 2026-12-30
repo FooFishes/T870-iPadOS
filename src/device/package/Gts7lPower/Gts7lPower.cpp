@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-// 实体按键、电池、硬件时钟和温度。对电源管理芯片和充电芯片只读不写。
+// 实体按键、电池、硬件时钟和温度。对充电芯片只读不写；对电源管理芯片只写两处：请求转换一次温度（Thermistors.cpp）和关机方式（PowerOff.cpp）。
 //
 // 按键：电源键和音量下接在 PM8150 的 PON，音量上接在 PM8150L 的 3 号引脚，每 20 毫秒看一次，经触摸驱动发布的按键设备交给系统。
 // 电池：MAX77705 里的电量计，每 10 秒读一次，作为 IOPMPowerSource 交给 powerd。有没有接电源每秒看一次。
+//       它的温度来自板上的探头，不来自电量计：那里的温度由安卓的内核写入，在这里停在最后一次的数值不变。
 // 充电：充电芯片的设置只读不改，状态变化时写进日志。怎样充电现在由引导程序留下的设置决定。
 // 时钟：PM8150 的 RTC 从上电开始计数，三星把它和真实时间的差存在别处，所以差值由启动参数给出。
 // 温度：两组 TSENS，每秒读一次。芯片过热时逐档降低图形核心和处理器的最高频率，冷却后恢复。
@@ -23,7 +24,7 @@
 #include "../Gts7lTouch/I2cBus.h"
 #include "PowerLogic.h"
 #include "PowerOff.h"
-#include "Spmi.h"
+#include "Thermistors.h"
 extern "C" {
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
@@ -56,7 +57,8 @@ public:
     setCycleCount(static_cast<unsigned>(state.cycles));
     setAtCriticalLevel(!state.percent);
     setProperty("FullyCharged", state.percent == 100);
-    setProperty("Temperature", static_cast<unsigned long long>(state.tenths > 0 ? state.tenths * 10 : 0), 32);
+    if (state.tenths == INT32_MIN) removeProperty("Temperature");
+    else setProperty("Temperature", static_cast<unsigned long long>(state.tenths > 0 ? state.tenths * 10 : 0), 32);
     updateStatus();
   }
 };
@@ -65,7 +67,7 @@ OSDefineMetaClassAndStructors(Gts7lBattery, IOPMPowerSource)
 namespace {
 // 几个线程共用的最新状态和待写的记录。lock 只在抄写时持有，温控不会因为别的线程在等磁盘或总线而停住
 IOSimpleLock *lock;
-struct health_sample latest = {0, 0, INT32_MIN, INT32_MIN, INT32_MIN, 0, {}, false};
+struct health_sample latest = {0, 0, INT32_MIN, INT32_MIN, INT32_MIN, 0, {.tenths = INT32_MIN, .charger = INT32_MIN}, false};
 struct health_ring samples;
 uint32_t batteryRead;         // 电池的数据是什么时候读到的
 
@@ -130,12 +132,12 @@ public:
   bool start() { return bus.start(); }
   // 只有充电器没有回答时，*connected 保持原来的值，不当作拔掉了电源
   bool read(struct battery_state *state, bool *connected) {
-    uint16_t soc, temperature, voltage, current, cycles;
+    uint16_t soc, voltage, current, cycles;
     uint8_t at = CHARGER_INPUT_OK, input = 0;
-    if (!word(FUEL_SOC, &soc) || !word(FUEL_TEMPERATURE, &temperature) || !word(FUEL_VOLTAGE, &voltage) || !word(FUEL_CURRENT, &current) ||
+    if (!word(FUEL_SOC, &soc) || !word(FUEL_VOLTAGE, &voltage) || !word(FUEL_CURRENT, &current) ||
         !word(FUEL_CYCLES, &cycles)) return false;
-    if (!battery_decode(soc, temperature, voltage, current, cycles, state)) {
-      LOG("unlikely battery values %04x %04x %04x %04x", soc, temperature, voltage, current);
+    if (!battery_decode(soc, voltage, current, cycles, state)) {
+      LOG("unlikely battery values %04x %04x %04x", soc, voltage, current);
       return false;
     }
     if (bus.transfer(CHARGER_ADDRESS, &at, 1, &input, 1)) *connected = input & CHARGER_CONNECTED;
@@ -154,6 +156,15 @@ public:
   }
   uint32_t error() const { return bus.lastError; }
 };
+
+// 读不出来时是 INT32_MIN，不沿用上一次的：温度停住不动比没有更误导人
+int temperatureOf(Thermistors &thermistors, Thermistors::Input input, enum thermistor kind) {
+  static uint32_t failures;
+  uint32_t microvolts = 0;
+  if (thermistors.read(input, &microvolts)) return thermistor_decode(kind, microvolts);
+  if (worthLogging(++failures)) LOG("cannot read temperature input %02x: %s (%u times)", input, thermistors.problem(), failures);
+  return INT32_MIN;
+}
 
 // 充电芯片的状态有变化时记一行，后面是原始数值，用来核对换算
 void showCharger(FuelGauge &gauge, struct charger_state *before) {
@@ -337,8 +348,8 @@ void watchHeat(void *, wait_result_t) {
     locked([&] { latest.cpu = s.cpu; latest.gpu = s.gpu; latest.other = s.other; latest.reduced = s.reduced; s = latest; });
     if (second % 2 == 0) recordHealth();
     if (second % 10 == 0) {
-      LOG("cpu %d gpu %d other %d, battery %d%% %d mV %d mA %d%s, sampled every %llu ms or less", s.cpu, s.gpu, s.other, s.battery.percent, s.battery.millivolts, s.battery.milliamps,
-          s.battery.tenths, s.powered ? ", powered" : "", longest / millisecond);
+      LOG("cpu %d gpu %d other %d, battery %d%% %d mV %d mA %d, charger %d%s, sampled every %llu ms or less", s.cpu, s.gpu, s.other, s.battery.percent, s.battery.millivolts, s.battery.milliamps,
+          s.battery.tenths, s.battery.charger, s.powered ? ", powered" : "", longest / millisecond);
       longest = 0;
     }
     due = next_tick(due, mach_absolute_time(), period);
@@ -346,8 +357,9 @@ void watchHeat(void *, wait_result_t) {
   }
 }
 
-void watchBattery(void *, wait_result_t) {
+void watchBattery(void *spmi, wait_result_t) {
   static FuelGauge gauge;
+  static Thermistors thermistors;
   struct battery_tracker tracker = {};
   struct battery_guard guard = {};
   struct charger_state charger = {};
@@ -356,6 +368,8 @@ void watchBattery(void *, wait_result_t) {
   const bool measuring = gauge.start();
   LOG("fuel gauge bus %s", measuring ? "ready" : "unavailable");
   if (!measuring) return;
+  const bool warm = thermistors.start(static_cast<Spmi *>(spmi));
+  LOG("battery and charger temperatures: %s", warm ? "ready" : thermistors.problem());
   for (unsigned second = 0;; second++, IOSleep(1000)) {
     struct battery_state state;
     bool connected = tracker.connected;
@@ -369,6 +383,8 @@ void watchBattery(void *, wait_result_t) {
       continue;
     }
     failures = 0;
+    state.tenths = warm ? temperatureOf(thermistors, Thermistors::Battery, THERMISTOR_BATTERY) : INT32_MIN;
+    state.charger = warm ? temperatureOf(thermistors, Thermistors::Charger, THERMISTOR_CHARGER) : INT32_MIN;
     const bool charging = tracker.charging;
     battery_track(&tracker, &state, connected, uptime());
     if (tracker.charging != charging) LOG("%s, %d mA", tracker.charging ? "charging" : connected ? "powered but not charging" : "on battery", state.milliamps);
@@ -387,7 +403,8 @@ void simulateBattery() {
   struct battery_state state;
   struct battery_guard guard = {};
   bool connected = true;
-  battery_decode(0x5000, 0x1900, 0xC800, 0, 0, &state);
+  battery_decode(0x5000, 0xC800, 0, 0, &state);
+  state.tenths = state.charger = 250;
   auto *source = publishBattery(state, connected, connected);
   LOG("test battery %s, %u s for each step", source ? "published" : "FAILED", seconds);
   locked([&] { latest.battery = state; latest.powered = connected; batteryRead = uptime(); });
@@ -427,8 +444,9 @@ void run(void *parameter, wait_result_t) {
   if (!isThisChip()) return;
   startHealth();
   launch(watchHeat);
-  launch(watchBattery);
-  if (!spmi.start()) return LOG("no access to the power chip");
+  const bool access = spmi.start();
+  launch(watchBattery, access ? &spmi : nullptr);
+  if (!access) return LOG("no access to the power chip");
   gts7l_buttons_start();
   launch(watchButtons, &spmi);
 }

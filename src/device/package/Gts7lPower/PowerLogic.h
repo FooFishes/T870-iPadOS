@@ -12,7 +12,7 @@ extern "C" {
 
 // ---- 电池 ----
 
-enum { FUEL_ADDRESS = 0x36, FUEL_SOC = 0x06, FUEL_TEMPERATURE = 0x08, FUEL_VOLTAGE = 0x09, FUEL_CURRENT = 0x0A, FUEL_CYCLES = 0x17 };
+enum { FUEL_ADDRESS = 0x36, FUEL_SOC = 0x06, FUEL_VOLTAGE = 0x09, FUEL_CURRENT = 0x0A, FUEL_CYCLES = 0x17 };
 enum { CHARGER_ADDRESS = 0x69, CHARGER_INPUT_OK = 0xB2, CHARGER_CONNECTED = 1 << 6 };   // 读 0xB2 没有副作用，不要读 0xB0（会清除中断）
 
 struct battery_state {
@@ -20,12 +20,12 @@ struct battery_state {
   int raw;              // 没有取整的电量，每格 1/256 %
   int millivolts;
   int milliamps;        // 充电为正
-  int tenths;           // 温度，0.1 摄氏度
   int cycles;
+  int tenths, charger;  // 电池和充电电路的温度，0.1 摄氏度，不知道时是 INT32_MIN。来自板上的探头（Thermistors.h），不由 battery_decode 填写
 };
 
 // 把寄存器换算成状态。数值不合理时返回 false，不能交给系统：电量报成 0 会让系统关机
-bool battery_decode(uint16_t soc, uint16_t temperature, uint16_t voltage, uint16_t current, uint16_t cycles, struct battery_state *state);
+bool battery_decode(uint16_t soc, uint16_t voltage, uint16_t current, uint16_t cycles, struct battery_state *state);
 
 // 要连着看几次读数才能下的结论。每读到一次有效的数据调用一次，只有一次异常时不改变
 //   - 接着电源不等于在充电：用电比充电器给的多时，电量仍在减少；
@@ -91,6 +91,13 @@ uint64_t clock_seconds(uint32_t counter, uint32_t offset);
 
 // 温度传感器的状态寄存器换算成 0.1 摄氏度。数值无效时返回 INT32_MIN
 int temperature_decode(uint32_t status);
+
+// 板上的热敏电阻和一个 100 千欧的电阻分压，转换结果先换算成微伏，再查本机设备树 battery 节点里的表。
+// 电量计里也有一个温度寄存器，但它的内容是安卓的内核写进去的，这里没有人更新，所以不用
+enum thermistor { THERMISTOR_BATTERY, THERMISTOR_CHARGER };
+uint32_t adc_microvolts(uint32_t code);
+// 返回 0.1 摄氏度。不在 -20 到 90 度之间时返回 INT32_MIN：探头断开或者短路时就会这样
+int thermistor_decode(enum thermistor which, uint32_t microvolts);
 
 // 过热保护：根据最热处的温度，决定从最高频率往下降几档。85 度以上每次多降一档，75 度以下每次恢复一档
 int throttle_rows(int rows, int hottest, int limit);

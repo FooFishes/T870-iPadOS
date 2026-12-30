@@ -2,15 +2,14 @@
 
 // ---- 电池 ----
 
-bool battery_decode(uint16_t soc, uint16_t temperature, uint16_t voltage, uint16_t current, uint16_t cycles, struct battery_state *state) {
+bool battery_decode(uint16_t soc, uint16_t voltage, uint16_t current, uint16_t cycles, struct battery_state *state) {
   int percent = (soc + 128) >> 8;                       // 每格 1/256 %
   state->percent = percent < 1 ? 1 : percent > 100 ? 100 : percent;
   state->raw = soc;
   state->millivolts = voltage * 5 / 64;                 // 每格 78.125 µV
   state->milliamps = (int16_t)current * 25 / 32;
-  state->tenths = (int16_t)temperature * 10 / 256;      // 每格 1/256 度
   state->cycles = cycles / 100;                         // 每格 1 %
-  return soc <= 110 << 8 && state->millivolts >= 2800 && state->millivolts <= 4600 && state->tenths > -300 && state->tenths < 900;
+  return soc <= 110 << 8 && state->millivolts >= 2800 && state->millivolts <= 4600;
 }
 
 void battery_track(struct battery_tracker *t, struct battery_state *state, bool connected, uint32_t second) {
@@ -50,7 +49,7 @@ void battery_script(unsigned step, struct battery_state *state, bool *connected)
   *connected = step >= PLUG && step < UNPLUG;
   const unsigned used = step < PLUG ? step : step < UNPLUG ? 2 * PLUG - step : step - 2 * (UNPLUG - PLUG - 1);
   const int percent = used < START ? (int)(START - used) : 0;
-  *state = (struct battery_state){.percent = percent, .raw = percent << 8, .millivolts = 3300 + 40 * percent, .milliamps = *connected ? 900 : -900, .tenths = 250};
+  *state = (struct battery_state){.percent = percent, .raw = percent << 8, .millivolts = 3300 + 40 * percent, .milliamps = *connected ? 900 : -900, .tenths = 250, .charger = 250};
 }
 
 // ---- 充电 ----
@@ -113,6 +112,22 @@ uint64_t clock_seconds(uint32_t counter, uint32_t offset) {
 int temperature_decode(uint32_t status) {
   if (!(status >> 21 & 1)) return INT32_MIN;
   return (int)(status & 0xFFF) - (int)(status & 0x800) * 2;      // 12 位有符号数
+}
+
+uint32_t adc_microvolts(uint32_t code) { return (uint32_t)((uint64_t)code * 1875000 / 0x70E4); }   // 满量程 0x70E4 相当于 1.875 伏
+
+int thermistor_decode(enum thermistor which, uint32_t microvolts) {
+  enum { HOTTEST = 900, STEP = 50, POINTS = 23 };          // 从 90 度起每 5 度一个点，越冷电压越高
+  static const uint32_t tables[][POINTS] = {
+    {0x2049F, 0x25C0F, 0x2C86D, 0x3460B, 0x3DB5F, 0x48F9F, 0x5173C, 0x5FCD8, 0x70543, 0x81293, 0x96D45, 0xAD040, 0xCBF7C, 0xE5BB5, 0x100B87, 0x11C1DB,
+     0x1366CF, 0x14EFB0, 0x165AE2, 0x17900B, 0x18A122, 0x199305, 0x1A51D4},
+    {0x1E62B, 0x23DBA, 0x2A7C3, 0x323A2, 0x3B642, 0x46898, 0x53C59, 0x61799, 0x724E2, 0x853F6, 0x99392, 0xAFBA4, 0xC7B65, 0xE1604, 0xFC4C4, 0x117799,
+     0x131E94, 0x14AC37, 0x162066, 0x175D30, 0x1875A8, 0x196943, 0x1A33D6}};
+  const uint32_t *table = tables[which];
+  if (microvolts < table[0] || microvolts > table[POINTS - 1]) return INT32_MIN;
+  unsigned i = 0;
+  while (i + 2 < POINTS && microvolts > table[i + 1]) i++;
+  return HOTTEST - STEP * (int)i - (int)((microvolts - table[i]) * STEP / (table[i + 1] - table[i]));
 }
 
 int throttle_rows(int rows, int hottest, int limit) {

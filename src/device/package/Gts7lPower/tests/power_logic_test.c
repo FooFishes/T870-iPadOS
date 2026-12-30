@@ -2,6 +2,7 @@
 #include "PowerLogic.h"
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int checks, failures;
@@ -66,13 +67,12 @@ static void track(struct battery_tracker *t, struct battery_state *s, bool conne
 
 int main(void) {
   struct battery_state s;
-  CHECK(battery_decode(0x5380, 0x1C80, 0xC800, 0x0100, 12345, &s));
-  CHECK(s.percent == 84 && s.millivolts == 4000 && s.milliamps == 200 && s.tenths == 285 && s.cycles == 123);
-  CHECK(battery_decode(0x6440, 0xFB00, 0xC800, 0xFF00, 0, &s) && s.percent == 100 && s.milliamps == -200 && s.tenths == -50);
-  CHECK(battery_decode(0x0010, 0x1900, 0xA000, 0, 0, &s) && s.percent == 1);      // 从不报 0
-  CHECK(!battery_decode(0, 0, 0, 0, 0, &s));                                       // 总线没有数据
-  CHECK(!battery_decode(0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, &s));
-  CHECK(!battery_decode(0x3200, 0x7000, 0xC800, 0, 0, &s));                        // 112 度
+  CHECK(battery_decode(0x5380, 0xC800, 0x0100, 12345, &s));
+  CHECK(s.percent == 84 && s.millivolts == 4000 && s.milliamps == 200 && s.cycles == 123);
+  CHECK(battery_decode(0x6440, 0xC800, 0xFF00, 0, &s) && s.percent == 100 && s.milliamps == -200);
+  CHECK(battery_decode(0x0010, 0xA000, 0, 0, &s) && s.percent == 1);              // 从不报 0
+  CHECK(!battery_decode(0, 0, 0, 0, &s));                                          // 总线没有数据
+  CHECK(!battery_decode(0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, &s));
 
   // 接电但净放电 400 mA：开始时当作在充电，连续三次才改口。零附近的波动不算
   {
@@ -215,6 +215,21 @@ int main(void) {
 
   CHECK(temperature_decode(1u << 21 | 452) == 452 && temperature_decode(1u << 21 | 0xFCE) == -50);
   CHECK(temperature_decode(452) == INT32_MIN);
+
+  // 本机在 TWRP 里由原厂内核报告的几组值：电池 975691 微伏是 23.5 度，充电电路 906465 微伏是 25.8 度
+  CHECK(abs(thermistor_decode(THERMISTOR_BATTERY, 975691) - 235) <= 1 && abs(thermistor_decode(THERMISTOR_CHARGER, 906465) - 258) <= 1);
+  CHECK(adc_microvolts(0) == 0 && adc_microvolts(0x70E4) == 1875000);
+  for (int which = THERMISTOR_BATTERY; which <= THERMISTOR_CHARGER; which++) {
+    int last = INT32_MAX, known = 0;
+    for (uint32_t code = 0; code <= 0x70E4; code++) {   // 电压升高时温度只降不升，中间没有跳跃，两头是“不知道”
+      const int tenths = thermistor_decode((enum thermistor)which, adc_microvolts(code));
+      if (tenths == INT32_MIN) { CHECK(!known || last <= -198); continue; }
+      CHECK(tenths <= 900 && tenths >= -200 && (known ? tenths <= last && last - tenths <= 2 : tenths >= 898));
+      last = tenths;
+      known++;
+    }
+    CHECK(known > 20000);
+  }
   CHECK(throttle_rows(0, 600, 16) == 0 && throttle_rows(0, 860, 16) == 1 && throttle_rows(4, 960, 16) == 7);
   CHECK(throttle_rows(16, 990, 16) == 16 && throttle_rows(5, 800, 16) == 5 && throttle_rows(5, 740, 16) == 4);
 
