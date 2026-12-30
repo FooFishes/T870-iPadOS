@@ -122,6 +122,11 @@ uint32_t backlight_level(int64_t requested) {
   return requested < BACKLIGHT_MIN ? BACKLIGHT_MIN : requested > BACKLIGHT_MAX ? BACKLIGHT_MAX : (uint32_t)requested;
 }
 
+uint32_t backlight_level_for_nits(int64_t nits) {
+  if (nits >= (int64_t)BACKLIGHT_NITS << 16) return BACKLIGHT_MAX;
+  return backlight_level(nits <= 0 ? 0 : (nits * BACKLIGHT_MAX / BACKLIGHT_NITS + 0x8000) >> 16);
+}
+
 uint32_t backlight_fade(uint32_t from, uint32_t to, uint64_t elapsed, uint64_t total) {
   if (elapsed >= total) return to;
   return from < to ? from + (uint32_t)((to - from) * elapsed / total) : from - (uint32_t)((from - to) * elapsed / total);

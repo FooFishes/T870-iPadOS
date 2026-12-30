@@ -146,6 +146,8 @@ int main(void) {
   check(dsi_set_brightness(&io, 100, &r) == DSI_OK, "以前的错误不算");
 
   check(backlight_level(-5) == 4 && backlight_level(0) == 4 && backlight_level(1ll << 40) == 382 && backlight_level(200) == 200, "亮度的范围");
+  check(backlight_level_for_nits(500 << 16) == 382 && backlight_level_for_nits(250 << 16) == 191 && backlight_level_for_nits(1ll << 60) == 382, "尼特换成亮度");
+  check(backlight_level_for_nits(0) == 4 && backlight_level_for_nits(-1) == 4 && backlight_level_for_nits(1 << 16) == 4 && backlight_level_for_nits(6 << 16) == 5, "很暗的尼特");
   for (unsigned i = 0; i < 20000; i++) {
     uint32_t a = 4 + rand() % 379, b = 4 + rand() % 379, last = a;
     uint64_t total = 1 + rand() % 5000000;

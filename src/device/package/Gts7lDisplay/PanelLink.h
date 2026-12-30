@@ -22,7 +22,7 @@ enum { PANEL_WIDTH = 800, PANEL_HEIGHT = 2560 };   /* 每个控制器负责屏�
 
 /* 面板的亮度数值就是背光 PWM 的占空比。三星的换算：382 约 500 尼特，是平时的最高值；
    462 约 600 尼特，只在强光下由环境光传感器启用，这里不用。设备树规定的最小值是 4 */
-enum { BACKLIGHT_OFF = 0, BACKLIGHT_MIN = 4, BACKLIGHT_DEFAULT = 133, BACKLIGHT_MAX = 382 };
+enum { BACKLIGHT_OFF = 0, BACKLIGHT_MIN = 4, BACKLIGHT_DEFAULT = 133, BACKLIGHT_MAX = 382, BACKLIGHT_NITS = 500 };
 
 struct dsi_io {
   void *cookie;
@@ -57,6 +57,8 @@ enum dsi_result dsi_get_brightness(const struct dsi_io *io, uint32_t *level, str
 
 /* 系统请求的数值换成允许的亮度。熄屏时系统先请求最暗，再提交空白画面，背光在那时才关掉，见 Backlight.cpp */
 uint32_t backlight_level(int64_t requested);
+/* 系统用尼特表示亮度时用这个，nits 是 16.16 格式。背光的亮度与占空比成正比 */
+uint32_t backlight_level_for_nits(int64_t nits);
 /* 渐变过程中 elapsed 时刻的亮度，时间单位任意 */
 uint32_t backlight_fade(uint32_t from, uint32_t to, uint64_t elapsed, uint64_t total);
 

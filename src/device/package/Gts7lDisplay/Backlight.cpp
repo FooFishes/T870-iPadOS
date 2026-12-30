@@ -6,6 +6,8 @@
 //   gts7l-backlight=1   只读取并记录两个 DSI 控制器的状态
 //   gts7l-backlight=2   另外改变几次亮度，每次都从面板读回来核对。只用于测试
 //   gts7l-backlight=3   把亮度调节交给系统。模拟器里没有面板，只记录系统的请求
+//   gts7l-backlight=4   同 3，但告诉系统面板有多少尼特，系统也用尼特请求亮度。自动亮度需要这个：它的曲线以尼特计算，
+//                       不知道面板的亮度时系统当作最高 1 尼特，算出来的结果总是最亮
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
@@ -108,7 +110,7 @@ void test() {
 class Gts7lBacklight : public IOService {
   OSDeclareDefaultStructors(Gts7lBacklight)
   IOLock *lock;
-  bool simulated, changed, dark;               // dark：已经熄屏
+  bool simulated, changed, dark, inNits;       // dark：已经熄屏
   uint32_t current, from, target;              // current 为 0 表示还不知道
   uint64_t begun, period, requests, sent;
   unsigned failures;
@@ -116,10 +118,11 @@ class Gts7lBacklight : public IOService {
   static void run(void *self, wait_result_t) { static_cast<Gts7lBacklight *>(self)->work(); }
   void work();
   void publishLevel(uint32_t level);
+  void publishNits();
   bool worthLogging() const { return requests <= 24 || !(requests & (requests - 1)); }
 
 public:
-  bool startWith(IOService *provider, bool withoutPanel);
+  bool startWith(IOService *provider, bool withoutPanel, bool useNits);
   void setPower(bool on);
   IOReturn setProperties(OSObject *properties) override;
 };
@@ -149,9 +152,27 @@ void Gts7lBacklight::publishLevel(uint32_t level) {
   OSSafeReleaseNULL(all);
 }
 
-bool Gts7lBacklight::startWith(IOService *provider, bool withoutPanel) {
+// CoreBrightness 的 DisplayCreateWithID 读取的属性，数值都是 16.16 格式。电流只用来估计耗电，这里没有实际数值，按与亮度成正比填写
+void Gts7lBacklight::publishNits() {
+  constexpr uint32_t most = BACKLIGHT_NITS << 16, least = static_cast<uint32_t>((static_cast<uint64_t>(most) * BACKLIGHT_MIN) / BACKLIGHT_MAX), current = 20 << 16;
+  const struct { const char *name; uint32_t value; } entries[] = {
+    {"lMaxProduct", most}, {"lMidProduct", most / 2}, {"lMinProduct", least}, {"lMaxPanel", most}, {"lMidPanel", most / 2}, {"lMinPanel", least},
+    {"current-for-max-backlight", current}, {"current-for-mid-backlight", current / 2}, {"hardware-max-current-limit", current}};
+  OSDictionary *all = OSDictionary::withCapacity(sizeof(entries) / sizeof(*entries));
+  for (const auto &entry : entries) {
+    OSNumber *number = OSNumber::withNumber(entry.value, 32);
+    if (all && number) all->setObject(entry.name, number);
+    OSSafeReleaseNULL(number);
+  }
+  if (all) setProperty("backlight-calibration-parameters", all);
+  setProperty("new-backlight-architecture", kOSBooleanTrue);
+  OSSafeReleaseNULL(all);
+}
+
+bool Gts7lBacklight::startWith(IOService *provider, bool withoutPanel, bool useNits) {
   if (!(lock = IOLockAlloc())) return false;
   simulated = withoutPanel;
+  if ((inNits = useNits)) publishNits();
   setName("backlight");
   setProperty("backlight-control", kOSBooleanTrue);
   setProperty("NativeSandboxGrantProcess", "backboardd,corebrightnessd");   // 这两个系统进程可以设置属性
@@ -201,7 +222,7 @@ void Gts7lBacklight::setPower(bool on) {
 IOReturn Gts7lBacklight::setProperties(OSObject *properties) {
   auto *request = OSDynamicCast(OSDictionary, properties);
   if (!request) return kIOReturnBadArgument;
-  auto *wanted = OSDynamicCast(OSNumber, request->getObject("brightness"));
+  auto *wanted = OSDynamicCast(OSNumber, request->getObject(inNits ? "brightness-nits" : "brightness"));
   auto *fade = OSDynamicCast(OSNumber, request->getObject("FadePeriod"));
   IOLockLock(lock);
   requests++;
@@ -210,16 +231,16 @@ IOReturn Gts7lBacklight::setProperties(OSObject *properties) {
     int64_t value = static_cast<int32_t>(wanted->unsigned32BitValue());
     // 渐变时间是 16.16 格式的秒数
     uint64_t length = fade ? (static_cast<uint64_t>(fade->unsigned32BitValue()) * 1000000) >> 16 : 0;
-    if (show) LOG("request %llu: brightness %lld, fade %llu ms, now %u, %llu sent", requests, value, length / 1000, current, sent);
+    if (show) LOG("request %llu: brightness %lld%s, fade %llu ms, now %u, %llu sent", requests, inNits ? value >> 16 : value, inNits ? " nits" : "", length / 1000, current, sent);
     from = current;
-    target = backlight_level(value);
+    target = inNits ? backlight_level_for_nits(value) : backlight_level(value);
     if (target > BACKLIGHT_MIN) dark = false;   // 系统已经要亮屏，不等第一帧画面
     begun = microseconds();
     period = min(length, longestFade);
     changed = true;
     IOLockWakeup(lock, &changed, true);
   } else if (show) {
-    // 其他属性（例如 brightness-nits）在 iPadOS 17 上只是附带的信息，不产生效果
+    // 其他属性只是附带的信息，不产生效果
     OSCollectionIterator *keys = OSCollectionIterator::withCollection(request);
     while (OSObject *key = keys ? keys->getNextObject() : nullptr)
       if (auto *name = OSDynamicCast(OSString, key)) {
@@ -243,7 +264,7 @@ void publish(bool withoutPanel) {
   OSSafeReleaseNULL(name);
   if (!identity) { LOG("the system has no AppleARMBacklight class (%x)", status); return; }
   auto *service = new Gts7lPublishedBacklight;
-  if (!service || !service->init() || !service->startWith(IOService::getPlatform(), withoutPanel)) { LOG("cannot publish"); return; }
+  if (!service || !service->init() || !service->startWith(IOService::getPlatform(), withoutPanel, level >= 4)) { LOG("cannot publish"); return; }
   LOG("published as %s, id %llx, levels %u to %u%s", service->getMetaClass()->getClassName(), service->getRegistryEntryID(), BACKLIGHT_MIN, BACKLIGHT_MAX,
       withoutPanel ? ", no panel" : "");
   __atomic_store_n(&published, service, __ATOMIC_RELEASE);
