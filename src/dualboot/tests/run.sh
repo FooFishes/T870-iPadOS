@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 选择程序里不访问硬件的部分，在电脑上测试。可以给出设备树文件，用来测试改 ramdisk 位置的代码
+# 选择程序和制作镜像的脚本，在电脑上测试；硬件由测试模拟。可以给出设备树文件的完整路径，用来测试改 ramdisk 位置的代码
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
@@ -9,6 +9,12 @@ gcc "${flags[@]}" logic_test.c ../stage/Menu.c ../stage/Record.c -o "$work/logic
 package=../../uefi/Platforms/Samsung/gts7lwifiPkg
 gcc "${flags[@]}" -DHOST_TEST -I../stage/shim -I$package/Include recovery_test.c $package/Library/PlatformSecLib/ResetMark.c -o "$work/recovery"
 "$work/recovery"
+# 主流程用真机的内存地址，与 AddressSanitizer 自己占用的范围冲突
+gcc -std=gnu11 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all -DHOST_TEST -I../stage/shim -I$package/Include \
+  stage_test.c ../stage/Stage.c ../stage/Menu.c ../stage/Record.c ../stage/Copy.c -o "$work/stage"
+"$work/stage"
+gcc "${flags[@]}" -DHOST_TEST -DQEMU_TEST storage_test.c ../stage/Storage.c ../stage/Record.c ../../device/package/Gts7lUfs/UfsCore.c -o "$work/storage"
+for scene in 0 1 2 3 4 5 6 7; do "$work/storage" $scene; done
 
 # record.sh 与 Record.c 的格式一致，只动最后一块，不覆盖别的内容
 disk=$work/hashes; head -c $((18432 * 4096)) /dev/zero > "$disk"

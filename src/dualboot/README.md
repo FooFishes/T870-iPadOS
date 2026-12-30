@@ -13,7 +13,7 @@ Android starts in  5 s
 - 音量键移动，电源键确认。动过音量键后不再倒计时，一分钟没有操作才启动默认项。
 - 开机时按住**音量下**：停在菜单，不倒计时。引导器自己不使用这个键。
 - 菜单里的 Recovery 会重启到 TWRP。欧版引导器的“电源 + 音量上”要插着 USB 数据线才有效，所以留了这一项。
-- 选择程序自己出错、iPadOS 部分不能启动时，都回到安卓。
+- 选择程序自己出错、iPadOS 部分不能启动时，都回到安卓。设备树最后才改，要回到安卓时先改回来。
 
 2026-12-30 在真机上测试过（`--default android --timeout 5 --remember 0`）：菜单、音量键和电源键、倒计时后进安卓、选 Recovery 进 TWRP、
 选 iPadOS 进桌面都正常；安卓运行过之后 `recovery` 分区没有变化。
@@ -65,9 +65,10 @@ python3 src/dualboot/verify.py dual.img t870/backup/partitions/boot.img boot.img
 | --- | --- |
 | 0 | 默认。不访问闪存，默认项写死在镜像里 |
 | 1 | 读取 `ipados-hashes` 最后一块里的记录，作为默认项。只读 |
-| 2 | 另外在按键选了另一个系统后改写这条记录 |
+| 2 | 另外在按键选了另一个系统、并且它已经准备好启动之后，改写这条记录 |
 
 记录要先在 TWRP 里用 `record.sh android` 或 `record.sh ipados` 建立一次；没有记录时选择程序不会写任何东西。
+读写时存储控制器没有答复的话，选择程序会停掉它。安卓会重新初始化控制器，不受影响；iPadOS 依靠引导器留下的状态，所以这次菜单里没有 iPadOS，重启后恢复。
 重新写入 iPadOS 系统（`src/partition` 的写入脚本）不会碰到这一块，重新分区后要再建立一次。
 
 从安卓切换到 iPadOS：重启，在菜单里选；或先运行 `record.sh ipados`（要 root）再重启。
@@ -78,7 +79,7 @@ python3 src/dualboot/verify.py dual.img t870/backup/partitions/boot.img boot.img
 ## 测试
 
 ```bash
-bash src/dualboot/tests/run.sh [设备树文件]                      # 菜单规则、记录格式、改设备树、重启标记、record.sh
+bash src/dualboot/tests/run.sh [设备树文件]                      # 菜单、主流程、读写记录、重启标记、record.sh、build.py，硬件是模拟的
 python3 src/dualboot/build.py ... dual-qemu.img --qemu              # iPadOS 镜像也要是 QEMU 测试版
 python3 src/uefi/qemu/run.py dual-qemu.img out --slot 37 ...        # iPadOS 分支，镜像的默认项要是 ipados
 python3 src/dualboot/qemu/run.py dual-qemu.img <安卓备份> out keys  # 安卓分支，场景见脚本开头

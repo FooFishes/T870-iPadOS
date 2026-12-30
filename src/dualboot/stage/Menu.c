@@ -18,6 +18,12 @@ static void touch(struct menu *m, uint32_t now) {
   m->deadline = now + MENU_IDLE_MS;
 }
 
+enum menu_result menu_tick(struct menu *m, uint32_t now) {
+  if (!passed(now, m->deadline)) return MENU_WAIT;
+  m->selected = m->standard;   // 没有按电源键确认，仍然启动默认项
+  return MENU_TIMEOUT;
+}
+
 enum menu_result menu_step(struct menu *m, uint8_t pressed, uint32_t now) {
   const bool settled = pressed == m->sample;
   m->sample = pressed;
@@ -34,9 +40,7 @@ enum menu_result menu_step(struct menu *m, uint8_t pressed, uint32_t now) {
     if (down & BUTTON_DOWN) m->selected = (uint8_t)((m->selected + 1) % m->count);
     if (down & BUTTON_UP) m->selected = (uint8_t)((m->selected + m->count - 1) % m->count);
   }
-  if (!passed(now, m->deadline)) return MENU_WAIT;
-  m->selected = m->standard;   // 没有按电源键确认，仍然启动默认项
-  return MENU_TIMEOUT;
+  return menu_tick(m, now);
 }
 
 uint32_t menu_seconds(const struct menu *m, uint32_t now) {

@@ -4,6 +4,7 @@
 #include <string.h>
 #include "../stage/Menu.h"
 #include "../stage/Record.h"
+#include "tree.h"
 
 static int checks, failures;
 #define CHECK(x) do { checks++; if (!(x)) { failures++; printf("失败 %s:%d  %s\n", __FILE__, __LINE__, #x); } } while (0)
@@ -56,6 +57,37 @@ static void test_menu(uint32_t start) {
   CHECK(hold(&m, BUTTON_UP | BUTTON_POWER, &now, 100) == MENU_CONFIRMED && m.selected == 0);
 }
 
+// 读不到按键（这里写成 -1）不等于松开。每 20 毫秒一步，从 now 起依次给出 samples 里的读数
+static enum menu_result feed(struct menu *m, uint32_t *now, const int *samples, int count) {
+  enum menu_result r = MENU_WAIT;
+  for (int i = 0; i < count && r == MENU_WAIT; i++, *now += 20) r = samples[i] < 0 ? menu_tick(m, *now) : menu_step(m, (uint8_t)samples[i], *now);
+  return r;
+}
+
+static void test_missing_samples(uint32_t start) {
+  enum { P = BUTTON_POWER, D = BUTTON_DOWN, N = -1 };
+  struct menu m;
+  uint32_t now = start;
+#define FEED(...) feed(&m, &now, (const int[]){__VA_ARGS__}, (int)(sizeof((const int[]){__VA_ARGS__}) / sizeof(int)))
+  // 电源键从开机一直按着，中间有几次读不到：不能当成松开又按下
+  menu_start(&m, 3, 1, now, 5000);
+  CHECK(FEED(P, P, N, N, P, P, P) == MENU_WAIT);
+  CHECK(FEED(N, P, N, P, N, N, N, P, P, P) == MENU_WAIT);
+  // 一开始就读不到也一样
+  menu_start(&m, 3, 1, now, 5000);
+  CHECK(FEED(N, N, N, P, P, P, P) == MENU_WAIT);
+  // 真的松开再按下才算确认，中间读不到也不影响
+  CHECK(FEED(0, N, 0, N, P, N, P) == MENU_CONFIRMED && m.selected == 1);
+  // 按着音量键时读不到：只移动一次
+  menu_start(&m, 3, 1, now, 5000);
+  CHECK(FEED(0, 0, D, D, N, N, D, D, N, D) == MENU_WAIT && m.selected == 2);
+  // 一次也读不到时倒计时照常走完，启动默认项
+  menu_start(&m, 3, 1, now, 5000);
+  for (int i = 0; i < 249; i++) CHECK(FEED(N) == MENU_WAIT);
+  CHECK(FEED(N, N) == MENU_TIMEOUT && m.selected == 1);
+#undef FEED
+}
+
 static void test_record(void) {
   static uint8_t block[RECORD_BLOCK], copy[RECORD_BLOCK];
   CHECK(record_read(block, 36243967) == 0);
@@ -70,6 +102,14 @@ static void test_record(void) {
       CHECK(record_read(copy, 36243967) == 0);
     }
     for (size_t i = 24; i < sizeof block; i++) if (block[i]) { CHECK(!"其余字节应当为 0"); break; }
+    for (size_t i = 24; i < sizeof block; i += i < 64 ? 1 : 63) {   // 后面有别的内容，不是我们的记录
+      memcpy(copy, block, sizeof copy);
+      copy[i] = 1;
+      CHECK(record_read(copy, 36243967) == 0);
+    }
+    memcpy(copy, block, sizeof copy);
+    copy[sizeof copy - 1] = 0x80;
+    CHECK(record_read(copy, 36243967) == 0);
   }
   record_write(block, 7, 3);
   CHECK(record_read(block, 7) == 0);                  // 3（TWRP）不能作为默认
@@ -79,28 +119,33 @@ static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t
 
 static void test_tree(const uint8_t *tree, size_t size) {
   uint8_t *copy = malloc(size);
-  uint64_t old = 0, again = 0;
+  struct initrd r, again;
   memcpy(copy, tree, size);
   CHECK(fdt_size(copy) == size);
-  CHECK(fdt_move_initrd(copy, size, 0xA8000000, 0xA8CC8348, &old));
+  CHECK(fdt_find_initrd(copy, size, &r) && !memcmp(copy, tree, size));      // 查找时不改动
+  const uint64_t old = r.value[0], end = r.value[1];
+  CHECK(old < end && fdt_set_initrd(&r, 0xA8000000, 0xA8CC8348));
   // 只有这两个属性的值变了
   size_t changed = 0, first = 0, last = 0;
   for (size_t i = 0; i < size; i++) if (copy[i] != tree[i]) { if (!changed++) first = i; last = i; }
   CHECK(changed && changed <= 16 && last - first < 64);
-  CHECK(fdt_move_initrd(copy, size, old, old + 1, &again) && again == 0xA8000000);
+  CHECK(fdt_find_initrd(copy, size, &again) && again.value[0] == 0xA8000000 && again.value[1] == 0xA8CC8348);
+  // 写回找到时的值，整份设备树恢复原状
+  CHECK(fdt_set_initrd(&r, r.value[0], r.value[1]) && !memcmp(copy, tree, size));
+  if (r.length[0] == 4) CHECK(!fdt_set_initrd(&r, 1ull << 32, 2ull << 32) && !memcmp(copy, tree, size));
   printf("  设备树 %zu 字节，原来的 ramdisk 在 %#llx，改动 %zu 字节\n", size, (unsigned long long)old, changed);
-  // 截断或损坏的设备树：不越界（由 AddressSanitizer 检查），失败时不改动
+  // 截断或损坏的设备树：不越界（由 AddressSanitizer 检查）
   for (size_t cut = 0; cut < 400 && cut + 40 < size; cut += 7) {
     uint8_t *part = malloc(size - cut);
     memcpy(part, tree, size - cut);
-    CHECK(!cut || !fdt_move_initrd(part, size - cut, 1, 2, &old));
+    CHECK(!cut || !fdt_find_initrd(part, size - cut, &r));
     free(part);
   }
   srand(870);
   for (int round = 0; round < 300; round++) {
     memcpy(copy, tree, size);
-    for (int i = 0; i < 20; i++) copy[8 + (size_t)rand() % (round < 150 ? 64 : size - 8)] = (uint8_t)rand();
-    fdt_move_initrd(copy, size, 0xA8000000, 0xA9000000, &old);
+    for (int i = 0; i < 20; i++) copy[8 + (size_t)rand() % (round < 150 && size > 72 ? 64 : size - 8)] = (uint8_t)rand();
+    if (fdt_find_initrd(copy, size, &r)) fdt_set_initrd(&r, 0xA8000000, 0xA9000000);
   }
   free(copy);
 }
@@ -120,7 +165,13 @@ int main(int count, char **arguments) {
   if (count == 5 && !strcmp(arguments[1], "--record")) return check_file(arguments + 2);
   test_menu(1000);
   test_menu(UINT32_MAX - 3000);   // 毫秒数回绕
+  test_missing_samples(1000);
+  test_missing_samples(UINT32_MAX - 3000);
   test_record();
+  for (int cell = 4; cell <= 8; cell += 4) {
+    static uint8_t tree[1024];
+    test_tree(tree, make_tree(tree, 0xAFF39000, 0xAFFFEB42, cell));
+  }
   for (int i = 1; i < count; i++) {
     FILE *f = fopen(arguments[i], "rb");
     if (!f) { printf("打不开 %s\n", arguments[i]); return 1; }

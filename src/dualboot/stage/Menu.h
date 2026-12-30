@@ -20,7 +20,9 @@ struct menu {
 enum menu_result { MENU_WAIT = 0, MENU_TIMEOUT, MENU_CONFIRMED };
 
 void menu_start(struct menu *m, uint8_t count, uint8_t standard, uint32_t now, uint32_t timeout);
-// pressed 是当前按下的键（BUTTON_*），now 是毫秒。读不到按键时传 0
+// pressed 是当前按下的键（BUTTON_*），now 是毫秒。只能传真正读到的值：读不到不等于松开
 enum menu_result menu_step(struct menu *m, uint8_t pressed, uint32_t now);
+// 这一次没有读到按键：按键的状态不变，只看倒计时
+enum menu_result menu_tick(struct menu *m, uint32_t now);
 // 剩余的秒数，向上取整
 uint32_t menu_seconds(const struct menu *m, uint32_t now);

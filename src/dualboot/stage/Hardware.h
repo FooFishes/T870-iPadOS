@@ -12,6 +12,12 @@ static inline uintptr_t remap(uintptr_t address) { return address; }
 #define UFS_HOST 0x01D84000ull   // 设备树 ufshc@1d84000
 #endif
 
+#ifdef HOST_TEST   // 电脑上的测试自己模拟寄存器，见 tests/
+static inline void barrier(void) { }
+uint32_t read32(uintptr_t address);
+void write32(uintptr_t address, uint32_t value);
+#else
 static inline void barrier(void) { __asm__ volatile("dsb sy" ::: "memory"); }
 static inline uint32_t read32(uintptr_t address) { return *(volatile uint32_t *)remap(address); }
 static inline void write32(uintptr_t address, uint32_t value) { *(volatile uint32_t *)remap(address) = value; barrier(); }
+#endif

@@ -1,4 +1,4 @@
-// 上次的选择。存在 ipados-hashes 分区的最后一块：分区有 18432 块，校验数据只占前 18033 块。
+// 上次的选择。存在 ipados-hashes 分区的最后一块：分区有 18432 块，校验数据只占前 18033 块，再往前 64 块是 iPadOS 的重启日志。
 //
 // 沿用引导器留下的 UFS 链路，和 iPadOS 里的 Gts7lUfs 驱动做法相同，请求也由同一份 UfsCore.c 构造和检查。
 // 状态有任何不对就不访问；用完把请求队列的寄存器改回原值，后面的系统看到的控制器没有变化。
@@ -141,6 +141,8 @@ static void end(void) {
   set_queue(before.low, before.high, before.run);
   set_host(UFS_REG_IE, before.enable);
 }
+
+bool storage_stopped(void) { return dead; }
 
 enum choice storage_load(void) {
   if (!adopt()) return CHOICE_NONE;

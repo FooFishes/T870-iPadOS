@@ -28,7 +28,7 @@ PAGE = 4096
 PARTITION = 71303168                  # boot 分区的大小
 CHOICES = {"android": 1, "ipados": 2}
 SOURCES = ["stage/Entry.S", "stage/Stage.c", "stage/Menu.c", "stage/Record.c", "stage/Keys.c", "stage/Screen.c", "stage/Storage.c",
-           "stage/Log.c", "stage/Hardware.c", "../device/package/Gts7lUfs/UfsCore.c",
+           "stage/Log.c", "stage/Copy.c", "stage/Hardware.c", "../device/package/Gts7lUfs/UfsCore.c",
            "../uefi/Platforms/Samsung/gts7lwifiPkg/Library/PlatformSecLib/ResetMark.c"]
 FLAGS = ["--target=aarch64-none-elf", "-march=armv8-a", "-Os", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-ffreestanding", "-fPIE",
          # 缓存和 MMU 关闭时不能有不对齐的访问；表格里不能有地址，因为没有加载器来重定位

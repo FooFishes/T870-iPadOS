@@ -23,7 +23,17 @@ static const char *name(enum choice choice) {
 // 选择程序放在安卓内核开头之后 gImage.stage 字节处
 static uint8_t *kernel(void) { return (uint8_t *)&gImage - 8 - gImage.stage; }
 
+// 设备树里原来的 ramdisk 位置。改过设备树以后，不管因为什么又要启动安卓，都先改回来
+static struct initrd ramdisk;
+static struct { uint64_t start; uint32_t length; bool changed; } device_tree;
+
 static uint64_t start_android(void) {
+  if (device_tree.changed) {
+    fdt_set_initrd(&ramdisk, ramdisk.value[0], ramdisk.value[1]);
+    clean_range((const void *)device_tree.start, device_tree.length);
+    device_tree.changed = false;
+    LOG("android: device tree restored");
+  }
   volatile uint32_t *first = (volatile uint32_t *)kernel();
   clean_range((const void *)first, 64);
   first[0] = gImage.original;
@@ -32,28 +42,41 @@ static uint64_t start_android(void) {
   return (uint64_t)first;
 }
 
-// iPadOS 的部分和单独启动时一样：payload 放进 UEFI 认识的内存，设备树的 ramdisk 指向它，再运行 BootShim
-static uint64_t start_ipados(uint64_t tree) {
+// iPadOS 的部分和单独启动时一样：payload 放进 UEFI 认识的内存，设备树的 ramdisk 指向它，再运行 BootShim。
+// 能失败的都在这里做完，只写还没有人使用的内存；失败或中途出错时，安卓需要的内容一个字节也没有变
+static bool prepare_ipados(uint64_t tree) {
   const uint64_t to = BOOT_INPUTS_BASE, end = to + gImage.payload_size, room = BOOT_INPUTS_END - tree;
   const uint8_t *base = kernel();
   if (tree < BOOT_INPUTS_BASE || tree >= BOOT_INPUTS_END || (tree & 7) || (uint64_t)base + gImage.payload + gImage.payload_size > to) {
     LOG("ipados: unexpected addresses, device tree %lx kernel %lx", (unsigned long)tree, (unsigned long)base);
-    return 0;
+    return false;
   }
   clean_range((const void *)tree, 64);
   const uint32_t length = fdt_size((const uint8_t *)tree);
-  if (!length || length > room || end > tree) { LOG("ipados: device tree %lx size %x does not fit", (unsigned long)tree, length); return 0; }
+  if (!length || length > room || end > tree) { LOG("ipados: device tree %lx size %x does not fit", (unsigned long)tree, length); return false; }
   clean_range((const void *)tree, length);
-  uint64_t old = 0;
-  if (!fdt_move_initrd((uint8_t *)tree, length, to, end, &old)) { LOG("ipados: no ramdisk in the device tree"); return 0; }
-  clean_range((const void *)tree, length);
-  const uint64_t *from = (const uint64_t *)(base + gImage.payload);
-  clean_range(from, gImage.payload_size);
+  if (!fdt_find_initrd((uint8_t *)tree, length, &ramdisk)) { LOG("ipados: no ramdisk in the device tree"); return false; }
+  if (ramdisk.value[0] < end && ramdisk.value[1] > to) {
+    LOG("ipados: the ramdisk at %lx-%lx is in the way", (unsigned long)ramdisk.value[0], (unsigned long)ramdisk.value[1]);
+    return false;
+  }
+  device_tree.start = tree;
+  device_tree.length = length;
+  const uint64_t from = (uint64_t)(base + gImage.payload);
+  clean_range((const void *)from, gImage.payload_size);
   clean_range((const void *)to, gImage.payload_size);
-  for (uint64_t at = to; at < end; at += 16, from += 2) __asm__ volatile("ldp x9, x10, [%0]; stp x9, x10, [%1]" ::"r"(from), "r"(at) : "x9", "x10", "memory");
+  copy_exact(to, from, gImage.payload_size);
   clean_range((const void *)to, gImage.payload_size);
-  LOG("ipados: ramdisk %lx-%lx, was %lx", (unsigned long)to, (unsigned long)end, (unsigned long)old);
-  return (uint64_t)(base + gImage.firmware);
+  return true;
+}
+
+static uint64_t start_ipados(void) {
+  const uint64_t to = BOOT_INPUTS_BASE, end = to + gImage.payload_size;
+  device_tree.changed = true;
+  if (!fdt_set_initrd(&ramdisk, to, end)) return 0;
+  clean_range((const void *)device_tree.start, device_tree.length);
+  LOG("ipados: ramdisk %lx-%lx, was %lx", (unsigned long)to, (unsigned long)end, (unsigned long)ramdisk.value[0]);
+  return (uint64_t)(kernel() + gImage.firmware);
 }
 
 // 用 UEFI 启动时的同一段代码写“下次进 recovery”的标记，再重启。没有写成就不重启
@@ -68,31 +91,38 @@ static void start_recovery(void) {
 }
 
 static const char *note(enum choice failed) {
+  if (storage_stopped()) return "Storage stopped: no iPadOS this time";
   if (failed == CHOICE_RECOVERY) return "Recovery restart failed";
   return failed == CHOICE_IPADOS ? "iPadOS could not start" : "";
 }
 
 static enum choice ask(enum choice standard, enum choice failed, bool *confirmed) {
-  static const uint8_t order[] = {CHOICE_IPADOS, CHOICE_ANDROID, CHOICE_RECOVERY};
+  // 存储控制器停掉以后不列出 iPadOS，默认项也换成安卓
+  uint8_t order[3], count = 0, shown = 0xff;
+  if (!storage_stopped()) order[count++] = CHOICE_IPADOS;
+  const uint8_t android = count;
+  order[count++] = CHOICE_ANDROID;
+  order[count++] = CHOICE_RECOVERY;
   struct menu menu;
-  uint8_t shown = 0xff;
-  uint32_t seconds = ~0u, petted = milliseconds();
+  uint32_t seconds = ~0u, petted = milliseconds(), missed = 0;
   const bool keys = keys_start();
-  menu_start(&menu, sizeof order, standard == CHOICE_IPADOS ? 0 : 1, petted, gImage.timeout);
+  menu_start(&menu, count, standard == CHOICE_IPADOS ? 0 : android, petted, gImage.timeout);
   screen_clear();
   screen_line(0, note(failed), false);
   screen_line(6, keys ? "Volume: select  Power: start" : "", false);
   for (;;) {
     const uint32_t now = milliseconds();
     uint8_t pressed = 0;
-    if (keys && !keys_read(&pressed)) pressed = 0;
-    const enum menu_result result = menu_step(&menu, pressed, now);
+    const bool valid = keys && keys_read(&pressed);
+    if (keys && !valid) missed++;
+    const enum menu_result result = valid ? menu_step(&menu, pressed, now) : menu_tick(&menu, now);
     if (menu.selected != shown) {
-      for (unsigned i = 0; i < sizeof order; i++) screen_line(2 + i, name(order[i]), i == menu.selected);
+      for (unsigned i = 0; i < count; i++) screen_line(2 + i, name(order[i]), i == menu.selected);
       shown = menu.selected;
     }
     if (result != MENU_WAIT) {
       *confirmed = result == MENU_CONFIRMED;
+      if (missed) LOG("menu: %u key reads failed", missed);
       LOG("menu: %s by %s", name(order[menu.selected]), *confirmed ? "key" : "timeout");
       return order[menu.selected];
     }
@@ -116,7 +146,7 @@ static enum choice ask(enum choice standard, enum choice failed, bool *confirmed
 uint64_t StageMain(const uint64_t *saved) {
   log_start();
   uint64_t control, level;
-  __asm__ volatile("mrs %0, sctlr_el1; mrs %1, CurrentEL" : "=r"(control), "=r"(level));
+  cpu_state(&control, &level);
   LOG("x0 %lx x1 %lx x2 %lx x3 %lx sctlr %lx el %lx", (unsigned long)saved[0], (unsigned long)saved[1], (unsigned long)saved[2], (unsigned long)saved[3],
       (unsigned long)control, (unsigned long)(level >> 2));
   LOG("kernel at %lx, first instruction %x, default %u, wait %u ms, remember %u, watchdog %x", (unsigned long)kernel(), *(volatile uint32_t *)kernel(),
@@ -130,9 +160,10 @@ uint64_t StageMain(const uint64_t *saved) {
     screen_clear();
     screen_line(3, name(choice), false);
     if (choice == CHOICE_RECOVERY) start_recovery();
-    if (choice == CHOICE_ANDROID || choice == CHOICE_IPADOS) {
+    if (choice == CHOICE_ANDROID || (choice == CHOICE_IPADOS && prepare_ipados(saved[0]))) {
+      // 准备好了才保存，免得把不能启动的一项记成默认。保存时控制器也可能停掉，那样 iPadOS 就不能启动了
       if (confirmed && gImage.remember >= 2 && last != CHOICE_NONE && choice != last && storage_save(choice)) last = choice;
-      const uint64_t target = choice == CHOICE_ANDROID ? start_android() : start_ipados(saved[0]);
+      const uint64_t target = choice == CHOICE_ANDROID ? start_android() : storage_stopped() ? 0 : start_ipados();
       if (target) { LOG("jump to %lx", (unsigned long)target); return target; }
     }
     failed = choice;
@@ -140,6 +171,7 @@ uint64_t StageMain(const uint64_t *saved) {
   }
 }
 
+// 任何一步出错都到这里，包括准备 iPadOS 的途中
 uint64_t StageRescue(uint64_t syndrome, uint64_t link, uint64_t address) {
   LOG("exception: esr %lx elr %lx far %lx, starting Android", (unsigned long)syndrome, (unsigned long)link, (unsigned long)address);
   return start_android();

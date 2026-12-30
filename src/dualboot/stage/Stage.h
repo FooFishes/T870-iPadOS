@@ -23,7 +23,12 @@ struct image {
   uint32_t android_room;      // 安卓内核头部里原来的大小（含 .bss）。合成的内核更大时，build.py 改过那个字段
 };
 _Static_assert(sizeof(struct image) == 64, "build.py 按这个布局填写");
+#ifdef HOST_TEST
+extern const struct image *test_image;   // 测试把它放在模拟的内核后面
+#define gImage (*test_image)
+#else
 extern const struct image gImage;
+#endif
 
 // Log.c：写进 ramoops 的转储区，重启后在 TWRP 或安卓里是 /sys/fs/pstore/dmesg-ramoops-0
 void log_start(void);
@@ -36,6 +41,10 @@ void delay_us(uint32_t us);
 void watchdog_pet(void);
 // 写回并作废缓存。直接写内存之前要先做一次，否则缓存里的旧内容以后会盖掉新的
 void clean_range(const void *start, size_t length);
+void cpu_state(uint64_t *control, uint64_t *level);
+
+// Copy.c：两边都要 16 字节对齐。长度不是 16 的倍数时，末尾逐字节复制，不会多写
+void copy_exact(uint64_t to, uint64_t from, uint64_t length);
 
 // Keys.c：BUTTON_* 见 Menu.h。读不到时返回 false
 bool keys_start(void);
@@ -48,3 +57,5 @@ void screen_line(unsigned row, const char *text, bool selected);
 // Storage.c：上次的选择，存在 ipados-hashes 分区末尾没有使用的一块里
 enum choice storage_load(void);
 bool storage_save(enum choice choice);
+// 控制器没有答复，已经被停掉。安卓会重新初始化它；iPadOS 依靠引导器留下的链路，这次不能启动
+bool storage_stopped(void);

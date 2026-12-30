@@ -37,6 +37,10 @@ void clean_range(const void *start, size_t length) {
   barrier();
 }
 
+void cpu_state(uint64_t *control, uint64_t *level) {
+  __asm__ volatile("mrs %0, sctlr_el1; mrs %1, CurrentEL" : "=r"(*control), "=r"(*level));
+}
+
 // 逐字节访问，任何对齐都可以。只用于小块数据
 void *memset(void *to, int value, size_t length) {
   volatile uint8_t *p = to;

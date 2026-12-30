@@ -1,0 +1,205 @@
+// Stage.c 的电脑端测试，由 run.sh 编译运行。内存地址与真机相同（所以不能用 AddressSanitizer），硬件部分在这里模拟。
+// 主要看失败的情形：不管准备 iPadOS 的哪一步出错，安卓的内核头、设备树和 ramdisk 都要和引导器交来时一样
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <PiPei.h>
+#include <BootInputs.h>
+#include <ResetMark.h>
+#include "../stage/Menu.h"
+#include "../stage/Stage.h"
+#include "tree.h"
+
+static int checks, failures;
+static const char *scene = "";
+#define CHECK(x) do { checks++; if (!(x)) { failures++; printf("失败 %s:%d  %s  %s\n", __FILE__, __LINE__, scene, #x); } } while (0)
+
+uint64_t StageMain(const uint64_t *saved);
+uint64_t StageRescue(uint64_t syndrome, uint64_t link, uint64_t address);
+
+// 真机的位置：内核、设备树、ramdisk
+#define KERNEL 0xA0180000ull
+#define TREE 0xAFD38000ull
+#define RAMDISK 0xAFF39000ull
+#define RAMDISK_END 0xAFFFEB42ull
+enum { STAGE = 0x200000, FIRMWARE = 0x220000, PAYLOAD = 0x300000, ROOM = 0x400000, ORIGINAL = 0x14c4c000, PATCHED = 0x14080000 };
+
+const struct image *test_image;
+RESET_MARK gResetMark;
+static uint8_t tree[4096], ramdisk[RAMDISK_END - RAMDISK];
+static uint32_t now, tree_size;
+static char log_text[8192];
+
+// 每次模拟的情形
+static struct {
+  int samples[400];         // 依次读到的按键，-1 是读不到；用完以后一直是 0
+  int sample;
+  enum choice stored, saved;
+  bool stop_on_load, stop_on_save, stopped;
+  bool offered;             // 菜单里列出过 iPadOS
+  int fault;                // 第几次写回缓存时出现异常，0 表示没有
+  int cleaned;
+} h;
+static jmp_buf fault;
+
+void log_start(void) { log_text[0] = 0; }
+void log_print(const char *format, ...) {
+  va_list list;
+  va_start(list, format);
+  const size_t used = strlen(log_text);
+  vsnprintf(log_text + used, sizeof log_text - used, format, list);
+  va_end(list);
+}
+uint32_t milliseconds(void) { return now; }
+void delay_us(uint32_t us) { now += us / 1000; }
+void watchdog_pet(void) { }
+void cpu_state(uint64_t *control, uint64_t *level) { *control = 0; *level = 4; }
+void clean_range(const void *start, size_t length) {
+  (void)start; (void)length;
+  if (++h.cleaned == h.fault) longjmp(fault, 1);
+}
+bool keys_start(void) { return true; }
+bool keys_read(uint8_t *pressed) {
+  const int value = h.sample < 400 ? h.samples[h.sample++] : 0;
+  if (value < 0) return false;
+  *pressed = (uint8_t)value;
+  return true;
+}
+void screen_clear(void) { }
+void screen_line(unsigned row, const char *text, bool selected) { (void)selected; h.offered |= row == 2 && !strcmp(text, "iPadOS"); }
+bool storage_stopped(void) { return h.stopped; }
+enum choice storage_load(void) { if (h.stop_on_load) { h.stopped = true; return CHOICE_NONE; } return h.stored; }
+bool storage_save(enum choice choice) { if (h.stop_on_save) { h.stopped = true; return false; } h.saved = choice; return true; }
+void MarkResetToRecovery(void) { }
+uint32_t read32(uintptr_t address) { (void)address; return 0; }
+void write32(uintptr_t address, uint32_t value) { (void)address; (void)value; }
+
+static uint32_t *word(uint64_t address) { return (uint32_t *)address; }
+
+// 引导器交来时的样子
+static void start(enum choice standard, uint32_t remember, uint32_t payload) {
+  static struct image image;
+  image = (struct image){.version = 1, .stage = STAGE, .original = ORIGINAL, .patched = PATCHED, .firmware = FIRMWARE, .firmware_size = 4096,
+                         .payload = PAYLOAD, .payload_size = payload, .choice = standard, .timeout = 5000, .remember = remember, .android_room = 0x3000000};
+  memcpy((void *)(KERNEL + STAGE + 8), &image, sizeof image);
+  test_image = (const struct image *)(KERNEL + STAGE + 8);
+  *word(KERNEL) = PATCHED;
+  *word(KERNEL + 16) = 0x3400000;
+  for (uint32_t i = 0; i < ROOM; i++) ((uint8_t *)(KERNEL + PAYLOAD))[i] = (uint8_t)(i * 7 + 1);
+  memset((void *)BOOT_INPUTS_BASE, 0xEE, ROOM);
+  memcpy((void *)TREE, tree, tree_size);
+  memcpy((void *)RAMDISK, ramdisk, sizeof ramdisk);
+  memset(&h, 0, sizeof h);
+}
+
+static uint64_t run(void) {
+  const uint64_t saved[31] = {TREE};
+  if (setjmp(fault)) return StageRescue(0x96000010, 0, 0);
+  return StageMain(saved);
+}
+
+static bool untouched(void) { return !memcmp((void *)TREE, tree, tree_size) && !memcmp((void *)RAMDISK, ramdisk, sizeof ramdisk); }
+static bool android(uint64_t target) { return target == KERNEL && *word(KERNEL) == ORIGINAL && *word(KERNEL + 16) == 0x3000000 && untouched(); }
+static bool ipados(uint64_t target, uint32_t payload) {
+  uint8_t wanted[4096];
+  make_tree(wanted, BOOT_INPUTS_BASE, BOOT_INPUTS_BASE + payload, 8);
+  return target == KERNEL + FIRMWARE && !memcmp((void *)TREE, wanted, tree_size) && !memcmp((void *)BOOT_INPUTS_BASE, (void *)(KERNEL + PAYLOAD), payload) &&
+         !memcmp((void *)RAMDISK, ramdisk, sizeof ramdisk);
+}
+// 从第 at 次采样起按下再松开
+static void press(int at, int key) { for (int i = 0; i < 5; i++) h.samples[at + i] = key; }
+
+int main(void) {
+  if (mmap((void *)0xA0000000, 0x10000000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) { perror("mmap"); return 1; }
+  tree_size = make_tree(tree, RAMDISK, RAMDISK_END, 8);
+  for (size_t i = 0; i < sizeof ramdisk; i++) ramdisk[i] = (uint8_t)(i * 13);
+  enum { SIZE = 0x200008 };     // 不是 16 的倍数，与现在的日用镜像一样
+
+  scene = "倒计时进安卓";
+  start(CHOICE_ANDROID, 0, SIZE);
+  CHECK(android(run()));
+  scene = "倒计时进 iPadOS";
+  start(CHOICE_IPADOS, 0, SIZE);
+  CHECK(ipados(run(), SIZE));
+  scene = "按键选 iPadOS";
+  start(CHOICE_ANDROID, 0, SIZE);
+  press(5, BUTTON_UP); press(15, BUTTON_POWER);
+  CHECK(ipados(run(), SIZE) && strstr(log_text, "iPadOS by key") && h.offered);
+
+  scene = "一直按着电源键，有时读不到";
+  start(CHOICE_IPADOS, 0, SIZE);
+  for (int i = 0; i < 400; i++) h.samples[i] = i % 7 == 2 || i % 7 == 3 ? -1 : BUTTON_POWER;
+  CHECK(ipados(run(), SIZE) && strstr(log_text, "by timeout") && strstr(log_text, "key reads failed"));
+  scene = "完全读不到按键";
+  start(CHOICE_ANDROID, 0, SIZE);
+  for (int i = 0; i < 400; i++) h.samples[i] = -1;
+  CHECK(android(run()) && now > 5000);
+
+  scene = "记录说 iPadOS";
+  start(CHOICE_ANDROID, 1, SIZE);
+  h.stored = CHOICE_IPADOS;
+  CHECK(ipados(run(), SIZE));
+  scene = "读记录时控制器停掉，默认是 iPadOS";
+  start(CHOICE_IPADOS, 1, SIZE);
+  h.stop_on_load = true;
+  CHECK(android(run()) && !h.offered);
+  // 安卓上面不再是 iPadOS，往上移是 Recovery。这里重启不了，最后还是启动安卓
+  start(CHOICE_IPADOS, 1, SIZE);
+  h.stop_on_load = true;
+  press(5, BUTTON_UP); press(15, BUTTON_POWER);
+  CHECK(android(run()) && !h.offered && strstr(log_text, "Recovery (TWRP) by key"));
+
+  scene = "选了另一个系统，保存";
+  start(CHOICE_ANDROID, 2, SIZE);
+  h.stored = CHOICE_ANDROID;
+  press(5, BUTTON_UP); press(15, BUTTON_POWER);
+  CHECK(ipados(run(), SIZE) && h.saved == CHOICE_IPADOS);
+  scene = "保存时控制器停掉";
+  start(CHOICE_ANDROID, 2, SIZE);
+  h.stored = CHOICE_ANDROID; h.stop_on_save = true;
+  press(5, BUTTON_UP); press(15, BUTTON_POWER);
+  CHECK(android(run()) && h.saved == CHOICE_NONE);
+  scene = "iPadOS 不能启动时不保存";
+  start(CHOICE_ANDROID, 2, SIZE);
+  h.stored = CHOICE_ANDROID;
+  *word(TREE) = 0;
+  press(5, BUTTON_UP); press(15, BUTTON_POWER);
+  CHECK(run() == KERNEL && h.saved == CHOICE_NONE && strstr(log_text, "does not fit"));
+
+  scene = "各种长度都正好复制完";
+  for (uint32_t size = SIZE - 20; size < SIZE + 20; size++) {
+    start(CHOICE_IPADOS, 0, size);
+    const uint64_t to = run();
+    CHECK(ipados(to, size));
+    bool clean = true;
+    for (uint32_t i = size; i < size + 64; i++) clean &= ((uint8_t *)BOOT_INPUTS_BASE)[i] == 0xEE;
+    CHECK(clean);
+  }
+  scene = "原来的 ramdisk 正好在要用的地方";
+  const uint32_t whole = tree_size;
+  tree_size = make_tree(tree, BOOT_INPUTS_BASE + SIZE - 1, BOOT_INPUTS_BASE + SIZE + 4096, 8);
+  start(CHOICE_IPADOS, 0, SIZE);
+  CHECK(android(run()) && ((uint8_t *)BOOT_INPUTS_BASE)[0] == 0xEE);
+  tree_size = make_tree(tree, RAMDISK, RAMDISK_END, 8);
+  CHECK(tree_size == whole);
+
+  // 每一次写回缓存都是一个可能出错的位置：在那里引发异常，应当完整地回到安卓
+  scene = "途中出现异常";
+  start(CHOICE_IPADOS, 0, SIZE);
+  run();
+  const int steps = h.cleaned;
+  CHECK(steps >= 6);
+  for (int i = 1; i <= steps; i++) {
+    start(CHOICE_IPADOS, 0, SIZE);
+    h.fault = i;
+    CHECK(android(run()) && strstr(log_text, "starting Android"));
+  }
+  // 设备树已经改好、还没有跳走
+  start(CHOICE_IPADOS, 0, SIZE);
+  CHECK(ipados(run(), SIZE) && android(StageRescue(0, 0, 0)));
+  printf("Stage.c：%d 项检查，%d 项失败\n", checks, failures);
+  return failures != 0;
+}
