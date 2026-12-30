@@ -20,6 +20,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include "../Common/Registers.h"
+#include "FrameTiming.h"
 #include "Handoff.h"
 #include "NativeDpuBackend.h"
 #include "NativeGOPWire.h"
@@ -78,7 +79,9 @@ uint64_t shown;                     // 最近一次提交的画面的地址
 uint64_t before[2];                 // 它生效之前还可能在屏幕上的画面，0 表示没有
 IODeviceMemory *both;               // 两帧，交给插件
 handoff::Turn turn;
-volatile uint64_t flips, waits, waitTicks, longestWait, stuck, tooLate, outdated;
+panel_timing::FlipStats rhythm;
+volatile uint64_t flips, waits, waitTicks, longestWait, stuck, tooLate, missed, outdated;
+volatile uint32_t stops;
 
 uint64_t microseconds(uint64_t ticks) {
   uint64_t ns;
@@ -130,6 +133,7 @@ void show(uint64_t frame, uint64_t row) {
   } else {
     before[0] = shown;
     before[1] = 0;
+    rhythm.shown(rhythm.submittedAt + 1);   // 没有人在看刷新，不知道是哪一次生效的
   }
   for (uint32_t i = 0; i < pipeCount; i++) {
     if (!addresses[i]) continue;
@@ -138,6 +142,7 @@ void show(uint64_t frame, uint64_t row) {
   }
   dpu.write(path + kPathFlush, flushBits);
   shown = frame;
+  rhythm.submitted(dpu.read(panel + kPanelFrames));
   __atomic_fetch_add(&flips, 1, __ATOMIC_RELAXED);
   IOLockUnlock(lock);
 }
@@ -209,27 +214,73 @@ void *volatile refreshedContext;
 volatile bool wanted;
 volatile uint64_t lastRefresh;
 uint64_t framePeriod;               // mach 时间
+uint32_t frameRate;                 // 同一件事，千分之一赫兹
 uint32_t totalLines;
+
+void setRate(uint32_t rate) {
+  uint64_t period;
+  nanoseconds_to_absolutetime(NSEC_PER_SEC * 1000 / rate, &period);
+  frameRate = rate;
+  framePeriod = period;
+}
+
+panel_timing::Position position() {
+  for (;;) {
+    const uint32_t frame = dpu.read(panel + kPanelFrames), line = min(dpu.read(panel + kPanelLines), totalLines);
+    const uint64_t now = mach_absolute_time();
+    if (dpu.read(panel + kPanelFrames) == frame) return {frame, line, microseconds(now)};
+  }
+}
 
 // 接口的帧计数在一帧的第 0 行加一，行计数从那里开始
 void watchPanel(void *, wait_result_t) {
   uint64_t slack;
   nanoseconds_to_absolutetime(30000, &slack);
+  panel_timing::Pacer pacer = {};
+  panel_timing::RateWatch watch = {};
+  uint32_t last = 0;
+  uint64_t stopped = 0;                    // 停住的那一帧从什么时候开始，0 表示没有停
+  bool steady = false;                     // steady：last 是刚刚处理过的那次刷新
   for (;;) {
     if (!wanted) {
+      steady = false;
       assert_wait(const_cast<bool *>(&wanted), THREAD_UNINT);
       if (wanted) clear_wait(current_thread(), THREAD_AWAKENED);
       thread_block(THREAD_CONTINUE_NULL);
       continue;
     }
-    const uint32_t frame = dpu.read(panel + kPanelFrames), line = min(dpu.read(panel + kPanelLines), totalLines);
-    const uint64_t now = mach_absolute_time(), due = now + framePeriod * (totalLines - line) / totalLines + slack;
+    // 先读行再读帧：两次读数之间正好换了一帧时，只会醒早，不会睡过一整帧
+    const uint32_t line = min(dpu.read(panel + kPanelLines), totalLines), frame = dpu.read(panel + kPanelFrames);
+    const uint64_t now = mach_absolute_time(), due = now + pacer.next(now, frame, line, totalLines, framePeriod, slack);
+    if (pacer.stalled && !stopped) {
+      stopped = pacer.since;
+      stops = stops + 1;
+      if (!(stops & (stops - 1))) LOG("the panel stopped at frame %u, line %u (%u times)", frame, line, stops);
+    }
     clock_delay_until(due);
-    if (dpu.read(panel + kPanelFrames) == frame) continue;   // 醒早了
+    const uint32_t reached = dpu.read(panel + kPanelFrames);
+    if (reached == frame) continue;          // 醒早了，或者面板停住了
+    if (stopped) {
+      if (!(stops & (stops - 1))) LOG("the panel is running again after %llu us", microseconds(mach_absolute_time() - stopped));
+      stopped = 0;
+      steady = false;
+      watch.restart();
+    }
+    // 应当正好过了一次刷新。多出来的那几次没有通知系统
+    if (steady && reached - last > 1) __atomic_fetch_add(&missed, reached - last - 1, __ATOMIC_RELAXED);
+    last = reached;
+    steady = true;
+    IOLockLock(lock);
+    if (rhythm.open && !pending()) rhythm.shown(reached);
+    IOLockUnlock(lock);
     const uint32_t passed = min(dpu.read(panel + kPanelLines), totalLines);
     const uint64_t woke = mach_absolute_time(), at = woke - framePeriod * passed / totalLines;
     if (woke - at > framePeriod / 4) __atomic_fetch_add(&tooLate, 1, __ATOMIC_RELAXED);
     lastRefresh = at;
+    if (const uint32_t rate = watch.refresh(reached, microseconds(at), frameRate)) {
+      LOG("panel refreshes at %u.%03u Hz now, was %u.%03u", rate / 1000, rate % 1000, frameRate / 1000, frameRate % 1000);
+      setRate(rate);
+    }
     if (auto call = refreshed; call && wanted) call(refreshedContext);
   }
 }
@@ -238,16 +289,24 @@ bool startRefresh() {
   const uint32_t line = dpu.read(panel + kPanelLine) >> 16, frame = dpu.read(panel + kPanelFrame);
   totalLines = line ? frame / line : 0;
   if (!(dpu.read(panel) & 1) || totalLines < 2560 || totalLines > 4096) { LOG("not used: panel timing %u by %u", line, frame); return false; }
-  const uint32_t first = dpu.read(panel + kPanelFrames);
-  const uint64_t began = mach_absolute_time();
-  IOSleep(200);
-  const uint32_t frames = dpu.read(panel + kPanelFrames) - first, hz = frames >= 22 ? 120 : 60;
-  if (frames < 10) { LOG("not used: %u frames in %llu us", frames, microseconds(mach_absolute_time() - began)); return false; }
-  nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &framePeriod);
+  // 量两段，结果一致才算数。读数之间可能被别的线程打断
+  const auto first = position();
+  auto from = first, to = first;
+  uint32_t rate = 0, samples = 0;
+  for (uint32_t last = 0; samples < 6 && !rate; samples++) {
+    from = to;
+    IOSleep(100);
+    to = position();
+    const uint32_t seen = panel_timing::nominal(panel_timing::rate(from, to, totalLines));
+    if (seen && panel_timing::close(seen, last, 2)) rate = seen;
+    last = seen;
+  }
+  if (!rate) { LOG("not used: %u frames in %llu us", to.frame - first.frame, to.us - first.us); return false; }
+  setRate(rate);
   thread_t thread;
   if (kernel_thread_start(watchPanel, nullptr, &thread) != KERN_SUCCESS) return false;
   thread_deallocate(thread);
-  LOG("panel refreshes at %u Hz, %u lines", hz, totalLines);
+  LOG("panel refreshes at %u Hz, %u lines, measured %u mHz in %u parts", rate / 1000, totalLines, panel_timing::rate(first, to, totalLines), samples);
   return true;
 }
 }  // namespace
@@ -309,8 +368,18 @@ void gts7l_scanout_report(void) {
   longestWait = 0;
   uint32_t address = 0;
   for (uint32_t i = 0; i < pipeCount && !address; i++) if (addresses[i]) address = dpu.read(pipes[i].base + kPipeAddress);
-  LOG("%llu flips, %llu waits of %llu us, longest %llu us; %llu never took effect, %llu late refresh calls, %llu outdated; address %08x",
-      f - seenFlips, w - seenWaits, w > seenWaits ? microseconds(t - seenTicks) / (w - seenWaits) : 0, microseconds(longest), stuck, tooLate, outdated, address);
+  LOG("%llu flips, %llu waits of %llu us, longest %llu us; %llu never took effect, %llu late refresh calls, %llu missed, %u stops, %llu outdated; address %08x",
+      f - seenFlips, w - seenWaits, w > seenWaits ? microseconds(t - seenTicks) / (w - seenWaits) : 0, microseconds(longest), stuck, tooLate, missed,
+      stops, outdated, address);
+  // 屏幕上真正的节奏。面板 120 赫兹时，稳定的 60 帧内容应当都在“2”里
+  static panel_timing::FlipStats old;
+  IOLockLock(lock);
+  const panel_timing::FlipStats r = rhythm;
+  IOLockUnlock(lock);
+  LOG("shown: %u frames, refreshes between them 1: %u, 2: %u, 3: %u, 4: %u, up to 12: %u, more: %u; %u took more than one refresh to appear", r.flips - old.flips,
+      r.gaps[0] - old.gaps[0], r.gaps[1] - old.gaps[1], r.gaps[2] - old.gaps[2], r.gaps[3] - old.gaps[3], r.gaps[4] - old.gaps[4], r.gaps[5] - old.gaps[5],
+      r.late - old.late);
+  old = r;
   seenFlips = f, seenWaits = w, seenTicks = t;
   if (!direct) return;
   static uint32_t seen[14];

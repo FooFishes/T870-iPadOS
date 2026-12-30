@@ -143,7 +143,7 @@ uint64_t nanoseconds(uint64_t ticks) {
   return ns;
 }
 
-// 两帧之间隔了多久，以及 GPU 复制一帧用了多久（从交给插件到插件说完成）。同一时刻最多有一帧在复制
+// 系统提交的两帧之间隔了多久（真正显示出来的间隔由 Scanout.cpp 统计），以及 GPU 复制一帧用了多久（从交给插件到插件说完成）。同一时刻最多有一帧在复制
 constexpr unsigned intervalLimits[] = {10, 19, 36, 100};   // 毫秒，大致是 120、60、30 和 10 帧每秒；更久的算停顿
 volatile uint64_t offered, copying, intervals[5], gpuTicks, gpuCopies, gpuLongest, lateTicks;
 
@@ -169,7 +169,7 @@ void reportTiming() {
   uint64_t now[5], ticks = gpuTicks, count = gpuCopies, late = lateTicks, longest = gpuLongest;
   for (unsigned i = 0; i < 5; i++) now[i] = intervals[i];
   gpuLongest = 0;
-  LOG("intervals under %u ms: %llu, %u: %llu, %u: %llu, %u: %llu, longer: %llu; GPU copy %llu us, longest %llu us; %llu late refresh ticks",
+  LOG("submitted, intervals under %u ms: %llu, %u: %llu, %u: %llu, %u: %llu, longer: %llu; GPU copy %llu us, longest %llu us; %llu late refresh ticks",
       intervalLimits[0], now[0] - seen[0], intervalLimits[1], now[1] - seen[1], intervalLimits[2], now[2] - seen[2], intervalLimits[3], now[3] - seen[3],
       now[4] - seen[4], count > seenCopies ? nanoseconds(ticks - seenTicks) / 1000 / (count - seenCopies) : 0, nanoseconds(longest) / 1000, late - seenLate);
   memcpy(seen, now, sizeof(seen));
