@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- 前端界面只要普通沙盒权限。真正写文件和登记应用的特权动作，交给单独的、受信任的后端
+	     （见 README：gts7l-appinst / MobileInstallation 层），通过 XPC 调用，前端不持有平台特权。 -->
+	<key>application-identifier</key>
+	<string>org.unixnu.gts7l.installer</string>
+	<key>get-task-allow</key>
+	<true/>
+</dict>
+</plist>
