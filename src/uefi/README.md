@@ -17,6 +17,8 @@
 | `patches/` | 对 Mu-Silicium 的修正 |
 | `build.sh` | 准备源码、编译、打包、模拟器测试 |
 | `qemu/` | 模拟器测试：模仿引导器的交接，收集日志和画面 |
+| `kernel-args.py` | 合并和检查内核启动参数：同名的以后面的为准，重复、不能用或太长时停下 |
+| `tests/run.sh` | 打包工具的测试，在 WSL 里运行，不编译 |
 | `select-dtb.py` | 从自己的 boot 备份里选出对应芯片版本的设备树 |
 | `extract-dxe.py` | 从官方固件里提取原厂 UEFI 驱动，供研究；提取结果不提交 |
 
@@ -31,6 +33,8 @@ src/uefi/build.sh qemu    # 模拟器测试
 src/uefi/build.sh boot    # 真机用的镜像
 src/uefi/build.sh daily   # 平时使用的镜像：打开所有验证过的功能，不自动重启
 ```
+
+`daily` 必须有 Metal 插件，确实不要时写 `PLUGIN=none`。镜像旁边的 `.manifest` 记录源码和补丁的版本、内核参数和每个入包文件的 SHA-256。
 
 ## 日志
 

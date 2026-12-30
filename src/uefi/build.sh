@@ -5,19 +5,23 @@
 #   build.sh daily   同 boot，内核参数是真机验证过的一整套，不自动重启，平时使用
 #   build.sh qemu [内核参数...]  编译 QEMU 测试版并运行，每个参数是一项测试；SECONDS_TO_RUN 为运行秒数
 #   build.sh root [内核参数]     编译 QEMU 测试版，从 SYSTEM_DISK（src/system/make-disk.py 的输出）启动
-# 环境变量：CORE 是 src/kernel/build.sh 编译好内核的 UniXNU 目录，UEFI 是 Mu-Silicium 目录，
+# 镜像旁边有一份同名的 .manifest：源码和补丁的版本、内核参数、每个入包文件的 SHA-256
+# 环境变量：WORK 是工作目录（默认 ~/unixnu），下面几项默认都在里面：
+#           CORE 是 src/kernel/build.sh 编译好内核的 UniXNU 目录，UEFI 是 Mu-Silicium 目录，
 #           VENV 是装有 edk2-pytool 的 Python 环境，OUT_DIR 存放结果，
-#           CLOCK_OFFSET 是平板时钟芯片的读数与 UTC 秒数之差（daily 用，见 gts7l-clock），
-#           PLUGIN 是 src/metal/build-plugin.sh 编译的 Metal 插件，没有时不影响打包
+#           PLUGIN 是 src/metal/build-plugin.sh 编译的 Metal 插件；daily 必须有它，确实不要时写 PLUGIN=none
+#           CLOCK_OFFSET 是平板时钟芯片的读数与 UTC 秒数之差（daily 用，见 gts7l-clock）
 # 系统软件包：nasm acpica-tools uuid-dev mtools device-tree-compiler clang lld llvm；QEMU 测试另需 qemu-system-arm
 set -euo pipefail
 
 IPADOS=${IPADOS:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
-CORE=${CORE:-$HOME/unixnu-t870/UniXNU}
-UEFI=${UEFI:-$HOME/unixnu-t870/Mu-Silicium}
-VENV=${VENV:-$HOME/unixnu-t870/uefi-venv}
-OUT_DIR=${OUT_DIR:-$(dirname "$UEFI")/boot}
-PLUGIN=${PLUGIN:-$(dirname "$UEFI")/metal/out/NativeAdrenoMetal.bundle}
+WORK=${WORK:-$HOME/unixnu}
+CORE=${CORE:-$WORK/UniXNU}
+UEFI=${UEFI:-$WORK/Mu-Silicium}
+VENV=${VENV:-$WORK/uefi-venv}
+OUT_DIR=${OUT_DIR:-$WORK/boot}
+asked=${PLUGIN:-}
+PLUGIN=${PLUGIN:-$WORK/metal/out/NativeAdrenoMetal.bundle}
 JOBS=${JOBS:-24}
 UEFI_REV=e97f9b0
 DTB=$IPADOS/t870/firmware/boot/base.dtb
@@ -44,6 +48,19 @@ setup() {
   [ -d "$VENV" ] || { python3 -m venv "$VENV" && "$VENV/bin/pip" install -q -r "$UEFI/pip-requirements.txt"; }
 }
 
+# 打包之前先确认该有的都在：编译固件要几分钟，不等到最后才发现
+ready() {
+  local p
+  [ "$(git -C "$UEFI" rev-parse HEAD 2> /dev/null | cut -c1-${#UEFI_REV})" = "$UEFI_REV" ] || { echo "$UEFI 不是 $UEFI_REV，先运行 build.sh setup"; exit 1; }
+  for p in "$IPADOS"/src/uefi/patches/*.patch; do
+    git -C "$UEFI" apply --reverse --check "$p" 2> /dev/null || { echo "${p##*/} 没有打上，先运行 build.sh setup"; exit 1; }
+  done
+  [ -s "$BUILD/kernel/kernel.macho" ] || { echo "没有编译好的内核，先运行 src/kernel/build.sh"; exit 1; }
+  [ -s "$DTB" ] || { echo "先运行 src/uefi/select-dtb.py 生成 $DTB"; exit 1; }
+  [ -d "$PLUGIN" ] || [ "$PLUGIN" = none ] || [ -z "$asked" ] || { echo "没有 Metal 插件 $PLUGIN。确实不要时写 PLUGIN=none"; exit 1; }
+  python3 -B "$IPADOS/src/uefi/kernel-args.py" check "${UNIXNU_DEVICE:-$IPADOS/src/device}/board.toml" > /dev/null
+}
+
 firmware() {
   # UniXNU 从 Mu-Silicium 目录里读取配置和平台包
   mkdir -p "$UEFI/Platforms/Samsung/gts7lwifiPkg"
@@ -58,8 +75,7 @@ firmware() {
 }
 
 pack() {
-  rm -f "$OUT_DIR/$1" "$OUT_DIR/payload.txt"   # 中途失败时不留下上一次的结果
-  [ -s "$DTB" ] || { echo "先运行 src/uefi/select-dtb.py 生成 $DTB"; exit 1; }
+  rm -f "$OUT_DIR/$1" "$OUT_DIR/${1%.img}.manifest" "$OUT_DIR/payload.txt"   # 中途失败时不留下上一次的结果
   # 系统需要一个设备唯一编号；用随机数，不用真实的芯片编号
   [ -s "$SEED" ] || head -c 4 /dev/urandom | od -An -tx1 | tr -d ' ' > "$SEED"
   # Apple 固件自带的信任列表，内核据此认可系统程序。payload 步骤会核对它的 SHA-256
@@ -81,20 +97,49 @@ pack() {
   local camera=$BUILD/tree/build/gts7l-camera/plugin/camera.trustcache
   if [ -s "$camera" ]; then option=--owner-trust-cache own+=("$camera"); fi
   python3 scripts/bundle-ipsw-trust.py "$trust" "$ipsw/044-76040-038.dmg.trustcache" "$ipsw/044-76034-038.dmg.trustcache" "${own[@]}" > /dev/null
-  ./unixnu build payload "$option" "$trust" --unique-chip-id "$(cat "$SEED")" --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" > "$OUT_DIR/payload.txt" 2>&1
+  ./unixnu build payload "$option" "$trust" --unique-chip-id "$(cat "$SEED")" --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" > "$OUT_DIR/payload.txt" 2>&1 || {
+    tail -5 "$OUT_DIR/payload.txt"
+    exit 1
+  }
+  # 真正打进去的参数要和设备层的一样，每个只出现一次
+  local wanted packed
+  wanted=$(python3 -B "$IPADOS/src/uefi/kernel-args.py" check "${UNIXNU_DEVICE:-$IPADOS/src/device}/board.toml")
+  packed=$(python3 -B "$IPADOS/src/uefi/kernel-args.py" check "$BUILD/payload/payload.json")
+  [ "$packed" = "$wanted" ] || { printf '打包的内核参数不对：\n%s\n应当是：\n%s\n' "$packed" "$wanted"; exit 1; }
   ./unixnu bootimg --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" --dtb "$DTB" 2>&1 | tail -1
   cp "$BUILD/boot/boot.img" "$OUT_DIR/$1"
+  manifest "$OUT_DIR/$1" "$packed" "$trust" "${own[@]}" > "$OUT_DIR/${1%.img}.manifest"
   sha256sum "$OUT_DIR/$1"
 }
 
-# 把设备层副本里的测试参数换成 $1
-kernel_args() {
-  local default='"ps-hold=0xc264000", "autoreset=60", "gts7l-pmgr=1", "gts7l-ufs=1"'
-  grep -qF "$default" "$OUT_DIR/device/board.toml"
-  # 参数里可以有路径，斜杠等字符要先转义
-  sed -i "s/$default/$(printf '%s' "$1" | sed 's/[\\&\/]/\\&/g')/" "$OUT_DIR/device/board.toml"
-  grep -qF "$1" "$OUT_DIR/device/board.toml"
+# 目录里全部文件的名字和内容合成一个摘要。仓库在 WSL 里不一定能用 git，所以不用提交号
+tree() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum) | sha256sum | cut -c1-64; }
+
+# 这个镜像由什么做成，出问题时先对照它
+manifest() { # 镜像 内核参数 信任列表 自己的信任列表…
+  local p repo state
+  echo "镜像 ${1##*/} $(sha256sum < "$1" | cut -c1-64)"
+  echo "内核参数 $2"
+  echo "UniXNU $(git -C "$CORE" rev-parse HEAD)"
+  echo "Mu-Silicium $(git -C "$UEFI" rev-parse HEAD)"
+  for p in "$IPADOS"/src/uefi/patches/*.patch "$IPADOS"/src/kernel/patches/*.patch; do
+    [ -e "$p" ] || continue
+    repo=$CORE state=没有打上
+    [[ $p != */src/uefi/* ]] || repo=$UEFI
+    ! git -C "$repo" apply --reverse --check "$p" 2> /dev/null || state=已打上
+    echo "补丁 ${p#"$IPADOS"/} $(sha256sum < "$p" | cut -c1-64) $state"
+  done
+  echo "源码 src/device $(tree "$IPADOS/src/device")"
+  echo "源码 src/uefi/Platforms $(tree "$IPADOS/src/uefi/Platforms")"
+  # 内核在这之前编译，它当时用的源码和 XNU 补丁由 UniXNU 记在前两个文件里
+  for p in "$BUILD/xnu-inputs.json" "$BUILD/xnu-patches.list" "$BUILD/kernel/kernel.macho" "$BUILD/payload/payload.img" "$DTB" "${@:3}"; do
+    if [ -f "$p" ]; then echo "文件 ${p##*/} $(sha256sum < "$p" | cut -c1-64)"; else echo "文件 ${p##*/} 没有"; fi
+  done
+  if [ -d "$PLUGIN" ]; then echo "插件 ${PLUGIN##*/} $(tree "$PLUGIN")"; else echo "插件 没有"; fi
 }
+
+# 把设备层副本里默认的测试参数换成 $1，同名的以后面的为准
+kernel_args() { python3 -B "$IPADOS/src/uefi/kernel-args.py" merge "$OUT_DIR/device/board.toml" "$1"; }
 
 # QEMU 的中断控制器、CPU 编号和 UFS 控制器与真机不同，用一份只改了这几处的设备层副本
 qemu_device() {
@@ -125,12 +170,12 @@ case ${1:-} in
       kernel_args "$2"
       export UNIXNU_DEVICE=$OUT_DIR/device
     fi
-    firmware QEMU_TEST=0; pack boot.img
+    ready; firmware QEMU_TEST=0; pack boot.img
     ;;
-  daily) exec bash "$0" boot "$DAILY_ARGS${CLOCK_OFFSET:+, \"gts7l-clock=$CLOCK_OFFSET\"}" ;;
+  daily) PLUGIN=$PLUGIN exec bash "$0" boot "$DAILY_ARGS${CLOCK_OFFSET:+, \"gts7l-clock=$CLOCK_OFFSET\"}" ;;
   qemu)
     # 每个参数是一项测试的内核参数，不给时用默认参数。先依次打包，再同时运行
-    qemu_device; firmware QEMU_TEST=1
+    qemu_device; ready; firmware QEMU_TEST=1
     [ $# -gt 1 ] || set -- qemu "$QEMU_DEFAULT_ARGS"
     shift
     n=0
@@ -149,7 +194,7 @@ case ${1:-} in
     ;;
   root)
     # 用 make-disk.py 生成的系统盘启动一次，内核参数由第二个参数追加
-    qemu_device; firmware QEMU_TEST=1
+    qemu_device; ready; firmware QEMU_TEST=1
     # QEMU 的虚拟核心会被宿主机暂停，所以放宽自旋锁的超时；真机用默认值
     QEMU_ARGS='"autoreset=0", "gts7l-pmgr=1", "gts7l-ufs=2", "ml-timeout-ticket-lock-scale=100", "ml-timeout-lock-scale=100"'${2:+, $2}; qemu_device; pack boot-root.img
     before=$(stat -c '%Y %s' "$SYSTEM_DISK")
@@ -157,5 +202,5 @@ case ${1:-} in
       --kernel "$BUILD/kernel/kernel.macho" --ufs "$SYSTEM_DISK" --overlay $([ -f "$OUT_DIR/state.qcow2" ] && echo --state "$OUT_DIR/state.qcow2")
     [ "$before" = "$(stat -c '%Y %s' "$SYSTEM_DISK")" ] && echo "系统盘没有被改动"
     ;;
-  *) sed -n '2,13s/^# \{0,1\}//p' "$0"; exit 2 ;;
+  *) sed -n '2,15s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac
