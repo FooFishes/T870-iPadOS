@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 namespace pcie {
-bool connect();                                                  // 走完全部步骤，可以重复调用
+bool connect();                                                  // 走完全部步骤，可以重复调用，也可以来自不同线程
 volatile uint8_t *window(uint32_t *size);                        // 设备的寄存器
 uint32_t read(unsigned offset, unsigned size);                   // 配置空间
 void write(unsigned offset, unsigned size, uint32_t value);

@@ -43,11 +43,10 @@ constexpr uint32_t dmaDone = 1u << 0, dmaBusError = 1u << 2, dmaResetDone = 1u <
 constexpr unsigned rxOffset = 2048;                                                          // 缓冲区前半发送，后半接收
 }  // namespace
 
-bool I2cBus::openClocks() {
+// 打开整组公用的时钟，以及 own 指定的一个引擎的时钟
+static bool openGroupClocks(const Clock *own) {
   Registers main, core;
   bool ok = main.adopt(mapPhysical(gccClocks, 0x1000)) && core.adopt(mapPhysical(gccCore, 0x1000));
-  // 时钟源要是 19.2 MHz 的晶振，不分频；引导程序留下的就是这样
-  if (ok && (main.read(settings.sourceConfig) & 0x71f) > 1) { LOG("unexpected clock source %08x", main.read(settings.sourceConfig)); ok = false; }
   auto open = [&](const Clock &c) {
     if (!ok) return;
     uint32_t value = 0;
@@ -57,14 +56,25 @@ bool I2cBus::openClocks() {
     if ((value & clockOff) && !(value & clockHardwareGated)) { LOG("clock %s did not start (%08x)", c.name, value); ok = false; }
   };
   for (const Clock &c : sharedClocks) open(c);
-  open({"engine", false, settings.clockStatus, settings.clockVote});
+  if (own) open(*own);
   main.release(); core.release();
   return ok;
 }
 
+bool I2cBus::openClocks() {
+  Registers main;
+  // 时钟源要是 19.2 MHz 的晶振，不分频；引导程序留下的就是这样
+  if (!main.adopt(mapPhysical(gccClocks, 0x1000))) return false;
+  const uint32_t source = main.read(settings.sourceConfig);
+  main.release();
+  if ((source & 0x71f) > 1) { LOG("unexpected clock source %08x", source); return false; }
+  const Clock own = {"engine", false, settings.clockStatus, settings.clockVote};
+  return openGroupClocks(&own);
+}
+
 // DMA 使用物理地址，引擎的 stream 要不经转换地通过 SMMU。没有登记的 stream 会被拒绝，
 // 这时借用一个已经关闭转换的上下文（UFS 的）给它登记一项
-bool I2cBus::openStream() {
+static bool openStream() {
   Registers smmu;
   if (!smmu.adopt(mapPhysical(smmuBase, smmuSize, 0))) return false;
   uint32_t scr0 = smmu.read(0), id1 = smmu.read(0x24), count = smmu.read(0x20) & 0xff, smr[128], s2cr[128];
@@ -116,6 +126,14 @@ bool I2cBus::configurePins() {
   interruptPin.write(pinInterruptConfig, (interruptPin.read(pinInterruptConfig) & ~0x1fu) | 1u << 4 | 2u << 2 | 1u << 1);
   interruptPin.write(pinInterruptStatus, 0);
   return true;
+}
+
+// 供同一组里的蓝牙串口使用
+extern "C" bool gts7l_serial_group_open(void) {
+  gts7l_smmu_lock();
+  const bool ok = openGroupClocks(nullptr) && openStream();
+  gts7l_smmu_unlock();
+  return ok;
 }
 
 bool I2cBus::takeInterrupt() {

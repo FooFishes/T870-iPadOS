@@ -257,9 +257,12 @@ uint8_t checksum(uint16_t number) {
 }  // namespace
 
 bool pcie::connect() {
-  static bool tried, ready;
-  if (!tried) { tried = true; ready = bringUp(5); }
-  return ready;
+  // Wi-Fi 和蓝牙的线程都会来，后到的等先到的做完
+  enum : UInt32 { untouched, working, failed, ready };
+  static volatile UInt32 state = untouched;
+  if (OSCompareAndSwap(untouched, working, &state)) state = bringUp(5) ? ready : failed;
+  while (state == working) IOSleep(5);
+  return state == ready;
 }
 
 volatile uint8_t *pcie::window(uint32_t *size) {

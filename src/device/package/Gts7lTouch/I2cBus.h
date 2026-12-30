@@ -24,7 +24,6 @@ private:
 
   bool prepare();
   bool openClocks();
-  bool openStream();
   bool configurePins();
   bool message(uint8_t address, bool read, unsigned length, bool more);
   void recover();
