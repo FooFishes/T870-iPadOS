@@ -129,8 +129,8 @@ bool SerialPort::setSpeed(uint32_t baud) {
 
 void SerialPort::hold(bool stop) { engine.write(flowControl, stop ? 1u << 31 | 1u << 1 : 0); }
 
-bool SerialPort::send(const uint8_t *data, unsigned length) {
-  if (!length || length > batch) return false;
+bool SerialPort::begin(const uint8_t *data, unsigned length) {
+  if (inFlight || !length || length > batch) return false;
   memcpy(bytes, data, length);
   barrier();
   engine.write(sendStatusClear, ~0u);
@@ -143,13 +143,24 @@ bool SerialPort::send(const uint8_t *data, unsigned length) {
   engine.write(dmaTx + dmaAttribute, 1);
   engine.write(dmaTx + dmaLength, length);
   // 115200 时每字节 87 微秒；对方也可能让我们等一会儿
-  uint64_t deadline;
   clock_interval_to_deadline(500, kMillisecondScale, &deadline);
-  while (!(engine.read(sendStatus) & 1)) {
-    if (mach_absolute_time() > deadline || (engine.read(dmaTx + dmaStatus) & dmaBusError)) { logState("send"); return false; }
-    if (length > 64) IOSleep(1); else IODelay(20);
-  }
+  inFlight = length;
   return true;
+}
+
+bool SerialPort::sending() {
+  if (!inFlight) return false;
+  sent = engine.read(sendStatus) & 1;
+  if (!sent && mach_absolute_time() <= deadline && !(engine.read(dmaTx + dmaStatus) & dmaBusError)) return true;
+  if (!sent) { logState("send"); LOG("a packet of %u bytes was not sent", inFlight); }
+  inFlight = 0;
+  return false;
+}
+
+bool SerialPort::send(const uint8_t *data, unsigned length) {
+  if (!begin(data, length)) return false;
+  while (sending()) if (length > 64) IOSleep(1); else IODelay(20);
+  return sent;
 }
 
 unsigned SerialPort::receive(uint8_t *data) {

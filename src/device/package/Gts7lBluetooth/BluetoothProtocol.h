@@ -10,7 +10,7 @@ extern "C" {
 
 // 串口上每个包的第一个字节是类型
 enum { BT_COMMAND = 1, BT_DATA = 2, BT_VOICE = 3, BT_EVENT = 4, BT_STREAM = 5, BT_SLEEP = 0xfe, BT_WAKE = 0xfd, BT_AWAKE = 0xfc };
-enum { BT_COMPLETE = 0x0e, BT_STATUS = 0x0f, BT_VENDOR = 0xff };
+enum { BT_COMPLETE = 0x0e, BT_STATUS = 0x0f, BT_VENDOR = 0xff, BT_CONNECTED = 0x03, BT_DISCONNECTED = 0x05, BT_VOICE_CONNECTED = 0x2c, BT_LE_EVENT = 0x3e, BT_LE_CONNECTED = 0x01, BT_LE_CONNECTED_MORE = 0x0a };
 enum { BT_RESET = 0x0c03, BT_READ_FAULTY = 0x0c5a, BT_WRITE_FAULTY = 0x0c5b, BT_READ_COMMANDS = 0x1002, BT_READ_LE_FEATURES = 0x2003, BT_READ_PERIODIC_LIST = 0x204a, BT_LE_SCAN = 0x200c, BT_READ_VERSION = 0x1001, BT_READ_ADDRESS = 0x1009, QCA_PATCH = 0xfc00, QCA_LOGGING = 0xfc17, QCA_SPEED = 0xfc48 };
 enum { BT_PACKET_BYTES = 2052, BT_ANSWER_BYTES = 260, BT_COMMAND_BYTES = 260 };
 
@@ -49,6 +49,34 @@ uint32_t bt_answer(const uint8_t *command, uint32_t length, uint8_t event[BT_ANS
 // 系统的标准命令发给芯片之前，去掉博通的附加内容：开始扫描时，“过滤重复”只有 0 和 1 两种标准取值，系统会加上别的标志位
 void bt_adapt(uint8_t *command, uint32_t length);
 void bt_disguise(uint8_t *event, uint32_t length);                     // 芯片的事件交给系统之前，改掉厂商和支持的命令，去掉扩展广播和周期广播功能
+
+// ---- 在系统和芯片之间搬运 ----
+// 串口只由一个线程使用。发送、接收和交给系统轮流进行，每一步都不等待，一个停住时不挡住另外两个。
+// 系统来不及读时，包先放在 waiting 里；放满以后不再从芯片收，串口的流控会让芯片等待，所以不会丢
+enum { BT_WAITING = 8, BT_WAITING_ANSWERS = 2 };                       // 最后两个位置留给 bt_answer 的回答，否则芯片的包放满以后，系统的命令也发不出去
+struct bt_relay {
+  uint32_t first, count;
+  struct { uint32_t length; uint8_t bytes[BT_PACKET_BYTES]; } waiting[BT_WAITING];
+  bool connected;                                                      // 由使用者填写：系统的蓝牙服务已经连接
+  bool owes;                                                           // 芯片在问能不能发送，等串口空出来时回答
+  bool blocked;                                                        // 系统来不及读
+  uint32_t links, stalls, longest;                                     // 连着几个设备；系统来不及读的次数，最长的一次有多少毫秒
+  uint64_t moved, blocked_since;                                       // 毫秒
+};
+struct bt_relay_port {
+  uint32_t (*from_system)(uint8_t **packet);                           // 系统发来的下一个完整的包，返回长度，没有时为 0
+  uint32_t (*from_chip)(uint8_t **packet);
+  bool (*sending)(void);                                               // 串口还没有发完上一个包
+  void (*send)(const uint8_t *packet, uint32_t length);                // 开始发送，不等发完
+  bool (*deliver)(const uint8_t *packet, uint32_t length);             // 交给系统。返回 false 表示系统来不及读，稍后再试
+};
+void bt_relay_restart(struct bt_relay *relay);                         // 蓝牙服务重新连接：丢掉要交给前一个的包
+uint32_t bt_relay_step(struct bt_relay *relay, const struct bt_relay_port *port, uint64_t now);   // 返回之后等几毫秒，0 表示马上再来
+
+// 串口没有接中断，只能询问有没有收到数据。有来往时每毫秒一次，安静以后逐级放慢，收到的第一个包最多晚这么久。
+// 只影响芯片到系统的方向：系统发来数据时，使用者会马上叫醒这个线程。连着设备时最慢 4 毫秒，键盘和鼠标停一会儿再用时感觉不到
+enum { BT_SLOWEST = 10, BT_SLOWEST_LINKED = 4 };
+uint32_t bt_pause(uint64_t quiet, uint32_t links);                     // quiet 是已经安静了多少毫秒
 #ifdef __cplusplus
 }
 #endif

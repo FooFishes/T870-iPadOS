@@ -60,6 +60,119 @@ static void answers(void) {
   CHECK(bt_answers(failed, 7, QCA_PATCH, &status) && status == 1);
 }
 
+// ---- 搬运：芯片、系统和串口都是假的，时间按毫秒前进 ----
+static uint64_t now, arrives, seen;                                   // 芯片的包在 arrives 到达，seen 是交给系统的时间
+static unsigned fromSystem, fromChip, waitingCommands, waitingEvents; // 已经取走的；还没有取走的
+static unsigned sent, sentAwake, delivered, sendTakes;
+static uint64_t sendDone;
+static bool slow, local, wakes;                                       // 系统不读；系统的命令由 bt_answer 回答；芯片发来的是 BT_WAKE
+static uint8_t last;
+static uint32_t system_packet(uint8_t **packet) {
+  static uint8_t command[BT_COMMAND_BYTES];
+  if (!waitingCommands) return 0;
+  waitingCommands--; fromSystem++;
+  *packet = command;
+  return bt_command(command, local ? 0xfc18 : BT_READ_VERSION, NULL, 0);
+}
+static uint32_t chip_packet(uint8_t **packet) {
+  static uint8_t event[5];
+  if (!waitingEvents || now < arrives) return 0;
+  waitingEvents--; fromChip++;
+  memcpy(event, "\4\x13\2", 3); event[3] = (uint8_t)fromChip; event[4] = 0;
+  if (wakes) event[0] = BT_WAKE;
+  *packet = event;
+  return wakes ? 1 : 5;
+}
+static bool sending(void) { return now < sendDone; }
+static void send_packet(const uint8_t *packet, uint32_t length) {
+  CHECK(!sending() && length);
+  if (packet[0] == BT_AWAKE) sentAwake++; else sent++;
+  sendDone = now + sendTakes;
+}
+static bool give(const uint8_t *packet, uint32_t length) {
+  if (slow) return false;
+  if (length == 5) { CHECK(packet[3] == (uint8_t)(last + 1)); last = packet[3]; seen = now; }        // 顺序不变，也没有丢
+  delivered++;
+  return true;
+}
+static const struct bt_relay_port port = {system_packet, chip_packet, sending, send_packet, give};
+static struct bt_relay relay;
+static unsigned rounds;
+static void fresh(void) {
+  memset(&relay, 0, sizeof(relay)); relay.connected = true;
+  now = 1000000; arrives = seen = sendDone = 0; relay.moved = now;
+  fromSystem = fromChip = waitingCommands = waitingEvents = sent = sentAwake = delivered = sendTakes = rounds = last = 0;
+  slow = local = wakes = false;
+}
+static void run_until(uint64_t end) {
+  while (now < end) { const uint32_t wait = bt_relay_step(&relay, &port, now); rounds++; CHECK(wait <= 20); now += wait; }
+}
+
+static void idle(void) {
+  // 安静一分钟：询问的次数明显少于每毫秒一次
+  fresh(); run_until(now + 60000);
+  printf("安静一分钟：没有设备询问 %u 次", rounds); CHECK(rounds < 8000);
+  fresh(); relay.links = 1; run_until(now + 60000);
+  printf("，连着设备 %u 次\n", rounds); CHECK(rounds < 16000);
+  fresh(); relay.connected = false; run_until(now + 60000); CHECK(rounds <= 3001);
+  // 安静多久以后来一个包，最多晚多少毫秒
+  static const struct { unsigned quiet, links, most; } cases[] = {{100, 1, 1}, {1000, 1, 2}, {5000, 1, 4}, {60000, 1, 4}, {5000, 0, 5}, {60000, 0, 10}};
+  for (unsigned c = 0; c < sizeof(cases) / sizeof(*cases); c++)
+    for (unsigned phase = 0; phase < 40; phase++) {
+      fresh(); relay.links = cases[c].links; arrives = now + cases[c].quiet + phase; waitingEvents = 1;
+      run_until(arrives + 30);
+      CHECK(delivered == 1 && seen - arrives <= cases[c].most);
+    }
+  for (uint64_t q = 0; q < 20000; q++) CHECK(bt_pause(q, 0) >= 1 && bt_pause(q, 0) <= BT_SLOWEST && bt_pause(q, 1) <= BT_SLOWEST_LINKED && bt_pause(q + 1, 0) >= bt_pause(q, 0));
+}
+
+static void stalls(void) {
+  // 系统 8 秒不读：芯片的包一个不丢，发给芯片的命令照常发出
+  fresh(); slow = true; waitingEvents = 100;
+  run_until(now + 1000);
+  CHECK(fromChip == BT_WAITING - BT_WAITING_ANSWERS && relay.blocked);
+  waitingCommands = 50; run_until(now + 1000);
+  CHECK(sent == 50 && fromSystem == 50);
+  local = true; waitingCommands = 5; run_until(now + 6000);             // 由这里回答的命令，也要等有位置
+  CHECK(fromSystem == 50 + BT_WAITING_ANSWERS && !delivered);
+  slow = false; run_until(now + 100);
+  CHECK(fromChip == 100 && fromSystem == 55 && delivered == 105 && last == 100 && !relay.blocked && relay.stalls == 1 && relay.longest >= 7990 && relay.longest <= 8010);
+  // 蓝牙服务重新连接：不能收到给前一个的包
+  slow = true; waitingEvents = 3; run_until(now + 10); CHECK(relay.count == 3);
+  bt_relay_restart(&relay); last = 103; slow = false; waitingEvents = 1; run_until(now + 10);
+  CHECK(delivered == 106 && last == 104 && !relay.count);
+  // 串口发一个包要 400 毫秒（芯片让我们等待）：期间芯片的包照常交给系统
+  fresh(); sendTakes = 400; waitingCommands = 2; waitingEvents = 20; run_until(now + 300);
+  CHECK(sent == 1 && delivered == 20);
+  run_until(now + 300); CHECK(sent == 2);
+  // 芯片要求回答时串口正忙：等空出来再回答，而且先于其他的包
+  fresh(); sendTakes = 10; waitingCommands = 2; run_until(now + 5);
+  wakes = true; waitingEvents = 1; run_until(now + 6);
+  CHECK(sent == 1 && sentAwake == 1 && !delivered);
+  run_until(now + 20); CHECK(sent == 2 && sentAwake == 1);
+}
+
+static uint8_t *event;
+static uint32_t one_event(uint8_t **packet) { *packet = event; const uint32_t length = event ? event[2] + 3u : 0; event = NULL; return length; }
+static bool take(const uint8_t *packet, uint32_t length) { (void)packet; (void)length; return true; }
+static uint32_t links_after(const char *bytes, uint32_t length) {
+  static uint8_t copy[32];
+  static const struct bt_relay_port one = {system_packet, one_event, sending, send_packet, take};
+  memcpy(copy, bytes, length); event = copy;
+  bt_relay_step(&relay, &one, now);
+  return relay.links;
+}
+static void links(void) {
+  fresh();
+  CHECK(links_after("\4\3\x0b\4\1\0\0\0\0\0\0\0\1\0", 14) == 0);       // 没有连上
+  CHECK(links_after("\4\3\x0b\0\1\0\0\0\0\0\0\0\1\0", 14) == 1);
+  CHECK(links_after("\4\x2c\x04\0\2\0\0", 7) == 2);                           // 通话的语音
+  CHECK(links_after("\4\x05\4\0\2\0\x13", 7) == 1);
+  CHECK(links_after("\4\x3e\x04\x0a\0\3\0", 7) == 2 && links_after("\4\x3e\x04\1\x3e\3\0", 7) == 2 && links_after("\4\x3e\x04\2\0\3\0", 7) == 2);
+  CHECK(links_after("\4\x0e\4\1\3\x0c\0", 7) == 0);                            // 复位以后全部断开
+  CHECK(links_after("\4\x05\4\0\2\0\x13", 7) == 0);
+}
+
 static uint8_t *load(const char *folder, const char *name, size_t *length) {
   char path[600]; snprintf(path, sizeof(path), "%s/%s", folder, name);
   FILE *file = fopen(path, "rb"); if (!file) return NULL;
@@ -93,7 +206,7 @@ static void files(const char *folder) {
 }
 
 int main(int count, char **arguments) {
-  framing(); answers(); files(count > 1 ? arguments[1] : ".");
+  framing(); answers(); idle(); stalls(); links(); files(count > 1 ? arguments[1] : ".");
   printf("%u 项检查，%u 项失败\n", checks, failures);
   return failures != 0;
 }

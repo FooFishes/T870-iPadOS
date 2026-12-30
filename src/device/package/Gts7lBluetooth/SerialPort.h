@@ -11,6 +11,9 @@ class SerialPort {
   uint8_t *bytes = nullptr;
   uint64_t physical = 0;
   unsigned samples = 16;                       // 每一位采样几次，和引擎的版本有关
+  unsigned inFlight = 0;                       // 正在发送的字节数
+  bool sent = false;                           // 上一次发送成功
+  uint64_t deadline = 0;
 
   bool setClock(uint32_t numerator, uint32_t denominator);
   void waitForBytes();                         // 让 DMA 准备接收下一批
@@ -22,7 +25,9 @@ public:
   bool start();
   bool setSpeed(uint32_t baud);                // 115200 或 3200000，同时重新开始接收
   void hold(bool stop);                        // 让对方暂停发送
-  bool send(const uint8_t *data, unsigned length);
+  bool send(const uint8_t *data, unsigned length);        // 等到发完
+  bool begin(const uint8_t *data, unsigned length);       // 只开始发送。上一次要先发完
+  bool sending();                                         // 还没有发完。对方一直不收，半秒后放弃
   unsigned receive(uint8_t *data);             // 不等待，返回收到的字节数，data 要有 batch 字节
   void logState(const char *when);
 };

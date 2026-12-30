@@ -7,6 +7,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IORegistryEntry.h>
+#include <kern/thread.h>
 #include <pexpert/pexpert.h>
 extern "C" {
 #include <sys/kern_control.h>
@@ -183,9 +184,22 @@ kern_ctl_ref control;
 IOLock *lock;                                                      // 保护下面几项
 uint32_t client;                                                   // 连接的编号，0 表示没有
 uint32_t queueHead, queueTail;
-bool restart;                                                      // 刚连接，丢掉以前没拼完的包
+bool restart;                                                      // 刚连接，丢掉以前没拼完、没交出去的包
 constexpr unsigned queueBytes = 32768;                             // 2 的整数次方
 uint8_t queue[queueBytes];                                         // 系统写入、还没有处理的字节
+
+int awake;
+void pause(uint32_t milliseconds) {
+  uint64_t until;
+  clock_interval_to_deadline(milliseconds, kMillisecondScale, &until);
+  assert_wait_deadline(&awake, THREAD_UNINT, until);
+  if (__atomic_exchange_n(&awake, 0, __ATOMIC_ACQ_REL)) clear_wait(current_thread(), THREAD_AWAKENED);
+  thread_block(THREAD_CONTINUE_NULL);
+}
+void wake() {
+  __atomic_store_n(&awake, 1, __ATOMIC_RELEASE);
+  thread_wakeup(&awake);
+}
 
 errno_t connectClient(kern_ctl_ref, struct sockaddr_ctl *address, void **) {
   IOLockLock(lock);
@@ -193,6 +207,7 @@ errno_t connectClient(kern_ctl_ref, struct sockaddr_ctl *address, void **) {
   if (!busy) { client = address->sc_unit; queueHead = queueTail = 0; restart = true; }
   IOLockUnlock(lock);
   LOG("%s: %s", proc_best_name(current_proc()), busy ? "refused, already in use" : "connected");
+  if (!busy) wake();
   return busy ? EBUSY : 0;
 }
 errno_t disconnectClient(kern_ctl_ref, uint32_t unit, void *) {
@@ -221,7 +236,7 @@ errno_t receiveClient(kern_ctl_ref, uint32_t, void *, mbuf_t packet, int) {
     if (error) IOSleep(1);
   }
   mbuf_freem(packet);
-  if (error) LOG("%zu bytes from the system were not accepted", length);
+  if (error) LOG("%zu bytes from the system were not accepted", length); else wake();
   return error;
 }
 // 系统按串口的习惯读取和设置 termios。速率由驱动决定，这里只需要接受
@@ -236,17 +251,67 @@ errno_t writeOption(kern_ctl_ref, uint32_t, void *, int option, void *, size_t l
   return static_cast<unsigned long>(static_cast<unsigned>(option)) == TIOCSETA ? 0 : ENOPROTOOPT;
 }
 
-// 交给系统。系统来不及读时等待，这期间串口的流控会让芯片也等待
-void deliver(const uint8_t *packet, uint32_t length) {
-  for (unsigned waited = 0;; waited++) {
+// ---- 搬运，见 BluetoothProtocol.h ----
+
+uint32_t fromSystem(uint8_t **packet) {
+  uint32_t length = 0;
+  IOLockLock(lock);
+  while (!restart && !length && queueTail != queueHead) length = bt_frame(&outgoing, queue[queueTail++ % queueBytes]);
+  IOLockUnlock(lock);
+  *packet = outgoing.packet;
+  if (length) trace("system:", outgoing.packet, length);
+  return length;
+}
+uint32_t fromChip(uint8_t **packet) {
+  const uint32_t length = nextPacket();
+  *packet = incoming.packet;
+  if (length) trace("chip:", incoming.packet, length);
+  return length;
+}
+bool sending() { return port.sending(); }
+void send(const uint8_t *packet, uint32_t length) {
+  if (!port.begin(packet, length)) LOG("a packet of %u bytes was not sent", length);
+  // 短的包不到 0.2 毫秒就能发完，在这里等；长的包发送期间先做别的
+  for (int i = 0; length <= 64 && i < 25 && port.sending(); i++) IODelay(20);
+}
+bool deliver(const uint8_t *packet, uint32_t length) {
+  IOLockLock(lock);
+  const uint32_t unit = restart ? 0 : client;
+  IOLockUnlock(lock);
+  if (!unit) return true;                                          // 蓝牙服务已经断开，这些包没有人要
+  const errno_t error = ctl_enqueuedata(control, unit, const_cast<uint8_t *>(packet), length, 0);
+  if (error == ENOBUFS || error == ENOMEM) return false;
+  if (error) LOG("a packet of %u bytes was not delivered: %d", length, error);
+  return true;
+}
+constexpr struct bt_relay_port relayPort = {.from_system = fromSystem, .from_chip = fromChip, .sending = sending, .send = send, .deliver = deliver};
+struct bt_relay relay;
+
+uint64_t milliseconds() {
+  uint64_t value;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &value);
+  return value / 1000000;
+}
+
+[[noreturn]] void relayForever() {
+  constexpr unsigned period = 60000;
+  uint32_t rounds = 0;
+  uint64_t nextReport = 0;
+  for (;; rounds++) {
     IOLockLock(lock);
-    const uint32_t unit = client;
+    const bool fresh = restart;
+    if (fresh) { restart = false; outgoing.have = 0; }
+    relay.connected = client;
     IOLockUnlock(lock);
-    if (!unit) return;
-    const errno_t error = ctl_enqueuedata(control, unit, const_cast<uint8_t *>(packet), length, 0);
-    if (!error) return;
-    if (error != ENOBUFS || waited == 5000) { LOG("a packet of %u bytes was not delivered: %d", length, error); return; }
-    IOSleep(1);
+    if (fresh) bt_relay_restart(&relay);
+    const uint64_t now = milliseconds();
+    const uint32_t wait = bt_relay_step(&relay, &relayPort, now);
+    if (now >= nextReport) {
+      if (nextReport) LOG("%u rounds in a minute, %u devices, the system was slow to read %u times, longest %u ms", rounds, relay.links, relay.stalls, relay.longest);
+      nextReport = now + period;
+      rounds = 0;
+    }
+    if (wait) pause(wait);
   }
 }
 
@@ -265,39 +330,7 @@ void run(void *, wait_result_t) {
   if (error) { LOG("cannot register the interface: %d", error); return; }
   LOG("interface registered");
 
-  for (;;) {
-    uint32_t length = 0;
-    // 系统 → 芯片
-    IOLockLock(lock);
-    const bool connected = client;
-    if (restart) { restart = false; outgoing.have = 0; }
-    while (!length && queueTail != queueHead) length = bt_frame(&outgoing, queue[queueTail++ % queueBytes]);
-    IOLockUnlock(lock);
-    bool busy = length;
-    if (length) {
-      trace("system:", outgoing.packet, length);
-      uint8_t event[BT_ANSWER_BYTES];
-      if (const uint32_t answer = bt_answer(outgoing.packet, length, event)) deliver(event, answer);
-      else {
-        bt_adapt(outgoing.packet, length);
-        if (!port.send(outgoing.packet, length)) LOG("a packet of %u bytes was not sent", length);
-      }
-    }
-
-    // 芯片 → 系统
-    if ((length = nextPacket())) {
-      busy = true;
-      if (incoming.packet[0] >= BT_AWAKE) {
-        constexpr uint8_t awake = BT_AWAKE;
-        if (incoming.packet[0] == BT_WAKE) port.send(&awake, 1);
-      } else {
-        trace("chip:", incoming.packet, length);
-        if (incoming.packet[0] == BT_EVENT) bt_disguise(incoming.packet, length);
-        deliver(incoming.packet, length);
-      }
-    }
-    if (!busy) IOSleep(connected ? 1 : 20);
-  }
+  relayForever();
 }
 }  // namespace
 

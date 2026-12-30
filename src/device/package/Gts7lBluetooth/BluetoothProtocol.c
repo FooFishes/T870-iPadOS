@@ -118,3 +118,66 @@ void bt_disguise(uint8_t *event, uint32_t length) {
   // 状态，然后每项功能一位：12 扩展广播，13 周期广播，24、25 转交周期广播的同步
   if (length >= 7 + 8 && bt_answers(event, length, BT_READ_LE_FEATURES, &status) && !status) { event[7 + 1] &= ~0x30; event[7 + 3] &= ~0x03; }
 }
+
+// ---- 在系统和芯片之间搬运 ----
+
+uint32_t bt_pause(uint64_t quiet, uint32_t links) {
+  if (quiet < 200) return 1;
+  if (quiet < 2000) return 2;
+  if (links) return BT_SLOWEST_LINKED;
+  return quiet < 10000 ? 5 : BT_SLOWEST;
+}
+
+// 数错也没有害处，只影响询问的快慢。通话的语音另算一个连接，它断开时也有 BT_DISCONNECTED
+static void count_links(uint32_t *links, const uint8_t *event, uint32_t length) {
+  uint8_t status;
+  if (length < 4) return;
+  const bool made = ((event[1] == BT_CONNECTED || event[1] == BT_VOICE_CONNECTED) && !event[3]) || (event[1] == BT_LE_EVENT && length > 4 && (event[3] == BT_LE_CONNECTED || event[3] == BT_LE_CONNECTED_MORE) && !event[4]);
+  if (made) ++*links;
+  if (event[1] == BT_DISCONNECTED && !event[3] && *links) --*links;
+  if (bt_answers(event, length, BT_RESET, &status) && !status) *links = 0;
+}
+
+static void put(struct bt_relay *r, const uint8_t *packet, uint32_t length) {
+  const uint32_t at = (r->first + r->count++) % BT_WAITING;
+  r->waiting[at].length = length;
+  copy(r->waiting[at].bytes, packet, length);
+}
+
+void bt_relay_restart(struct bt_relay *r) { r->first = r->count = r->links = 0; }
+
+uint32_t bt_relay_step(struct bt_relay *r, const struct bt_relay_port *port, uint64_t now) {
+  uint8_t *packet;
+  uint32_t length;
+  bool moved = false, sending = port->sending(), blocked = false;
+  if (r->owes && !sending) {
+    static const uint8_t awake = BT_AWAKE;
+    port->send(&awake, 1);
+    r->owes = false; moved = sending = true;
+  }
+  if (!sending && r->count < BT_WAITING && (length = port->from_system(&packet))) {
+    uint8_t event[BT_ANSWER_BYTES];
+    const uint32_t answer = bt_answer(packet, length, event);
+    moved = true;
+    if (answer) put(r, event, answer);
+    else { bt_adapt(packet, length); port->send(packet, length); }
+  }
+  if (r->count < BT_WAITING - BT_WAITING_ANSWERS && (length = port->from_chip(&packet))) {
+    moved = true;
+    if (packet[0] >= BT_AWAKE) r->owes |= packet[0] == BT_WAKE;
+    else {
+      if (packet[0] == BT_EVENT) { count_links(&r->links, packet, length); bt_disguise(packet, length); }
+      put(r, packet, length);
+    }
+  }
+  while (r->count && !blocked) {
+    if (port->deliver(r->waiting[r->first].bytes, r->waiting[r->first].length)) { r->first = (r->first + 1) % BT_WAITING; r->count--; }
+    else blocked = true;
+  }
+  if (blocked && !r->blocked) { r->blocked_since = now; r->stalls++; }
+  if (blocked && now - r->blocked_since > r->longest) r->longest = (uint32_t)(now - r->blocked_since);
+  r->blocked = blocked;
+  if (moved) { r->moved = now; return 0; }
+  if (blocked || sending) return 1;
+  return r->connected ? bt_pause(now - r->moved, r->links) : 20;
+}
