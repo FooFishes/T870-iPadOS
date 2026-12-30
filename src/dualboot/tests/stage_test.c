@@ -47,6 +47,28 @@ static struct {
 } h;
 static jmp_buf fault, restarted;
 
+// 缓存的模型。选择程序运行时缓存关闭，直接读写内存；引导器写过的内容却可能还只在缓存里，内存里是旧的。
+// 没有写回的行不知道什么时候会自己写回，最坏是在交出控制权以后，把选择程序写的内容盖掉。
+// 所以读之前没有写回会读到垃圾，写之前没有写回则会丢掉写的内容，两种错误在这里都会表现为检查失败
+#define MEMORY 0xA0000000ull
+enum { MEMORY_SIZE = 0x10000000, CACHE_LINE = 64 };
+static uint8_t *cache, dirty[MEMORY_SIZE / CACHE_LINE];
+static uint32_t *cached(uint64_t address) { return (uint32_t *)(cache + (address - MEMORY)); }
+static void write_back(uint64_t from, uint64_t to) {
+  for (uint64_t line = (from - MEMORY) / CACHE_LINE; line <= (to - 1 - MEMORY) / CACHE_LINE; line++) {
+    if (!dirty[line]) continue;
+    memcpy((void *)(MEMORY + line * CACHE_LINE), cache + line * CACHE_LINE, CACHE_LINE);
+    dirty[line] = 0;
+  }
+}
+// 刚写好的内容只留在缓存里，内存里换成垃圾
+static void keep_in_cache(uint64_t from, uint64_t length) {
+  const uint64_t line = (from - MEMORY) / CACHE_LINE, lines = (length + CACHE_LINE - 1) / CACHE_LINE;
+  memcpy(cache + line * CACHE_LINE, (void *)(MEMORY + line * CACHE_LINE), lines * CACHE_LINE);
+  memset((void *)(MEMORY + line * CACHE_LINE), 0xDB, lines * CACHE_LINE);
+  memset(dirty + line, 1, lines);
+}
+
 void log_start(void) { log_text[0] = 0; }
 void log_print(const char *format, ...) {
   va_list list;
@@ -60,8 +82,8 @@ void delay_us(uint32_t us) { now += us / 1000; }
 void watchdog_pet(void) { }
 void cpu_state(uint64_t *control, uint64_t *level) { *control = 0; *level = 4; }
 void clean_range(const void *start, size_t length) {
-  (void)start; (void)length;
   if (++h.cleaned == h.fault) longjmp(fault, 1);
+  write_back((uint64_t)start, (uint64_t)start + length);
 }
 bool keys_start(void) { return true; }
 bool keys_read(uint8_t *pressed) {
@@ -98,13 +120,23 @@ static void start(enum choice standard, uint32_t remember, uint32_t payload) {
   memcpy((void *)TREE, tree, tree_size);
   memcpy((void *)RAMDISK, ramdisk, sizeof ramdisk);
   memset(&h, 0, sizeof h);
+  memset(dirty, 0, sizeof dirty);
+  keep_in_cache(KERNEL, CACHE_LINE);
+  keep_in_cache(KERNEL + PAYLOAD, ROOM);
+  keep_in_cache(BOOT_INPUTS_BASE, ROOM);
+  keep_in_cache(TREE, sizeof tree);
 }
 
-static uint64_t run(void) {
+static uint64_t enter(void) {
   const uint64_t saved[31] = {TREE};
   if (setjmp(fault)) return StageRescue(0x96000010, 0, 0);
   if (setjmp(restarted)) return 0;
   return StageMain(saved);
+}
+static uint64_t run(void) {
+  const uint64_t to = enter();
+  write_back(MEMORY, MEMORY + MEMORY_SIZE);   // 剩下的行这时才写回
+  return to;
 }
 
 static bool untouched(void) { return !memcmp((void *)TREE, tree, tree_size) && !memcmp((void *)RAMDISK, ramdisk, sizeof ramdisk); }
@@ -119,7 +151,9 @@ static bool ipados(uint64_t target, uint32_t payload) {
 static void press(int at, int key) { for (int i = 0; i < 5; i++) h.samples[at + i] = key; }
 
 int main(void) {
-  if (mmap((void *)0xA0000000, 0x10000000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) { perror("mmap"); return 1; }
+  const int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+  cache = mmap(NULL, MEMORY_SIZE, PROT_READ | PROT_WRITE, flags, -1, 0);
+  if (cache == MAP_FAILED || mmap((void *)MEMORY, MEMORY_SIZE, PROT_READ | PROT_WRITE, flags | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) { perror("mmap"); return 1; }
   tree_size = make_tree(tree, RAMDISK, RAMDISK_END, 8);
   for (size_t i = 0; i < sizeof ramdisk; i++) ramdisk[i] = (uint8_t)(i * 13);
   enum { SIZE = 0x200008 };     // 不是 16 的倍数，与现在的日用镜像一样
@@ -194,7 +228,7 @@ int main(void) {
   scene = "iPadOS 不能启动时不保存";
   start(CHOICE_ANDROID, 2, SIZE);
   h.stored = CHOICE_ANDROID;
-  *word(TREE) = 0;
+  *cached(TREE) = 0;
   press(5, BUTTON_UP); press(15, BUTTON_POWER);
   CHECK(run() == KERNEL && h.saved == CHOICE_NONE && strstr(log_text, "does not fit"));
 
