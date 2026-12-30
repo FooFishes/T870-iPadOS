@@ -106,9 +106,11 @@ void kick(unsigned client, unsigned signal) { if (interruptWindow.base) interrup
 
 static const char *const rails[2] = {"lmx.lvl", "lcx.lvl"};   // 存储器的电压不能低于逻辑电路，所以先升它
 constexpr uint32_t wantedLevel = 384;                         // 设备树要求的最高档
-// 传感器的两路供电，SLPI 固件里叫 sensor_vddio 和 sensor_vdd。固件的请求表里这两路都没有“打开”，要由应用处理器打开。
-// 设备树只把第一路接到 qcom,ssc；第二路给光线传感器 VEML3235，电压取设备树的初始值，只在 gts7l-dsp-light=1 时打开
-static const struct { const char *name; uint32_t millivolts; } sensorRails[2] = {{"ldoc8", 1800}, {"ldoc10", 3000}};
+// 传感器的供电要由应用处理器打开，SLPI 固件的请求表里没有“打开”。
+// ldoc8：设备树接到 qcom,ssc。ldoa10：光线传感器 VEML3235，三星的 kona-sec-gts7l-grip-r00.dtsi 注明 LIGHT SENSOR VDD，
+// 2.9 V 并且一直开着，平板自带的设备树数值相同；只在 gts7l-dsp-light=1 时打开。
+// ldoc10：固件里的 sensor_vdd，高通参考板的接法。本机的设备树里没有使用者，不知道接着什么，所以只读不写
+static const struct { const char *name; uint32_t millivolts; } sensorRails[] = {{"ldoc8", 1800}, {"ldoa10", 2900}, {"ldoc10", 0}};
 
 static unsigned powerUsers;
 
