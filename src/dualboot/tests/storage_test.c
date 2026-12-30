@@ -18,7 +18,8 @@ static uint8_t disk[BLOCKS][4096];
 static uint32_t now, registers[0x100], doorbell;
 static int commands, writes, hang_at;     // hang_at：第几条命令起不再答复
 static int stop_after = 0;                // 写了停用以后，第几次读使能位才是 0；-1 表示一直不停
-static bool disabled, fatal;              // fatal：到了 hang_at 不是不答复，而是清掉请求位并报告致命错误
+static bool disabled;
+static enum { SILENT, FATAL_ERROR, NO_RESULT } way;   // 到了 hang_at 怎样出错：不答复；结果正常，同时报告致命错误；清掉请求位，却没有写回结果
 
 const struct image *test_image;
 uint32_t milliseconds(void) { return now++; }
@@ -30,9 +31,11 @@ static void put_be32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] 
 
 static void execute(void) {
   uint64_t at;
+  CHECK(storage_unconfirmed());                     // 请求发出以后，确认做完之前
   if (++commands >= hang_at && hang_at) {           // 请求位一直不清
-    if (fatal) { doorbell = 0; registers[UFS_REG_IS / 4] |= 1u << 16; }
-    return;
+    if (way == NO_RESULT) doorbell = 0;
+    if (way != FATAL_ERROR) return;
+    registers[UFS_REG_IS / 4] |= 1u << 16;
   }
   at = (uint64_t)registers[UFS_REG_UTRLBAU / 4] << 32 | registers[UFS_REG_UTRLBA / 4];
   uint8_t *page = (uint8_t *)at, *request = page + UFS_REQUEST_OFFSET, *answer = page + UFS_RESPONSE_OFFSET, *cdb = request + 16;
@@ -103,7 +106,7 @@ static void put_header(void) {
 
 enum scene {
   NORMAL, NO_RECORD, EXTRA_CONTENT, SAVE_HANGS, LOAD_HANGS_1, LOAD_HANGS_2, LOAD_HANGS_3, LOAD_HANGS_4,   // 依次是读容量、分区表头、分区表、记录
-  NEVER_STOPS, SAVE_NEVER_STOPS, STOPS_LATE, FATAL,
+  NEVER_STOPS, SAVE_NEVER_STOPS, STOPS_LATE, FATAL, UNFINISHED, UNFINISHED_NEVER_STOPS, SAVE_UNFINISHED,
   JUST_ENOUGH, TOO_SMALL, WRONG_TYPE, TWICE, TWICE_OUTSIDE, OVERLAP, NO_OS, WRONG_SYSTEM_TYPE, SCENES
 };
 
@@ -130,11 +133,11 @@ static int scene(enum scene n) {
   CHECK(ufs_check_host(&s) == UFS_ADOPT_OK);
   if (n == NO_RECORD) memset(disk[LAST], 0, 4096);
   if (n == EXTRA_CONTENT) disk[LAST][512] = 1;               // 头部对，后面有别的内容
-  const bool late = n == SAVE_HANGS || n == SAVE_NEVER_STOPS;   // 读取正常，保存途中才出问题
+  const bool late = n == SAVE_HANGS || n == SAVE_NEVER_STOPS || n == SAVE_UNFINISHED;   // 读取正常，保存途中才出问题
   if (n >= LOAD_HANGS_1 && n <= LOAD_HANGS_4) hang_at = n - LOAD_HANGS_1 + 1;
-  if (n >= NEVER_STOPS && n <= FATAL && !late) hang_at = 2;
-  stop_after = n == NEVER_STOPS || n == SAVE_NEVER_STOPS ? -1 : n == STOPS_LATE ? 20 : 0;
-  fatal = n == FATAL;
+  if (n >= NEVER_STOPS && n <= SAVE_UNFINISHED && !late) hang_at = 2;
+  stop_after = n == NEVER_STOPS || n == SAVE_NEVER_STOPS || n == UNFINISHED_NEVER_STOPS ? -1 : n == STOPS_LATE ? 20 : 0;
+  way = n == FATAL ? FATAL_ERROR : n >= UNFINISHED && n <= SAVE_UNFINISHED ? NO_RESULT : SILENT;
   memcpy(before, disk, sizeof disk);
   const enum choice stored = storage_load();
   if (n == NORMAL || n == JUST_ENOUGH) {   // 读到，改写，只动这一块，寄存器恢复原样

@@ -21,7 +21,8 @@ static _Alignas(4096) uint8_t data[4 * 4096];
 static struct ufs_window window;   // 只有找到有效记录后才打开，大小一块
 static struct { uint32_t enable, low, high, run; } before;
 static uint64_t blocks, place;
-static bool ready, dead, unconfirmed;
+static bool ready, dead;
+static volatile bool unconfirmed;   // 异常处理也读它，所以要在写寄存器之前真正写进内存
 
 static uint32_t host(unsigned offset) { return read32(UFS_HOST + offset); }
 static void set_host(unsigned offset, uint32_t value) { write32(UFS_HOST + offset, value); }
@@ -99,16 +100,20 @@ static enum ufs_status run(const struct ufs_command *c) {
     const uint64_t page = (uint64_t)command;
     if (dead || !ufs_prepare(command, page, c, 0, (uint64_t)data, &window) || !ufs_guard(command, page, &window)) return UFS_HOST_ERROR;
     set_host(UFS_REG_IS, host(UFS_REG_IS));
+    unconfirmed = true;   // 从这时起，直到确认做完或者确认停下，控制器都可能在写这里的内存。中途出现异常也算
     set_host(UFS_REG_UTRLDBR, 1);
     const uint32_t start = milliseconds();
     while ((host(UFS_REG_UTRLDBR) & 1) && !(host(UFS_REG_IS) & UFS_IS_FATAL) && milliseconds() - start < TIMEOUT_MS) { }
-    // 报告了致命错误时，请求位就算已经清掉，结果和以后的行为也都不可信
-    if ((host(UFS_REG_UTRLDBR) & 1) || (host(UFS_REG_IS) & UFS_IS_FATAL)) {
+    // 怎样才算做完，与日用驱动的 UfsPort.c 相同：请求位清了，没有致命错误，而且结果已经写回（不再是发出时填的初值）。
+    // 缺一样就说不清控制器有没有放开这块内存
+    const bool answered = !(host(UFS_REG_UTRLDBR) & 1) && !(host(UFS_REG_IS) & UFS_IS_FATAL);
+    barrier();
+    status = answered ? ufs_decode(command, &result) : UFS_PENDING;
+    if (status == UFS_PENDING) {
       halt();
       return UFS_PENDING;
     }
-    barrier();
-    status = ufs_decode(command, &result);
+    unconfirmed = false;
     if (status == UFS_BUSY_RETRY) delay_us(10000);
     else if (status != UFS_UNIT_ATTENTION) break;
   }
