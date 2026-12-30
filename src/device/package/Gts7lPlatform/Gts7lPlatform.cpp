@@ -221,6 +221,7 @@ extern "C" void gts7l_watchdog_start (void);  // Watchdog.cpp
 extern "C" void gts7l_dsp_start (void);  // package/Gts7lDsp
 extern "C" void gts7l_pen_start (void);  // package/Gts7lPen
 extern "C" void gts7l_motion_start (void);  // package/Gts7lMotion
+extern "C" void gts7l_audio_start (void);  // package/Gts7lAudio
 
 // 几个驱动各自在系统的 SMMU 里登记一项，同时进行会选中同一个空位
 static bool smmuBusy;
@@ -298,4 +299,5 @@ extern "C" void gts7l_platform_start (void)
   gts7l_dsp_start ();
   gts7l_pen_start ();
   gts7l_motion_start ();
+  gts7l_audio_start ();
 }

@@ -1,0 +1,22 @@
+// 平板内置麦克风的硬件部分：时钟、寄存器、ADSP 会话。声音按段交给 MicSink。
+// 副麦克风的供电（ldoc5）也是 Wi-Fi 天线开关的供电，由 Gts7lPcie 打开；没有 Wi-Fi 时只有主麦克风一定有声音
+#pragma once
+#include <stdint.h>
+
+// 在 ADSP 驱动的线程里调用，每 10 毫秒一次。samples 是交错的双声道 16 位采样，只在调用期间有效
+typedef void (*MicSink)(void *context, const int16_t *samples, uint32_t frames);
+
+// 按启动参数 gts7l-mic 准备硬件，可能需要十几秒，所以要在自己的线程里调用。
+// 各级包括前面所有级别；1 到 7 做完检查后恢复原状，返回 false；8 让系统来控制，成功时返回 true
+//   1 只读：SMMU 登记表
+//   2 启动 ADSP（还需要 gts7l-dsp=5），打开通道，询问它是否就绪
+//   3 请 ADSP 给音频寄存器供电、供时钟，然后撤销
+//   4 读音频寄存器，不写
+//   5 设置引脚、麦克风时钟和解调器，读回，再关闭
+//   6 启动 ADSP 的音频端口，再停止
+//   7 录 10 秒，每秒在日志里记一次音量。不经过 iPadOS
+//   8 交给 iPadOS
+bool mic_prepare(uint32_t level, MicSink sink, void *context);
+
+// 开始或停止录音。立即返回，由单独的线程执行
+void mic_listen(bool on);

@@ -1,0 +1,212 @@
+// SM-T870 的声音设备：把内置麦克风作为一个 IOAudio2Device 交给 iPadOS。
+//
+// 系统自带的声音服务（CoreAudio HAL）在注册表里查找 IOAudio2Device，读它的属性，再映射两块共享内存：
+//   - 引擎状态：走完一圈的帧数和时刻，每圈更新一次。系统据此推算现在录到了哪里
+//   - 环形缓冲区：16 位双声道 48 kHz，一圈 8192 帧
+// 属性的名称取自 CoreAudio 里 HALS_IOA2UCDevice 用到的文字，以及上游 UniXNU 的 NativeIOA2Audio。
+// 设备 UID 决定系统把它当成什么：VirtualAudio 认得 "Digital Mic"（内置麦克风）和 "Speaker"（内置扬声器）。
+//
+// 启动参数
+//   gts7l-audio=1        发布麦克风，内容是 439 Hz 的测试音，不接触硬件（QEMU 测试用）
+//   gts7l-audio-out=1    另外发布一个没有声音的扬声器
+//   gts7l-mic=N          真正的麦克风，N 是走到第几步，见 Microphone.h；8 时发布给系统
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <kern/thread_call.h>
+#include <libkern/OSKextLib.h>
+#include <libkern/c++/OSUnserialize.h>
+#include <pexpert/pexpert.h>
+#include "AudioRing.h"
+#include "Microphone.h"
+#include "OriginalAudioDevice.h"
+
+#define LOG(format, ...) IOLog("Gts7lAudio: " format "\n", ##__VA_ARGS__)
+
+namespace {
+constexpr uint32_t fourcc(const char (&s)[5]) {
+  return uint32_t(uint8_t(s[0])) << 24 | uint32_t(uint8_t(s[1])) << 16 | uint32_t(uint8_t(s[2])) << 8 | uint8_t(s[3]);
+}
+constexpr uint32_t RING_BYTES = AUDIO_RING_FRAMES * AUDIO_CHANNELS * sizeof(int16_t);
+constexpr uint32_t STREAM = 1;
+
+struct Kind {
+  const char *uid, *name, *direction;
+  uint32_t terminal;          // USB 音频规范之外的四字符类型，系统用它区分麦克风和扬声器
+  uint32_t latency, offset;   // 单位是帧
+};
+constexpr Kind microphone = {"Digital Mic", "Tab S7 Microphone", "input", fourcc("micr"), 48, 960},
+  speaker = {"Speaker", "Tab S7 Speaker", "output", fourcc("spkr"), 48, 480};
+}  // namespace
+
+class Gts7lAudioDevice : public IOAudio2Device {
+  OSDeclareDefaultStructors(Gts7lAudioDevice)
+public:
+  static Gts7lAudioDevice *publish(IOService *provider, const Kind &kind, bool live);
+  void feed(const int16_t *source, uint32_t frames) {
+    if (isIOEngineRunning()) audio_ring_write(samples(), audio_feed_place(&position, audio_frames(&clock, mach_absolute_time()), frames), source, frames);
+  }
+  int16_t *samples() const { return static_cast<int16_t *>(ring->getBytesNoCopy()); }
+
+  void free() override {
+    if (timer) { thread_call_cancel_wait(timer); thread_call_free(timer); }
+    OSSafeReleaseNULL(ring);
+    IOAudio2Device::free();
+  }
+  IOReturn startIOEngine() override;
+  IOReturn stopIOEngine() override;
+  IOReturn getIOBufferForStream(uint32_t stream, IOOptionBits *options, IOMemoryDescriptor **memory) override {
+    if (stream != STREAM || !memory) return kIOReturnBadArgument;
+    ring->retain();
+    *memory = ring;
+    if (options) *options = 0;
+    return kIOReturnSuccess;
+  }
+  IOReturn setStreamActive(uint32_t stream, uint32_t active) override {
+    LOG("%s stream %u %s", kind->uid, stream, active ? "active" : "inactive");
+    return kIOReturnSuccess;
+  }
+
+private:
+  bool describe();
+  void stamp();
+  void arm();
+  static void tick(thread_call_param_t self, thread_call_param_t) { static_cast<Gts7lAudioDevice *>(self)->stamp(); }
+
+  const Kind *kind;
+  bool live;                  // 声音来自硬件，而不是测试音
+  IOBufferMemoryDescriptor *ring;
+  thread_call_t timer;
+  struct audio_clock clock;
+  uint64_t wrap;              // 已经报告的圈数
+  struct audio_feed position; // 下一段声音写到哪里
+};
+OSDefineMetaClassAndStructors(Gts7lAudioDevice, IOAudio2Device)
+
+// 属性必须在父类的 start 之前写好，它在最后登记服务，系统随即来读
+bool Gts7lAudioDevice::describe() {
+  constexpr unsigned long long rate = static_cast<unsigned long long>(AUDIO_RATE) << 32;   // 32.32 定点数
+  constexpr unsigned frame = AUDIO_CHANNELS * sizeof(int16_t);
+  char format[512];
+  // format flags 0xc：有符号整数、紧密排列
+  snprintf(format, sizeof(format),
+    "<key>format ID</key><integer size=\"32\">%u</integer><key>format flags</key><integer size=\"32\">12</integer>"
+    "<key>bytes per packet</key><integer size=\"32\">%u</integer><key>frames per packet</key><integer size=\"32\">1</integer>"
+    "<key>bytes per frame</key><integer size=\"32\">%u</integer><key>channels per frame</key><integer size=\"32\">%u</integer>"
+    "<key>bits per channel</key><integer size=\"32\">16</integer>", fourcc("lpcm"), frame, frame, AUDIO_CHANNELS);
+
+  constexpr size_t capacity = 4096;
+  char *text = static_cast<char *>(IOMallocData(capacity));
+  if (!text) return false;
+  int length = snprintf(text, capacity,
+    "<dict><key>device UID</key><string>%s</string><key>device name</key><string>%s</string>"
+    "<key>device manufacturer</key><string>Samsung</string><key>model UID</key><string>%s</string>"
+    "<key>transport type</key><integer size=\"32\">%u</integer><key>clock domain</key><integer size=\"32\">1</integer>"
+    "<key>sample rate</key><integer size=\"64\">%llu</integer><key>io buffer frame size</key><integer size=\"32\">%u</integer>"
+    "<key>allows auto route</key><true/>"
+    "<key>%s latency</key><integer size=\"32\">%u</integer><key>%s safety offset</key><integer size=\"32\">%u</integer>"
+    "<key>%s streams</key><array><dict>"
+    "<key>stream ID</key><integer size=\"32\">%u</integer><key>starting channel</key><integer size=\"32\">1</integer>"
+    "<key>terminal type</key><integer size=\"32\">%u</integer><key>buffer mapping options</key><integer size=\"32\">1</integer>"
+    "<key>current format</key><dict><key>sample rate</key><integer size=\"64\">%llu</integer>%s</dict>"
+    "<key>available formats</key><array><dict><key>min sample rate</key><integer size=\"64\">%llu</integer>"
+    "<key>max sample rate</key><integer size=\"64\">%llu</integer>%s</dict></array>"
+    "</dict></array></dict>",
+    kind->uid, kind->name, kind->uid, fourcc("bltn"), rate, AUDIO_RING_FRAMES, kind->direction, kind->latency, kind->direction, kind->offset,
+    kind->direction, STREAM, kind->terminal, rate, format, rate, rate, format);
+  OSObject *object = length > 0 && static_cast<size_t>(length) < capacity ? OSUnserializeXML(text) : nullptr;
+  IOFreeData(text, capacity);
+  OSDictionary *properties = OSDynamicCast(OSDictionary, object);
+  OSCollectionIterator *keys = properties ? OSCollectionIterator::withCollection(properties) : nullptr;
+  while (auto *key = keys ? OSDynamicCast(OSSymbol, keys->getNextObject()) : nullptr) setProperty(key, properties->getObject(key));
+  const bool done = keys != nullptr;
+  OSSafeReleaseNULL(keys);
+  OSSafeReleaseNULL(object);
+  return done;
+}
+
+Gts7lAudioDevice *Gts7lAudioDevice::publish(IOService *provider, const Kind &kind, bool live) {
+  auto *device = OSTypeAlloc(Gts7lAudioDevice);
+  if (!device || !device->init()) { OSSafeReleaseNULL(device); return nullptr; }
+  device->kind = &kind;
+  device->live = live;
+  device->ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, uint32_t(kIODirectionInOut) | kIOMemoryKernelUserShared, round_page(RING_BYTES), page_size);
+  device->timer = thread_call_allocate(tick, device);
+  if (device->ring && device->timer && device->describe()) {
+    bzero(device->samples(), device->ring->getLength());
+    if (device->attach(provider)) {
+      if (device->start(provider)) return device;
+      device->detach(provider);
+    }
+  }
+  OSSafeReleaseNULL(device);
+  return nullptr;
+}
+
+void Gts7lAudioDevice::arm() { thread_call_enter_delayed(timer, audio_wrap_time(&clock, wrap + 1)); }
+
+// 每走完一圈执行一次
+void Gts7lAudioDevice::stamp() {
+  if (!isIOEngineRunning()) return;
+  auto *status = getIOEngineStatus();
+  wrap = audio_wraps(&clock, mach_absolute_time());
+  status->sampleTime = wrap * AUDIO_RING_FRAMES;
+  status->hostTime = audio_wrap_time(&clock, wrap);
+  if ((wrap & (wrap - 1)) == 0) LOG("%s round %llu, client at %llu", kind->uid, wrap, kind == &microphone ? status->clientInput : status->clientOutput);
+  arm();
+}
+
+IOReturn Gts7lAudioDevice::startIOEngine() {
+  if (isIOEngineRunning()) return kIOReturnSuccess;
+  auto *status = getIOEngineStatus();
+  if (!status) return kIOReturnNotReady;
+  clock_interval_to_absolutetime_interval(1, kSecondScale, &clock.ticks);
+  clock.start = mach_absolute_time();
+  wrap = 0;
+  position = {};
+  status->sampleTime = 0;
+  status->hostTime = clock.start;
+  status->seed++;
+  IOReturn result = IOAudio2Device::startIOEngine();
+  LOG("%s started (%x), %llu ticks per second", kind->uid, result, clock.ticks);
+  if (result != kIOReturnSuccess) return result;
+  arm();
+  if (live) { bzero(samples(), ring->getLength()); mic_listen(true); }
+  return result;
+}
+
+IOReturn Gts7lAudioDevice::stopIOEngine() {
+  if (live) mic_listen(false);
+  thread_call_cancel(timer);
+  LOG("%s stopped after %llu frames, %u jumps", kind->uid, audio_frames(&clock, mach_absolute_time()), position.jumps);
+  return IOAudio2Device::stopIOEngine();
+}
+
+namespace {
+Gts7lAudioDevice *input;
+void deliver(void *, const int16_t *samples, uint32_t frames) { if (input) input->feed(samples, frames); }
+
+void run(void *, wait_result_t) {
+  uint32_t tone = 0, output = 0, level = 0;
+  PE_parse_boot_argn("gts7l-audio", &tone, sizeof(tone));
+  PE_parse_boot_argn("gts7l-audio-out", &output, sizeof(output));
+  PE_parse_boot_argn("gts7l-mic", &level, sizeof(level));
+  const bool live = mic_prepare(level, deliver, nullptr);
+  if (!live && !tone) return;
+  OSReturn status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOAudio2Family");
+  if (status != kOSReturnSuccess) { LOG("IOAudio2Family unavailable (%x)", status); return; }
+  IOService *platform = IOService::getPlatform();
+  input = Gts7lAudioDevice::publish(platform, microphone, live);
+  if (input && !live) audio_fill_tone(input->samples(), 8000);
+  LOG("microphone %s%s", input ? "published" : "FAILED", live ? "" : ", test tone");
+  if (output) LOG("silent speaker %s", Gts7lAudioDevice::publish(platform, speaker, false) ? "published" : "FAILED");
+}
+}  // namespace
+
+// 由 Gts7lPlatform 在 bsd_init 里调用
+extern "C" void gts7l_audio_start(void) {
+  thread_t thread;
+  if (kernel_thread_start(run, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
