@@ -11,6 +11,7 @@
 //       t秒               只截图
 //       t秒:横.纵          点一下
 //       t秒:横.纵.横.纵[.毫秒]   从一处划到另一处，默认 200 毫秒
+//       t秒:u、t秒:m、t秒:=   从底部上滑（解锁、回主屏幕）；打开控制中心；再做一次上一个手指动作
 //       t秒:p横.纵.横.纵[.毫秒]  用手写笔画一笔（Gts7lPen）
 //       t秒:p横.纵          手写笔悬停在这里，按一下侧键
 //       t秒:n1、t秒:n0      手写笔靠近并停住、离开；靠近时手指不起作用
@@ -301,6 +302,7 @@ class Script {
   char text[640] = {};
   const char *at = text;
   uint32_t due = 0, shotDue = 0, shots = 0;
+  uint32_t last[5] = {}, lastCount = 0;                    // 上一次手指的动作，“=” 再做一次
   bool number(uint32_t *value) {
     if (*at < '0' || *at > '9') return false;
     for (*value = 0; *at >= '0' && *at <= '9' && *value < 100000; at++) *value = *value * 10 + static_cast<uint32_t>(*at - '0');
@@ -339,11 +341,21 @@ public:
       else gts7l_pen_hover(key != 0);
       key = 0;
     }
+    // 启动参数一共只有 1023 字节，常用的几个动作写成一个字母：u 从底部上滑（解锁、回主屏幕），m 打开控制中心，= 与上一次相同
+    static const uint32_t up[] = {800, 2552, 800, 900}, menu[] = {1500, 5, 1500, 1300, 600};
+    const char brief = *at == ':' ? at[1] : 0;
+    if (brief == 'u' || brief == 'm' || brief == '=') {
+      at += 2;
+      const uint32_t *from = brief == 'u' ? up : brief == 'm' ? menu : last;
+      count = brief == 'u' ? 4 : brief == 'm' ? 5 : lastCount;
+      for (uint32_t i = 0; i < count; i++) v[i] = from[i];
+    }
     const bool drawing = *at == ':' && at[1] == 'p';
     if (drawing) at++;
     if (drawing || *at == ':') do at++; while (count < 5 && number(&v[count]) && ++count && *at == '.');
     LOG("script at %u s, screenshot %u: key %u, %u numbers %u %u %u %u", now, shots + 1, key, count, v[0], v[1], v[2], v[3]);
     if (key) { press(BUTTONS_SCRIPT, static_cast<uint8_t>(key)); IOSleep(hold < 20000 ? hold : 20000); press(BUTTONS_SCRIPT, 0); }
+    if (count && !drawing) { lastCount = count; for (uint32_t i = 0; i < 5; i++) last[i] = v[i]; }
     const bool inside = v[0] < TOUCH_WIDTH && v[2] < TOUCH_WIDTH && v[1] < TOUCH_HEIGHT && v[3] < TOUCH_HEIGHT;
     if (drawing && count >= 4 && inside) { gts7l_pen_stroke(v[0], v[1], v[2], v[3], count == 5 ? v[4] : 400); count = 0; }
     if (drawing && count == 2 && inside) { gts7l_pen_button(v[0], v[1]); count = 0; }
