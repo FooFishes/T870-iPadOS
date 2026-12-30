@@ -33,6 +33,7 @@ public:
   static Gts7lMotionService *publish(IOService *provider, const Kind &kind);
   IOReturn setSystemProperties(OSDictionary *properties) override;
   uint32_t wanted() const { return __atomic_load_n(&interval, __ATOMIC_RELAXED); }
+  uint64_t since() const { return __atomic_load_n(&started, __ATOMIC_RELAXED); }
   void send(const uint8_t *bytes, size_t size);
   OSString *getProduct() override { return product; }
   OSArray *getDeviceUsagePairs() override { return usages; }
@@ -44,6 +45,7 @@ private:
   OSArray *usages;
   uint64_t sent;
   uint32_t interval;   // 系统要求的间隔，微秒
+  uint64_t started;    // 间隔从 0 变成别的值的时间
 };
 OSDefineMetaClassAndStructors(Gts7lMotionService, IOHIDEventService)
 
@@ -76,6 +78,7 @@ Gts7lMotionService *Gts7lMotionService::publish(IOService *provider, const Kind 
 IOReturn Gts7lMotionService::setSystemProperties(OSDictionary *properties) {
   auto *number = properties ? OSDynamicCast(OSNumber, properties->getObject("ReportInterval")) : nullptr;
   if (number && number->unsigned32BitValue() != wanted()) {
+    if (!wanted()) __atomic_store_n(&started, mach_absolute_time(), __ATOMIC_RELAXED);
     __atomic_store_n(&interval, number->unsigned32BitValue(), __ATOMIC_RELAXED);
     setProperty("ReportInterval", number);
     LOG("%s: interval %u us", kind->name, wanted());
@@ -146,8 +149,9 @@ void deliver(enum motion_kind kind, const int32_t fixed[3], uint64_t time) {
     const uint64_t now = milliseconds(time);
     const enum motion_facing changed = motion_detect(&detector, fixed, now);
     if (changed) LOG("%s", name(changed));
-    // 系统可能在方向确定之后才开始听，所以每两秒重复一次
-    if (changed || (detector.facing && now - facingSent >= 2000)) {
+    // 系统可能在方向确定之后才开始听，所以要重复：开始听的十秒里每两秒一次，以后为了晚来的程序每十秒一次。没有程序在听（例如熄屏）时不发
+    const uint64_t pause = now - milliseconds(facing->since()) < 10000 ? 2000 : 10000;
+    if (changed || (detector.facing && facing->wanted() && now - facingSent >= pause)) {
       facingSent = now;
       facing->send(bytes, motion_encode_facing(detector.facing, time, bytes));
     }
