@@ -7,7 +7,7 @@
 //   gts7l-swap=1            启用。要同时有 kern.swap_all_apps=1 和 vm_compressor=4，内核才会使用交换文件
 //   gts7l-swap-test=<MiB>   只用于测试：从空闲内存里拿走这么多，两分钟以后还回去，等于换成一台内存更小的平板。
 //                           iPadOS 只换出应用的内存（kern.swap_all_apps），驱动自己占的内存从来不换出，
-//                           所以这期间要打开几个应用。每 10 秒写出换出、换入了多少页；一直是 0 就是没有用到交换文件
+//                           所以这期间要打开几个应用。每 10 秒写出从测试开始起换出、换入了多少页；一直是 0 就是没有用到交换文件
 //   gts7l-swap-test-at=<秒> 开机多久以后开始测试，默认 90
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
@@ -37,11 +37,19 @@ static bool HaveSwapFolder ()
 
 static void ReportSwap (unsigned taken)
 {
+  static uint64_t         outBefore, inBefore;
+  static bool             counting;
   vm_statistics64_data_t  now = {};
   mach_msg_type_number_t  size = HOST_VM_INFO64_COUNT;
   if (vm_stats (&now, &size) != KERN_SUCCESS) { IOLog ("Gts7lPlatform: swap test: the counters cannot be read\n"); return; }
-  IOLog ("Gts7lPlatform: swap test: %u MiB taken, %u free; %llu pages swapped out and %llu in since the start; %u pages and %u segments may be swapped out\n",
-         taken, static_cast<unsigned> (ptoa_64 (vm_page_free_count) >> 20), now.swapouts, now.swapins, vm_page_donate_count, c_late_swapout_count);
+  if (!counting) {
+    counting = true;
+    outBefore = now.swapouts;
+    inBefore = now.swapins;
+    IOLog ("Gts7lPlatform: swap test: begins, %llu pages were swapped out and %llu in before\n", outBefore, inBefore);
+  }
+  IOLog ("Gts7lPlatform: swap test: %u MiB taken, %u free; %llu pages swapped out and %llu in since the test began; %u pages and %u segments may be swapped out\n",
+         taken, static_cast<unsigned> (ptoa_64 (vm_page_free_count) >> 20), now.swapouts - outBefore, now.swapins - inBefore, vm_page_donate_count, c_late_swapout_count);
 }
 
 static void TestSwap (void *, wait_result_t)
