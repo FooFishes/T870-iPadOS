@@ -34,16 +34,20 @@ cat > "$work/bin/discard" <<'W'
 #!/bin/bash
 echo discard >> "$PAD_ROOT/calls"
 [ -z "${DISCARD_FAILS:-}" ] || exit 95
-size=$(stat -c %s "$1")
-: > "$1"; truncate -s "$size" "$1"
+size=$(/usr/bin/stat -c %s "$1") keep=${3:-0}
+[ "${2:-$((size / 4096))}" = $((size / 4096)) ] || exit 22
+truncate -s $((keep * 4096)) "$1"; truncate -s "$size" "$1"
 # 有的内容没有丢弃干净，在原来的抽查范围之外
 [ -z "${DISCARD_LEAVES:-}" ] || printf old | dd of="$1" bs=4096 seek="$DISCARD_LEAVES" conv=notrunc status=none
+# 闪存报告成功，读到的却还是原来的内容
+[ -z "${DISCARD_IGNORED:-}" ] || dd if="$FAKE/../old/block/${1##*/}" of="$1" bs=4096 skip="$keep" seek="$keep" conv=notrunc status=none
 W
 printf '#!/bin/bash\necho "${*: -1}"\n' > "$work/bin/cygpath"
 printf '#!/bin/bash\necho "不应当连接远程电脑" >&2; exit 9\n' > "$work/bin/ssh"
 cat > "$work/bin/adb" <<'W'
 #!/bin/bash
-local_paths() { sed -e "s#/tmp/#$PAD_ROOT/tmp/#g" -e "s#/tmp #$PAD_ROOT/tmp #g" -e "s#/dev/block/#$PAD_ROOT/dev/block/#g" -e "s#/sys/class/block#$PAD_ROOT/sys#g" -e "s#/proc/mounts#$PAD_ROOT/mounts#g" -e "s#/proc/sys/vm/drop_caches#$PAD_ROOT/drop#g"; }
+set -o pipefail   # adb shell 返回平板上最后一个命令的结果
+local_paths() { sed -e "s#/tmp/#$PAD_ROOT/tmp/#g" -e "s#/tmp #$PAD_ROOT/tmp #g" -e "s#/dev/block/#$PAD_ROOT/dev/block/#g" -e "s#/sys/class/block#$PAD_ROOT/sys#g" -e "s#/proc/mounts#$PAD_ROOT/mounts#g" -e "s#/proc/self/mountinfo#$PAD_ROOT/mountinfo#g" -e "s#/proc/sys/vm/drop_caches#$PAD_ROOT/drop#g"; }
 case $1 in
   devices) printf 'List of devices attached\nfake\trecovery\n' ;;
   push)
@@ -59,16 +63,24 @@ W
 chmod +x "$work"/bin/*
 export PATH=$work/bin:$PATH
 
-fresh() { # 平板上的分区里都是旧内容，比需要的大一些
+fresh() { # 平板上的分区里都是旧内容，系统分区比需要的大一些
   rm -rf "$PAD_ROOT"; mkdir -p "$PAD_ROOT"/{tmp,bin,sys,dev/block/by-name}
   local n=36 name blocks
   while read -r name blocks; do
     yes "old data of $name" | head -c $((blocks * 4096)) > "$PAD_ROOT/dev/block/sda$n" || true
     ln -s "../sda$n" "$PAD_ROOT/dev/block/by-name/$name"
-    mkdir "$PAD_ROOT/sys/sda$n"; echo $((blocks * 8)) > "$PAD_ROOT/sys/sda$n/size"; echo "PARTNAME=$name" > "$PAD_ROOT/sys/sda$n/uevent"
+    mkdir -p "$PAD_ROOT/sys/sda$n/holders"; echo $((blocks * 8)) > "$PAD_ROOT/sys/sda$n/size"; echo "PARTNAME=$name" > "$PAD_ROOT/sys/sda$n/uevent"
+    echo "259:$n" | tee "$PAD_ROOT/sys/sda$n/dev" > "$PAD_ROOT/sda$n.number"
     n=$((n + 1))
-  done <<< $'ipados-os 300\nipados-systemos 288\nipados-hashes 80\nipados-data 6100'
+  done <<< $'ipados-os 300\nipados-systemos 288\nipados-hashes 80\nipados-data 6000'
   echo "tmpfs /tmp tmpfs rw 0 0" > "$PAD_ROOT/mounts"
+  echo "20 1 0:18 / /tmp rw shared:2 - tmpfs tmpfs rw" > "$PAD_ROOT/mountinfo"
+  # 设备文件的设备号，平板上由 stat 输出十六进制
+  cat > "$PAD_ROOT/bin/stat" <<'W'
+#!/bin/bash
+IFS=: read -r major minor < "$PAD_ROOT/${3##*/}.number" && printf '0x%x 0x%x\n' "$major" "$minor"
+W
+  chmod +x "$PAD_ROOT/bin/stat"
   rm -rf "$work/old"; cp -r "$PAD_ROOT/dev" "$work/old"
 }
 run() { status=0; (cd / && bash "$work/repo/src/partition/write-system.sh" "$@") > "$work/out" 2>&1 < /dev/null || status=$?; }
@@ -118,9 +130,32 @@ expect "不认识的参数" bad
 expect "不认识的参数不写入" same 36 37 38 39
 
 # 任何一个目标或来源不对，整批都不写
-fresh; echo "/dev/block/sda39 /mnt f2fs rw 0 0" >> "$PAD_ROOT/mounts"; sed -i "s#^/dev/block/#$PAD_ROOT/dev/block/#" "$PAD_ROOT/mounts"; run --reset-data
-expect "数据分区挂载着" bad
-expect "数据分区挂载着时系统分区也不写" same 36 37 38 39
+refused() { # 说明，后面是写入的参数
+  local what=$1; shift
+  run "$@"
+  expect "$what：停下" bad
+  expect "$what：没有写入" same 36 37 38 39
+}
+mount_at() { # $1 来源 $2 设备号。两种挂载表都写
+  echo "$1 /mnt f2fs rw 0 0" | sed "s#^/dev/block/#$PAD_ROOT/dev/block/#" >> "$PAD_ROOT/mounts"
+  echo "30 1 $2 / /mnt rw - f2fs $1 rw" >> "$PAD_ROOT/mountinfo"
+}
+fresh; mount_at /dev/block/sda39 259:39; refused "数据分区挂载着" --reset-data
+fresh; mount_at /dev/block/by-name/ipados-data 259:39; refused "以 by-name 链接挂载着" --reset-data
+fresh; mount_at /dev/root 259:37; refused "以认不出的名字挂载着"
+fresh; rm "$PAD_ROOT/mounts" "$PAD_ROOT/mountinfo"; refused "读不出挂载表" --reset-data
+fresh; : > "$PAD_ROOT/mounts"; : > "$PAD_ROOT/mountinfo"; refused "挂载表是空的"
+fresh; mkdir "$PAD_ROOT/sys/sda36/holders/dm-0"; refused "有映射设备占着"
+fresh; rmdir "$PAD_ROOT/sys/sda36/holders"; refused "读不出映射设备"
+fresh; echo 259:35 > "$PAD_ROOT/sda39.number"; refused "设备文件指向别的设备" --reset-data
+fresh; ln -sfn ../sda35 "$PAD_ROOT/dev/block/by-name/ipados-data"; refused "名称指向别的分区" --reset-data
+for blocks in 5999 6001 6100; do
+  fresh; echo $((blocks * 8)) > "$PAD_ROOT/sys/sda39/size"; refused "数据分区是 $blocks 块，镜像是 6000 块" --reset-data
+done
+# 写第一个分区的时候，有人挂载了第二个
+fresh; printf '#!/bin/bash\nfor a in "$@"; do [ "$a" != seek=256 ] || echo "30 1 259:37 / /mnt rw - apfs x rw" >> "$PAD_ROOT/mountinfo"; done\nexec /usr/bin/dd "$@"\n' > "$PAD_ROOT/bin/dd"; chmod +x "$PAD_ROOT/bin/dd"; run
+expect "中途挂载了后面的分区：停下" bad
+expect "中途挂载了后面的分区：不写它" same 37 38 39
 fresh; echo $((72 * 8)) > "$PAD_ROOT/sys/sda38/size"; run   # 校验数据 8 块，后面要留 65 块
 expect "分区太小" bad
 expect "分区太小时不写入" same 36 37 38 39
@@ -148,7 +183,20 @@ expect "数据卷传输出错" bad
 expect "数据卷传输出错时不清空" same 39
 fresh; DISCARD_FAILS=1 run ipados-data
 expect "丢弃失败" bad
-expect "丢弃失败时不写入" same 39
+expect "丢弃失败的数据分区不能使用" unfinished 39
+run --check
+expect "下次运行时说明上次没有写完" says "注意：ipados-data 上次没有写完"
+expect "说明没有写完时仍然可以检查" ok
+run ipados-data
+expect "再运行一次后写完" written 39
+expect "写完后不再提醒" bash -c '! grep -q 注意 "$1"' - "$work/out"
+fresh; DISCARD_IGNORED=1 run ipados-data
+expect "丢弃后读到的还是原来的内容" bad
+expect "丢弃后读到原来的内容时，数据分区不能使用" unfinished 39
+# 在丢弃之后、写入之前断开：平板上的脚本不再往下执行
+fresh; printf '#!/bin/bash\nfor a in "$@"; do [ "$a" != if=data.bin ] || kill -9 $PPID; done\nexec /usr/bin/dd "$@"\n' > "$PAD_ROOT/bin/dd"; chmod +x "$PAD_ROOT/bin/dd"; DISCARD_IGNORED=1 run ipados-data
+expect "丢弃后断开" bad
+expect "丢弃后断开的数据分区不能使用" unfinished 39
 fresh; DISCARD_LEAVES=5000 run ipados-data
 expect "没有清空干净，位置不在写入的范围里" bad
 expect "没有清空干净的数据分区不能使用" unfinished 39
@@ -166,5 +214,15 @@ expect "重新运行后内容完整" written 36
 fresh; printf '#!/bin/bash\n/usr/bin/dd "$@"; r=$?; for a in "$@"; do [ "$a" != seek=128 ] || printf z | /usr/bin/dd of="$PAD_ROOT/dev/block/sda36" bs=4096 seek=200 conv=notrunc status=none; done; exit $r\n' > "$PAD_ROOT/bin/dd"; chmod +x "$PAD_ROOT/bin/dd"; run ipados-os
 expect "读回不一致" bad
 expect "读回不一致的系统分区不能使用" unfinished 36
+# 真的 discard.c。普通文件不是块设备，应当拒绝，内容不变；参数不对时在打开设备之前就拒绝
+clang -nostdlib -static -ffreestanding -fuse-ld=lld -O2 -Wall -Wextra -Werror "$src/partition/discard.c" -o "$work/real-discard"
+yes old | head -c 40960 > "$work/plain" || true; cp "$work/plain" "$work/plain.keep"
+code() { status=0; "$work/real-discard" "$@" > "$work/out" 2>&1 || status=$?; [ $status = "$wanted" ] && cmp -s "$work/plain" "$work/plain.keep"; }
+wanted=25; expect "discard：不是块设备" code "$work/plain" 10 1
+wanted=2; expect "discard：没有这个文件" code "$work/none" 10 1
+wanted=22
+expect "discard：参数太少" code "$work/plain" 10
+expect "discard：全部保留" code "$work/plain" 10 10
+expect "discard：不是数字" code "$work/plain" 1x 1
 echo "write-system.sh：$total 项，$failed 项失败"
 [ "$failed" = 0 ]
