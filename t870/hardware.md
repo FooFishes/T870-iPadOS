@@ -52,10 +52,12 @@
 | 引脚 | GPIO 16 CTS，17 RTS，18 TX，19 RX，功能名 `qup6` |
 | 蓝牙开关 | GPIO 76（`bt-reset`），拉低为关 |
 | 供电指示 | GPIO 124（`bt-sw-ctrl`） |
-| Wi‑Fi 开关 | GPIO 20（`wl-reset`），供电和蓝牙共用 |
+| 供电 | 和 Wi‑Fi 共用：SMPA6、SMPA5、SMPC8、SMPA4。蓝牙节点里写的 Wi‑Fi 开关 GPIO 20 不对，本机是 GPIO 90 |
 | 固件 | `htbtfw20.tlv`、`htnv20.bin` |
 
-iPadOS 的 `bluetoothd` 依次尝试 `/dev/cu.bluetooth` 和 `/dev/uart.bluetooth`，速率和封装方式取自设备树节点 `bluetooth` 的 `transport-speed`、`transport-encoding`。
+芯片回答的版本：产品 `0x10`，芯片 `0x400a0200`；装好固件后是 HCI 11（蓝牙 5.2）。
+
+iPadOS 的 `bluetoothd` 经内核控制接口 `com.apple.uart.sk.bluetooth` 收发 H4 数据，速率和封装方式取自设备树节点 `bluetooth` 的 `transport-speed`、`transport-encoding`，地址取自同一节点的 `local-mac-address`。
 
 ## 内存
 

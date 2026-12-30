@@ -36,12 +36,12 @@ archives = [
   "build-gts7l-pcie.py",
   "build-gts7l-gpu.py",
   "build-gts7l-wifi.py",
+  "build-gts7l-bluetooth.py",
   "build-gts7l-display.py",
 ]
 
 [kernel.prelink]
-# 数组会整体替换继承值：最后一项是本机加的，其余与上游 profiles/os/ipados-17.7.11-21H461 相同。
-# 没有它就没有 IONetworkStack，configd 永远不宣布网络接口已就绪，“关于本机”一直等下去
+# 与上游 profiles/os/ipados-17.7.11-21H461 相同。网络用的 IONetworkStack 等几个类由 package/Gts7lWifi 提供
 roots = [
   "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
   "com.apple.driver.AppleARMPlatform",
@@ -93,12 +93,18 @@ kernel_args = ["serial=3", "debug=0x10014e", "ramoops=0x9fa40000", "armcpu-spi-i
 # 数组会整体替换继承值：前四项与上游 profiles/os/ipados-17.7.11-21H461 相同。
 # 第五项是 CoreImage 的 CIGLIsUsable，改为返回 0。没有 Metal 时 CoreImage 以为可以用 OpenGL，一用就崩溃；
 # iconservicesagent 因此反复崩溃，“设置”要等两分钟。改后 CIContext 按正常流程返回空。有了 Metal 之后不再走到这里
+# 第六项是 bluetoothd 里运行 BlueTool 的函数，改为直接返回成功。BlueTool 给 Apple 用的博通芯片写固件，在本机认不出芯片，
+# 等到超时；本机的芯片由 package/Gts7lBluetooth 启动。第七项使它用普通的套接字读写数据，不走 Skywalk 通道。
+# 第八项把芯片标为不支持多个广播实例（那是博通专用的命令），系统改用自带的单实例模式，只发标准命令
 text_fixups = [
   "dyld_shared_cache_arm64.15,421e8bc,28ad1bb0008544f9,c0035fd6008544f9",
   "dyld_shared_cache_arm64.13,1b05bec,44008052,24008052",
   "dyld_shared_cache_arm64.13,1b05b08,44008052,24008052",
   "BTAudioHALPlugin,38bec,ffc300d1f44f01a9,000080d2c0035fd6",
   "dyld_shared_cache_arm64.07,2d00df8,fd7bbfa9fd030091,00008052c0035fd6",
+  "bluetoothd,2ef860,ff8304d1e9230c6d,000080d2c0035fd6",
+  "bluetoothd,ddd20,a005003408098052,1f2003d508098052",
+  "bluetoothd,2d4720,2800805268820239,0800805268820239",
 ]
 
 [payload.adt]
@@ -116,6 +122,8 @@ gts7l-root-policy = "697061646f732d6f7300000000000000000000000000000004769d262ca
 # Wi-Fi 地址，占位值。驱动目前每次开机用随机地址，接入系统时再统一。
 # 缺少时 MobileGestalt 每次查询都要等 5 秒网卡，开机时查 20 多次，“设置”等应用启动时也要查
 mac-address-wifi0 = "020000000001"
+# 蓝牙地址，占位值，与 package/Gts7lBluetooth 写进芯片的相同
+mac-address-bluetooth0 = "020000000002"
 
 # 屏幕缩放倍数。缺少时 SpringBoard 得到 0，一启动就退出
 [adt.chosen.u32]

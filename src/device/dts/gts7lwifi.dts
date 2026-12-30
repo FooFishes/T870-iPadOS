@@ -23,6 +23,15 @@
         compatible = "qcom,qca6390";
         unixnu,adt-name = "wlan";
     };
+
+    // 蓝牙服务从这里得知怎样和芯片通信：encoding 1 是 H4，另一端是 package/Gts7lBluetooth
+    bluetooth {
+        device_type = "bluetooth";
+        compatible = "qcom,qca6390-bt";
+        unixnu,adt-name = "bluetooth";
+        transport-encoding = <1>;
+        transport-speed = <3200000>;
+    };
 };
 
 &ufs {

@@ -214,6 +214,7 @@ extern "C" void gts7l_power_start (void);  // package/Gts7lPower
 extern "C" void gts7l_pcie_start (void);  // package/Gts7lPcie
 extern "C" void gts7l_network_start (void);  // package/Gts7lWifi
 extern "C" void gts7l_wifi_start (void);
+extern "C" void gts7l_bluetooth_start (void);  // package/Gts7lBluetooth
 
 // 几个驱动各自在系统的 SMMU 里登记一项，同时进行会选中同一个空位
 static bool smmuBusy;
@@ -282,4 +283,5 @@ extern "C" void gts7l_platform_start (void)
   gts7l_pcie_start ();
   gts7l_network_start ();
   gts7l_wifi_start ();
+  gts7l_bluetooth_start ();
 }

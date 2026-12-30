@@ -1,0 +1,310 @@
+// SM-T870 的蓝牙：启动 QCA6390，再通过内核控制接口 com.apple.uart.sk.bluetooth 交给系统自己的蓝牙服务。
+// 系统在 iPad 上用同名接口的 Skywalk 通道，这里用普通的套接字读写，见 board.toml 里 bluetoothd 的三处改动。
+//
+// 启动参数 gts7l-bluetooth：0 或没有，不接触硬件；1，只启动芯片；2，另外提供接口。
+// 配对、密钥和各种用途都由系统处理，这里只搬运数据。系统为博通芯片准备的专用命令由 BluetoothProtocol.c 回答。
+// 日志里只有命令和事件的编号，以及博通专用命令和被拒绝命令的前几个字节，没有别的设备的地址和名称
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IORegistryEntry.h>
+#include <pexpert/pexpert.h>
+extern "C" {
+#include <sys/kern_control.h>
+#include <sys/kpi_mbuf.h>
+#include <sys/proc.h>
+#include <sys/systm.h>
+#include <sys/termios.h>
+}
+#include "../Gts7lPcie/PcieDevice.h"
+#include "BluetoothProtocol.h"
+#include "SerialPort.h"
+
+#define LOG(format, ...) IOLog("Gts7lBluetooth: " format "\n", ##__VA_ARGS__)
+
+extern "C" uint8_t gts7l_bluetooth_patch_start[], gts7l_bluetooth_patch_end[], gts7l_bluetooth_settings_start[], gts7l_bluetooth_settings_end[];
+
+namespace {
+SerialPort port;
+uint32_t mode;
+constexpr uint8_t address[6] = {2, 0, 0, 0, 0, 2};                // 占位值，与 board.toml 的 mac-address-bluetooth0 相同
+constexpr uint64_t enablePin = 0xf500000 + 76 * 0x1000;
+
+// ---- 启动芯片 ----
+
+struct bt_framer incoming, outgoing;
+uint8_t received[SerialPort::batch];
+unsigned receivedLength, receivedAt;
+
+// 日志只记录前一部分
+unsigned traced;
+uint8_t lastCommand[9];  // 最近一条命令的开头，芯片拒绝它时用来记录参数
+
+// 参数超过 5 字节的命令可能含有设备地址，不记录
+void traceRefusal(uint8_t low, uint8_t high, uint8_t status) {
+  if (!status || lastCommand[1] != low || lastCommand[2] != high || lastCommand[3] > 5) return;
+  LOG("refused %02x%02x: %02x %02x %02x %02x %02x", high, low, lastCommand[4], lastCommand[5], lastCommand[6], lastCommand[7], lastCommand[8]);
+}
+
+void trace(const char *direction, const uint8_t *packet, uint32_t length) {
+  if (traced >= 1200) return;
+  if (packet[0] == BT_COMMAND) {
+    const uint16_t opcode = static_cast<uint16_t>(packet[1] | packet[2] << 8);
+    traced++;
+    for (uint32_t i = 0; i < sizeof(lastCommand); i++) lastCommand[i] = i < length ? packet[i] : 0;
+    // 厂商命令的内容用来弄清系统的要求；写地址的命令（fc01）除外
+    if (opcode >> 10 == 0x3f && opcode != 0xfc01) LOG("%s command %04x, %u bytes: %02x %02x %02x %02x %02x %02x", direction, opcode, packet[3], length > 4 ? packet[4] : 0,
+                                length > 5 ? packet[5] : 0, length > 6 ? packet[6] : 0, length > 7 ? packet[7] : 0, length > 8 ? packet[8] : 0, length > 9 ? packet[9] : 0);
+    else LOG("%s command %04x, %u bytes", direction, opcode, packet[3]);
+  } else if (packet[0] == BT_EVENT) {
+    traced++;
+    if (packet[1] == BT_COMPLETE && length > 6) {
+      LOG("%s complete %02x%02x status %02x, %u bytes", direction, packet[5], packet[4], packet[6], length - 7);
+      traceRefusal(packet[4], packet[5], packet[6]);
+    } else if (packet[1] == BT_STATUS && length > 6) {
+      LOG("%s status %02x%02x: %02x", direction, packet[6], packet[5], packet[3]);
+      traceRefusal(packet[5], packet[6], packet[3]);
+    } else LOG("%s event %02x, %u bytes", direction, packet[1], packet[2]);
+  }
+}
+
+// 从芯片取下一个完整的包，内容在 incoming.packet 里
+uint32_t nextPacket() {
+  for (;;) {
+    while (receivedAt < receivedLength) {
+      const uint32_t length = bt_frame(&incoming, received[receivedAt++]);
+      if (length) return length;
+    }
+    receivedAt = 0;
+    if (!(receivedLength = port.receive(received))) return 0;
+  }
+}
+
+template <typename Test> bool waitPacket(unsigned milliseconds, Test wanted) {
+  uint64_t deadline;
+  clock_interval_to_deadline(milliseconds, kMillisecondScale, &deadline);
+  do {
+    while (const uint32_t length = nextPacket()) {
+      if (wanted(incoming.packet, length)) return true;
+      trace("unexpected:", incoming.packet, length);
+    }
+    IOSleep(1);
+  } while (mach_absolute_time() < deadline);
+  return false;
+}
+
+// 丢掉已经收到的内容。上电和改变速率的时候，线上会有杂讯
+void discard(unsigned milliseconds) {
+  waitPacket(milliseconds, [](const uint8_t *, uint32_t) { return false; });
+  incoming.have = 0;
+}
+
+bool sendCommand(uint16_t opcode, const void *parameters, uint8_t length) {
+  uint8_t bytes[BT_COMMAND_BYTES];
+  return port.send(bytes, bt_command(bytes, opcode, parameters, length));
+}
+
+bool ask(uint16_t opcode, const char *name, const void *parameters = nullptr, uint8_t count = 0) {
+  uint8_t status = 0xff;
+  const bool ok = sendCommand(opcode, parameters, count) && waitPacket(2000, [&](const uint8_t *event, uint32_t length) { return bt_answers(event, length, opcode, &status); });
+  if (!ok || status) LOG("%s: %s, status %02x", name, ok ? "refused" : "no answer", status);
+  return ok && !status;
+}
+
+bool power() {
+  Registers pin;
+  if (!pin.adopt(mapPhysical(enablePin, 0x1000, 0))) return false;
+  pin.write(4, 0); pin.write(0, 1u << 9 | 1);                     // 输出，低电平
+  IOSleep(100);
+  pin.write(4, 2);
+  LOG("enable pin %08x level %x", pin.read(0), pin.read(4));
+  pin.release();
+  IOSleep(150);                                                    // 芯片内部的程序启动
+  return true;
+}
+
+bool download(const char *name, const uint8_t *file, size_t length, bool silent) {
+  uint8_t parameters[QCA_SEGMENT + 2], result = 0xff;
+  for (size_t at = 0; const uint8_t bytes = qca_segment(file, length, at, parameters); at += bytes) {
+    if (!sendCommand(QCA_PATCH, parameters, static_cast<uint8_t>(bytes + 2))) { LOG("%s: stopped at %zu", name, at); return false; }
+    if (silent && at + bytes < length) continue;
+    const bool ok = waitPacket(3000, [&](const uint8_t *event, uint32_t size) { return qca_answers(event, size, QCA_SEND, &result); });
+    if (!ok || result) { LOG("%s: segment at %zu: %s, result %02x", name, at, ok ? "refused" : "no answer", result); return false; }
+  }
+  LOG("%s: %zu bytes", name, length);
+  return true;
+}
+
+bool startChip() {
+  const size_t patchLength = static_cast<size_t>(gts7l_bluetooth_patch_end - gts7l_bluetooth_patch_start),
+               settingsLength = static_cast<size_t>(gts7l_bluetooth_settings_end - gts7l_bluetooth_settings_start);
+  bool silent = false;
+  if (!qca_patch_valid(gts7l_bluetooth_patch_start, patchLength, &silent) ||
+      !qca_settings_prepare(gts7l_bluetooth_settings_start, settingsLength, address, QCA_SPEED_3200000)) { LOG("the firmware is missing or damaged"); return false; }
+  if (!pcie::connect()) { LOG("the supplies shared with Wi-Fi are off"); return false; }
+  if (!port.start() || !port.setSpeed(115200) || !power()) return false;
+
+  struct qca_version version = {};
+  constexpr uint8_t tellVersion = QCA_TELL_VERSION;
+  bool ok = false;
+  for (int i = 0; i < 3 && !ok; i++) {
+    discard(5);
+    ok = sendCommand(QCA_PATCH, &tellVersion, 1) && waitPacket(1000, [&](const uint8_t *event, uint32_t length) { return qca_read_version(event, length, &version); });
+  }
+  if (!ok) { LOG("the chip does not answer, %u bytes lost", incoming.lost); port.logState("version"); return false; }
+  LOG("product %08x patch %04x rom %04x chip %08x, firmware %02x", version.product, version.patch, version.rom, version.chip, qca_file_version(&version));
+  if (qca_file_version(&version) != 0x20) { LOG("the firmware does not belong to this chip"); return false; }
+
+  // 芯片收到后立即改用新的速率，这期间不能让它发送
+  constexpr uint8_t speed = QCA_SPEED_3200000;
+  port.hold(true);
+  ok = sendCommand(QCA_SPEED, &speed, 1);
+  IOSleep(20);
+  ok = ok && port.setSpeed(3200000);
+  port.hold(false);
+  if (!ok) return false;
+  discard(300);                                                    // Linux 对这颗芯片也等这么久
+  if (!download("firmware", gts7l_bluetooth_patch_start, patchLength, silent)) { port.logState("firmware"); return false; }
+  IOSleep(10);
+  if (!download("settings", gts7l_bluetooth_settings_start, settingsLength, false)) return false;
+  constexpr uint8_t quiet[] = {0x14, 0};                          // 否则芯片会不断发来调试记录
+  if (!ask(QCA_LOGGING, "logging", quiet, sizeof(quiet)) || !ask(BT_RESET, "reset") || !ask(BT_READ_VERSION, "version")) return false;
+  const uint8_t *v = incoming.packet;
+  LOG("ready: HCI %u.%04x LMP %u.%04x maker %u", v[7], v[8] | v[9] << 8, v[10], v[13] | v[14] << 8, v[11] | v[12] << 8);
+  return true;
+}
+
+// ---- 系统的蓝牙服务连接的接口 ----
+
+kern_ctl_ref control;
+IOLock *lock;                                                      // 保护下面几项
+uint32_t client;                                                   // 连接的编号，0 表示没有
+uint32_t queueHead, queueTail;
+bool restart;                                                      // 刚连接，丢掉以前没拼完的包
+constexpr unsigned queueBytes = 32768;                             // 2 的整数次方
+uint8_t queue[queueBytes];                                         // 系统写入、还没有处理的字节
+
+errno_t connectClient(kern_ctl_ref, struct sockaddr_ctl *address, void **) {
+  IOLockLock(lock);
+  const bool busy = client;
+  if (!busy) { client = address->sc_unit; queueHead = queueTail = 0; restart = true; }
+  IOLockUnlock(lock);
+  LOG("%s: %s", proc_best_name(current_proc()), busy ? "refused, already in use" : "connected");
+  return busy ? EBUSY : 0;
+}
+errno_t disconnectClient(kern_ctl_ref, uint32_t unit, void *) {
+  IOLockLock(lock);
+  if (client == unit) client = 0;
+  IOLockUnlock(lock);
+  LOG("disconnected");
+  return 0;
+}
+errno_t receiveClient(kern_ctl_ref, uint32_t, void *, mbuf_t packet, int) {
+  size_t length = 0;
+  for (mbuf_t part = packet; part; part = mbuf_next(part)) length += mbuf_len(part);
+  errno_t error = ENOBUFS;
+  for (int i = 0; i < 1000 && length <= queueBytes && error; i++) {
+    IOLockLock(lock);
+    if (queueBytes - (queueHead - queueTail) >= length) {
+      for (size_t at = 0; at < length;) {
+        const uint32_t to = queueHead % queueBytes;
+        const size_t bytes = min(length - at, queueBytes - to);
+        mbuf_copydata(packet, at, bytes, queue + to);
+        queueHead += static_cast<uint32_t>(bytes); at += bytes;
+      }
+      error = 0;
+    }
+    IOLockUnlock(lock);
+    if (error) IOSleep(1);
+  }
+  mbuf_freem(packet);
+  if (error) LOG("%zu bytes from the system were not accepted", length);
+  return error;
+}
+// 系统按串口的习惯读取和设置 termios。速率由驱动决定，这里只需要接受
+errno_t readOption(kern_ctl_ref, uint32_t, void *, int option, void *data, size_t *length) {
+  LOG("option %08x read, %zu bytes", option, *length);
+  if (static_cast<unsigned long>(static_cast<unsigned>(option)) != TIOCGETA) return ENOPROTOOPT;
+  if (data) bzero(data, *length);
+  return 0;
+}
+errno_t writeOption(kern_ctl_ref, uint32_t, void *, int option, void *, size_t length) {
+  LOG("option %08x written, %zu bytes", option, length);
+  return static_cast<unsigned long>(static_cast<unsigned>(option)) == TIOCSETA ? 0 : ENOPROTOOPT;
+}
+
+// 交给系统。系统来不及读时等待，这期间串口的流控会让芯片也等待
+void deliver(const uint8_t *packet, uint32_t length) {
+  for (unsigned waited = 0;; waited++) {
+    IOLockLock(lock);
+    const uint32_t unit = client;
+    IOLockUnlock(lock);
+    if (!unit) return;
+    const errno_t error = ctl_enqueuedata(control, unit, const_cast<uint8_t *>(packet), length, 0);
+    if (!error) return;
+    if (error != ENOBUFS || waited == 5000) { LOG("a packet of %u bytes was not delivered: %d", length, error); return; }
+    IOSleep(1);
+  }
+}
+
+void run(void *, wait_result_t) {
+  if (!startChip()) { LOG("not started"); return; }
+  if (mode < 2) return;
+
+  lock = IOLockAlloc();
+  struct kern_ctl_reg registration = {};
+  strlcpy(registration.ctl_name, "com.apple.uart.sk.bluetooth", sizeof(registration.ctl_name));
+  registration.ctl_flags = CTL_FLAG_REG_SOCK_STREAM;
+  registration.ctl_sendsize = registration.ctl_recvsize = 65536;
+  registration.ctl_connect = connectClient; registration.ctl_disconnect = disconnectClient; registration.ctl_send = receiveClient;
+  registration.ctl_getopt = readOption; registration.ctl_setopt = writeOption;
+  const errno_t error = ctl_register(&registration, &control);
+  if (error) { LOG("cannot register the interface: %d", error); return; }
+  LOG("interface registered");
+
+  for (;;) {
+    uint32_t length = 0;
+    // 系统 → 芯片
+    IOLockLock(lock);
+    const bool connected = client;
+    if (restart) { restart = false; outgoing.have = 0; }
+    while (!length && queueTail != queueHead) length = bt_frame(&outgoing, queue[queueTail++ % queueBytes]);
+    IOLockUnlock(lock);
+    bool busy = length;
+    if (length) {
+      trace("system:", outgoing.packet, length);
+      uint8_t event[BT_ANSWER_BYTES];
+      if (const uint32_t answer = bt_answer(outgoing.packet, length, event)) deliver(event, answer);
+      else {
+        bt_adapt(outgoing.packet, length);
+        if (!port.send(outgoing.packet, length)) LOG("a packet of %u bytes was not sent", length);
+      }
+    }
+
+    // 芯片 → 系统
+    if ((length = nextPacket())) {
+      busy = true;
+      if (incoming.packet[0] >= BT_AWAKE) {
+        constexpr uint8_t awake = BT_AWAKE;
+        if (incoming.packet[0] == BT_WAKE) port.send(&awake, 1);
+      } else {
+        trace("chip:", incoming.packet, length);
+        if (incoming.packet[0] == BT_EVENT) bt_disguise(incoming.packet, length);
+        deliver(incoming.packet, length);
+      }
+    }
+    if (!busy) IOSleep(connected ? 1 : 20);
+  }
+}
+}  // namespace
+
+// 由 Gts7lPlatform 在 bsd_init 里调用
+extern "C" void gts7l_bluetooth_start(void) {
+  if (!PE_parse_boot_argn("gts7l-bluetooth", &mode, sizeof(mode)) || !mode) return;
+  // 蓝牙服务从设备树的节点上读地址，读不到就退出
+  if (IORegistryEntry *node = mode >= 2 ? IORegistryEntry::fromPath("/arm-io/bluetooth", gIODTPlane) : nullptr) {
+    node->setProperty("local-mac-address", const_cast<uint8_t *>(address), sizeof(address));
+    node->release();
+  } else if (mode >= 2) LOG("no bluetooth node in the device tree");
+  thread_t thread;
+  if (kernel_thread_start(run, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
