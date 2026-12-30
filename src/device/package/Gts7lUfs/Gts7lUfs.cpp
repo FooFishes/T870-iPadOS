@@ -111,6 +111,7 @@ class Gts7lUfsController : public IOService {
   bool verifyRange(const struct ufs_capacity &capacity, uint64_t lba, uint32_t blocks);
   bool identify(uint8_t lun, struct ufs_capacity *capacity, struct ufs_identity *identity);
   bool publish(uint8_t lun, const struct ufs_capacity &capacity, const struct ufs_identity &identity, bool dataDisk);
+  void publishImage(const struct ufs_identity &identity);
 
 public:
   bool start(IOService *provider) override;
@@ -168,6 +169,7 @@ class Gts7lUfsDisk : public IOBlockStorageDevice {
   uint8_t lun = 0;
   uint64_t blocks = 0;            // 磁盘的大小；数据盘只有分区那么大
   bool dataDisk = false;
+  const uint8_t *image = nullptr; // 不为空时，磁盘的内容就是内存里的这一块，只读
 public:
   bool configure(Gts7lUfsController *owner, uint8_t unit, const struct ufs_capacity &c, const struct ufs_identity &id, uint64_t dataBlocks) {
     if (!init(nullptr)) return false;
@@ -176,21 +178,30 @@ public:
     blocks = dataDisk ? dataBlocks : c.blocks;
     return true;
   }
+  // 内核里自带的 APFS 镜像。它和内核一起由启动镜像带来，不在闪存里
+  bool configureImage(Gts7lUfsController *owner, const struct ufs_identity &id, const uint8_t *bytes, uint64_t size) {
+    if (!init(nullptr)) return false;
+    controller = owner; identity = id; image = bytes;
+    capacity = {}; capacity.block_size = ROOT_BLOCK;
+    capacity.blocks = blocks = size / ROOT_BLOCK;
+    return blocks != 0;
+  }
   bool isDataDisk() const { return dataDisk; }
+  bool isImage() const { return image != nullptr; }
   // 数据盘上的内容没有校验，绝不能当作系统卷
-  const struct root_volume *verifiedVolume(uint32_t partition) const { return dataDisk ? nullptr : controller->verifiedVolume(partition); }
+  const struct root_volume *verifiedVolume(uint32_t partition) const { return dataDisk || image ? nullptr : controller->verifiedVolume(partition); }
   IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
   IOReturn doFormatMedia(UInt64) override { return kIOReturnNotWritable; }
   UInt32 doGetFormatCapacities(UInt64 *, UInt32) const override { return 0; }
   char *getVendorString() override { return identity.vendor; }
   char *getProductString() override { return identity.product; }
   char *getRevisionString() override { return identity.revision; }
-  char *getAdditionalDeviceInfoString() override { return const_cast<char *>(dataDisk ? "UFS, iPadOS data" : "UFS, read-only"); }
+  char *getAdditionalDeviceInfoString() override { return const_cast<char *>(image ? "memory, read-only" : dataDisk ? "UFS, iPadOS data" : "UFS, read-only"); }
   IOReturn reportBlockSize(UInt64 *value) override { *value = capacity.block_size; return kIOReturnSuccess; }
   IOReturn reportEjectability(bool *value) override { *value = false; return kIOReturnSuccess; }
   IOReturn reportMaxValidBlock(UInt64 *value) override { *value = blocks - 1; return kIOReturnSuccess; }
   IOReturn reportMediaState(bool *present, bool *changed) override {
-    *present = controller->isOnline();
+    *present = image || controller->isOnline();
     if (changed) *changed = false;
     return kIOReturnSuccess;
   }
@@ -214,6 +225,11 @@ IOReturn Gts7lUfsDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block
   if (write && !dataDisk) return kIOReturnNotWritable;
   if (!completion || !completion->action || !count || block >= blocks || count > blocks - block ||
       buffer->getLength() < count * capacity.block_size) return kIOReturnBadArgument;
+  if (image) {
+    const uint64_t wanted = count * capacity.block_size, copied = buffer->writeBytes(0, image + block * capacity.block_size, wanted);
+    completion->action(completion->target, completion->parameter, copied == wanted ? kIOReturnSuccess : kIOReturnVMError, copied);
+    return kIOReturnSuccess;
+  }
   // 返回错误时由上层通知请求的发出者，所以没有接受的请求不能再调用 completion
   if (!controller->accept(write)) return controller->refuse();
   const uint32_t step = transferSize / capacity.block_size;
@@ -831,6 +847,7 @@ bool Gts7lUfsController::start(IOService *provider) {
     published = publish(wanted, capacity, identity, false);
     if (published) { retain(); storage = this; }
     if (published && port.normal.window.blocks) publish(wanted, capacity, identity, true);
+    if (published) publishImage(identity);
   }
   LOG("done, %s", published ? "disk available" : isOnline() ? "no disk published" : "controller stopped");
   return true;
@@ -978,20 +995,20 @@ extern "C" int native_verified_block_volume_device(const char *uuid, dev_t *devi
 // ---- 数据卷 ----
 // 供补丁 data-volume.patch 使用：找到数据盘上的 APFS 卷。返回 0 表示找到，ENODEV 表示没有数据盘，ENXIO 表示等不到卷
 
-extern "C" int gts7l_data_device(dev_t *device, char *path, size_t size) {
-  auto onDataDisk = [](IOService *media) {
+// 在符合条件的磁盘上等 UUID 是 volume 的 APFS 卷出现，取得它的设备
+static int volumeDevice(bool (*wanted)(const Gts7lUfsDisk *), const char *volume, dev_t *device, char *path, size_t size) {
+  auto onDisk = [&](IOService *media) {
     for (IOService *p = media; p; p = p->getProvider())
-      if (auto *disk = OSDynamicCast(Gts7lUfsDisk, p)) return disk->isDataDisk();
+      if (auto *disk = OSDynamicCast(Gts7lUfsDisk, p)) return wanted(disk);
     return false;
   };
-  IOService *whole = onlyMedia([&](IOService *m) { return onDataDisk(m) && OSDynamicCast(Gts7lUfsDisk, m->getProvider()->getProvider()); });
+  IOService *whole = onlyMedia([&](IOService *m) { return onDisk(m) && OSDynamicCast(Gts7lUfsDisk, m->getProvider()->getProvider()); });
   if (!whole) return ENODEV;
   whole->release();
   for (unsigned attempt = 0; attempt < 100; attempt++) {
-    // 卷的 UUID 由 src/system/make-data.py 固定
     IOService *media = onlyMedia([&](IOService *m) {
       auto *uuid = OSDynamicCast(OSString, m->getProperty("UUID"));
-      return uuid && uuid->isEqualTo("7E870DA7-A000-4B1D-9C35-54375769F150") && onDataDisk(m);
+      return uuid && uuid->isEqualTo(volume) && onDisk(m);
     });
     auto *name = media ? OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey)) : nullptr;
     bool usable = name && deviceOfMedia(media, device) &&
@@ -1001,4 +1018,44 @@ extern "C" int gts7l_data_device(dev_t *device, char *path, size_t size) {
     IOSleep(100);
   }
   return ENXIO;
+}
+
+extern "C" int gts7l_data_device(dev_t *device, char *path, size_t size) {
+  // 卷的 UUID 由 src/system/make-data.py 固定
+  return volumeDevice([](const Gts7lUfsDisk *disk) { return disk->isDataDisk(); }, "7E870DA7-A000-4B1D-9C35-54375769F150", device, path, size);
+}
+
+// ---- 自带的镜像 ----
+// iPadOS 把 Safari 等应用的组件放在另一个系统镜像 App Cryptex 里，约 10 MB。它和内核一起编译进来（没有时长度是 0），当作只读磁盘交给系统，
+// 由 data-volume.patch 挂到系统找它的位置。里面的程序仍然要在信任列表里才能运行
+
+extern "C" const uint8_t gts7l_app_image_start[], gts7l_app_image_end[];
+
+void Gts7lUfsController::publishImage(const struct ufs_identity &identity) {
+  const uint64_t size = static_cast<uint64_t>(gts7l_app_image_end - gts7l_app_image_start);
+  if (!size) return LOG("no App Cryptex in this kernel");
+  auto *disk = OSTypeAlloc(Gts7lUfsDisk);
+  if (!disk || !disk->configureImage(this, identity, gts7l_app_image_start, size) || !disk->attach(this)) {
+    OSSafeReleaseNULL(disk);
+    return LOG("the App Cryptex is NOT published");
+  }
+  if (disk->start(this)) {
+    disk->registerService();
+    LOG("App Cryptex published from memory, %llu bytes", size);
+  } else {
+    disk->detach(this);
+    LOG("the App Cryptex is NOT published");
+  }
+  disk->release();
+}
+
+// 返回值与 gts7l_data_device 相同。卷的 UUID 从镜像里读：APFS 的卷超级块以 “APSB” 开头
+extern "C" int gts7l_app_image_device(dev_t *device, char *path, size_t size) {
+  for (const uint8_t *block = gts7l_app_image_start; block + ROOT_BLOCK <= gts7l_app_image_end; block += ROOT_BLOCK) {
+    if (memcmp(block + 32, "APSB", 4)) continue;
+    char uuid[37];
+    root_uuid_text(block + 240, uuid);
+    return volumeDevice([](const Gts7lUfsDisk *disk) { return disk->isImage(); }, uuid, device, path, size);
+  }
+  return ENODEV;
 }

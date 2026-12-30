@@ -1,10 +1,54 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8048,6 +8048,116 @@
+@@ -8048,6 +8048,163 @@
  }
  #endif
  
++/* Mounts the APFS volume of device, whose node is path, on point. Checks that this volume is what the point shows now. */
++static int
++gts7l_mount_volume(proc_t p, user_addr_t scratch, dev_t device, const char *path, const char *point, int flags)
++{
++	vnode_t root = NULLVP;
++	int32_t result = 0;
++	int error;
++
++	/* The argument block that mount_apfs passes: device path, mode 1 (mount this device), owner of unowned files. */
++	struct {
++		user64_addr_t device;
++		uint64_t flags;
++		uint16_t mode;
++		uint8_t reserved[0x144 - 0x12];
++		uint32_t uid, gid;
++		uint32_t end;
++	} payload = { .device = scratch + 0x80, .flags = flags & MNT_RDONLY, .mode = 1, .uid = 99, .gid = 99 };
++	_Static_assert(sizeof(payload) == 0x150 && __builtin_offsetof(typeof(payload), uid) == 0x144, "mount_apfs arguments");
++	struct mount_args request = { .type = scratch, .path = scratch + 0x20, .flags = flags, .data = scratch + 0x100 };
++	if ((error = copyout("apfs", request.type, sizeof("apfs"))) == 0 &&
++	    (error = copyout(point, request.path, strlen(point) + 1)) == 0 &&
++	    (error = copyout(path, payload.device, strlen(path) + 1)) == 0 &&
++	    (error = copyout(&payload, request.data, sizeof(payload))) == 0) {
++		error = mount(p, &request, &result);
++	}
++	if (!error) {
++		error = vnode_lookup(point, 0, &root, vfs_context_current());
++	}
++	if (!error) {
++		mount_t mounted = vnode_mount(root);
++		vnode_t node = vfs_devvp(mounted);
++		dev_t actual = node ? vnode_specrdev(node) : NODEV;
++		if (node) {
++			vnode_put(node);
++		}
++		if (actual != device || (vfs_flags(mounted) & MNT_RDONLY) != (flags & MNT_RDONLY)) {
++			error = EROFS;
++		}
++		vnode_put(root);
++	}
++	printf("gts7l: %s on %s: %s (%d)\n", path, point, error ? "failed" : "mounted", error);
++	return error;
++}
++
 +/* Shows the entries of the directory source next to those of the directory point (merge), or in their place. Neither
 + * volume changes, and code in source still has to be in a trust cache.
 + * iPadOS records apps by volume, and at the next start drops the ones whose volume is a different one. It also takes an
@@ -68,57 +112,60 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	extern int gts7l_data_device(dev_t *, char *, size_t);
 +	char path[64] = "";
 +	dev_t device = NODEV;
-+	vnode_t root = NULLVP;
-+	int32_t result = 0;
 +	int error = gts7l_data_device(&device, path, sizeof(path));
 +
 +	if (error) {
 +		printf("gts7l: no data volume (%d)\n", error);
 +		return;
 +	}
-+	/* The argument block that mount_apfs passes: device path, mode 1 (mount this device), owner of unowned files. */
-+	struct {
-+		user64_addr_t device;
-+		uint64_t flags;
-+		uint16_t mode;
-+		uint8_t reserved[0x144 - 0x12];
-+		uint32_t uid, gid;
-+		uint32_t end;
-+	} payload = { .device = scratch + 0x80, .mode = 1, .uid = 99, .gid = 99 };
-+	_Static_assert(sizeof(payload) == 0x150 && __builtin_offsetof(typeof(payload), uid) == 0x144, "mount_apfs arguments");
-+	struct mount_args request = { .type = scratch, .path = scratch + 0x20, .flags = MNT_NOSUID | MNT_NODEV, .data = scratch + 0x100 };
-+	if ((error = copyout("apfs", request.type, sizeof("apfs"))) == 0 &&
-+	    (error = copyout("/private/var", request.path, sizeof("/private/var"))) == 0 &&
-+	    (error = copyout(path, payload.device, strlen(path) + 1)) == 0 &&
-+	    (error = copyout(&payload, request.data, sizeof(payload))) == 0) {
-+		error = mount(p, &request, &result);
-+	}
-+	if (!error) {
-+		error = vnode_lookup("/private/var", 0, &root, vfs_context_current());
-+	}
-+	if (!error) {
-+		mount_t mounted = vnode_mount(root);
-+		vnode_t node = vfs_devvp(mounted);
-+		dev_t actual = node ? vnode_specrdev(node) : NODEV;
-+		if (node) {
-+			vnode_put(node);
-+		}
-+		if (actual != device || (vfs_flags(mounted) & MNT_RDONLY)) {
-+			error = EROFS;
-+		}
-+		vnode_put(root);
-+	}
-+	printf("gts7l: %s on /private/var: %s (%d)\n", path, error ? "failed" : "mounted", error);
++	error = gts7l_mount_volume(p, scratch, device, path, "/private/var", MNT_NOSUID | MNT_NODEV);
 +	if (!error) {
 +		/* Metal looks for the plugin of a GPU in /System/Library/Extensions. */
 +		gts7l_show(p, scratch, true, "plugins", "/private/var/ngpu/addons", "/System/Library/Extensions");
 +	}
 +}
 +
++/* The App Cryptex: Apple's own system image with the background parts of Safari and other apps. The kernel carries it and
++ * package/Gts7lUfs publishes it as a read-only disk. The system volume has a link /System/Cryptexes/App, which leads to
++ * /private/preboot/Cryptexes/App; /private/preboot is an empty directory there. The mount point is therefore a directory of
++ * the data volume, shown in its place. Its programs still have to be in a trust cache. Failures only leave these parts out. */
++static void
++gts7l_mount_cryptex(proc_t p, user_addr_t scratch)
++{
++	extern int gts7l_app_image_device(dev_t *, char *, size_t);
++	static const char *const folders[] = { "/private/var/ngpu/preboot", "/private/var/ngpu/preboot/Cryptexes", "/private/var/ngpu/preboot/Cryptexes/App" };
++	char path[64] = "";
++	dev_t device = NODEV;
++	int32_t result = 0;
++	int error = gts7l_app_image_device(&device, path, sizeof(path));
++
++	for (unsigned i = 0; i < sizeof(folders) / sizeof(folders[0]) && !error; i++) {
++		struct mkdir_args request = { .path = scratch + 0x20, .mode = 0755 };
++		if ((error = copyout(folders[i], request.path, strlen(folders[i]) + 1)) == 0) {
++			error = mkdir(p, &request, &result);
++		}
++		if (error == EEXIST) {
++			error = 0;
++		}
++	}
++	if (error) {
++		printf("gts7l: no App Cryptex (%d)\n", error);
++		return;
++	}
++	gts7l_show(p, scratch, true, "cryptexes", "/private/var/ngpu/preboot", "/private/preboot");
++	gts7l_mount_volume(p, scratch, device, path, "/private/preboot/Cryptexes/App", MNT_RDONLY | MNT_NODEV);
++	vnode_t probe = NULLVP;
++	error = vnode_lookup("/System/Cryptexes/App/usr/libexec/webbookmarksd", 0, &probe, vfs_context_current());
++	if (!error) {
++		vnode_put(probe);
++	}
++	printf("gts7l: App Cryptex: %s (%d)\n", error ? "NOT found where the system looks for it" : "in place", error);
++}
++
  static int
  load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
  {
-@@ -8191,5 +8301,23 @@
+@@ -8191,5 +8348,24 @@
  	boot_progress_stage("SystemOS mount returned");
  	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
  #endif
@@ -137,6 +184,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		gts7l_show(p, (user_addr_t)scratch_addr, false, "stand-ins", "/private/var/empty", "/System/Library/AppPlaceholders");
 +	}
 +	gts7l_mount_data(p, (user_addr_t)scratch_addr);
++	gts7l_mount_cryptex(p, (user_addr_t)scratch_addr);
 +	/* Only now does the data volume cover the real place of the apps. */
 +	extern void gts7l_shown_check(void);  /* vfs_syscalls.c */
 +	gts7l_shown_check();
