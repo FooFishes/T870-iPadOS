@@ -17,6 +17,7 @@ import json
 import re
 import struct
 import sys
+import tomllib
 from pathlib import Path
 
 # 参数、从第几级起、需要的内容，级别见 src/device/README.md。协处理器另外看 gts7l-dsp-use
@@ -35,14 +36,17 @@ HOW = {
     'dsp': '用 GTS7L_DSP_FIRMWARE=slpi,adsp,files 重新编译内核',
     'camera': '准备好 t870/firmware/camera 后重新编译内核',
 }
-# 这几行随启动参数变化，其余的在同一次构建里都相同
-VARIES = ('镜像 ', '内核参数 ', '文件 payload.img ', '构建 ')
+# 这几行随启动参数变化，其余的在同一次构建里都相同。UEFI 每次打包都重新编译，链接器写进去的调试信息编号和编译日期会变，
+# 所以它的摘要只作记录，源码是否相同看“源码 src/uefi/Platforms”、Mu-Silicium 的版本和补丁
+VARIES = ('镜像 ', '内核参数 ', '文件 payload.img ', 'UEFI ', '构建 ')
 SOURCES = ('package', 'patches', 'scripts', 'configs')
+SETTINGS = ('board', 'components', 'kernel')    # board.toml 里编译内核用到的几段，其余的打包时才用
 digest = lambda data: hashlib.sha256(data).hexdigest()
 
 
 def sources(device):
-    total = hashlib.sha256()
+    board = tomllib.loads((Path(device) / 'board.toml').read_text(encoding='utf-8'))
+    total = hashlib.sha256(json.dumps({name: board.get(name) for name in SETTINGS}, sort_keys=True).encode())
     files = [p for name in SOURCES for p in (Path(device) / name).rglob('*') if p.is_file()]
     for name, path in sorted((p.relative_to(device).as_posix(), p) for p in files):
         if not {'tests', '__pycache__'} & set(name.split('/')) and path.suffix != '.md':
@@ -148,6 +152,9 @@ def same(first, second):
     for sign, mine, other in (('-', *arguments), ('+', *reversed(arguments))):
         if extra := [argument for argument in mine if argument not in other]:
             print(sign, '启动参数', *extra)
+    firmware = [[line for line in lines if line.startswith('UEFI ')] for lines in (a, b)]
+    if firmware[0] != firmware[1]:
+        print('UEFI 分别编译，摘要不同，源码相同')
     print('同一次构建', a[-1].split()[1])
 
 

@@ -20,14 +20,18 @@ class Manifest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.d = Path(folder.name)
-        for name in ('package/Gts7lWifi/tests/a.c', 'package/Gts7lWifi/a.c', 'package/README.md', 'patches/xnu/series', 'scripts/a.py', 'configs/a', 'board.toml'):
+        for name in ('package/Gts7lWifi/tests/a.c', 'package/Gts7lWifi/a.c', 'package/README.md', 'patches/xnu/series', 'scripts/a.py', 'configs/a'):
             self.write('device/' + name, name)
+        self.board('a.py', 'x=1')
         self.kernel = self.d / 'kernel.macho'
         self.make()
 
     def write(self, name, text):
         (self.d / name).parent.mkdir(parents=True, exist_ok=True)
         (self.d / name).write_text(text, encoding='utf-8')
+
+    def board(self, archive, argument):
+        self.write('device/board.toml', f'[kernel]\narchives = ["{archive}"]\n[payload]\nkernel_args = ["{argument}"]\n')
 
     def tool(self, *arguments, text=None):
         return subprocess.run([sys.executable, '-B', TOOL, *arguments], input=text, capture_output=True, text=True, encoding='utf-8')
@@ -75,10 +79,14 @@ class Manifest(unittest.TestCase):
         self.assertIn('camera.sensors', self.problems('gts7l-camera=6'))
 
     def test_kernel_of_other_sources(self):
-        for name in ('package/Gts7lWifi/tests/a.c', 'package/README.md', 'board.toml'):       # 编译内核时用不到
+        for name in ('package/Gts7lWifi/tests/a.c', 'package/README.md'):       # 编译内核时用不到
             self.write('device/' + name, 'changed')
+        self.board('a.py', 'x=2')
         self.assertEqual(self.problems(DAILY), '')
         self.write('device/package/Gts7lWifi/a.c', 'changed')
+        self.assertIn('不是用现在的源码', self.problems(DAILY))
+        self.make()
+        self.board('b.py', 'x=2')
         self.assertIn('不是用现在的源码', self.problems(DAILY))
         self.make()
         self.write('device/patches/xnu/new.patch', '')
@@ -112,6 +120,11 @@ class Manifest(unittest.TestCase):
         result = self.tool('same', daily, test)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('- 启动参数 b=2\n+ 启动参数 autoreset=300\n同一次构建 ', result.stdout)
+        self.assertNotIn('UEFI', result.stdout)
+        result = self.tool('same', self.image('daily', 'a=1', *rest, 'UEFI 1'), self.image('test', 'a=1', *rest, 'UEFI 2'))     # 每次编译都不同
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('UEFI 分别编译', result.stdout)
+        daily = self.image('daily', 'a=1 b=2', *rest)
         for i, line in enumerate(rest):       # 内核、驱动、插件或源码有一个不同
             other = self.image('other', 'a=1 b=2', *rest[:i], line + '9', *rest[i + 1:])
             result = self.tool('same', daily, other)

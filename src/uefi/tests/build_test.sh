@@ -45,7 +45,7 @@ kernel = os.environ.get("KERNEL_IS") or hashlib.sha256(open(os.environ["BUILD_AT
 json.dump({"kernel_args": line, "kernel_sha256": kernel}, open(sys.argv[2] + ".json", "w")); open(sys.argv[2] + ".img", "w").write(line)
 P
     ;;
-  bootimg*) cp "$BUILD_AT/payload/payload.img" "$BUILD_AT/boot/boot.img"; echo '  "fd_sha256": "12ab",' > "$BUILD_AT/boot/boot.json"; echo packed ;;
+  bootimg*) cp "$BUILD_AT/payload/payload.img" "$BUILD_AT/boot/boot.img"; echo "  \"fd_sha256\": \"12ab$(date +%N)\"," > "$BUILD_AT/boot/boot.json"; echo packed ;;
   *) exit 9 ;;
 esac
 U

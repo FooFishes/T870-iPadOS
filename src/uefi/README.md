@@ -40,7 +40,7 @@ src/uefi/build.sh daily   # 平时使用的镜像：打开所有验证过的功�
 - 没有无线驱动或固件时，用 `WIRELESS=none src/kernel/build.sh build` 编译内核，再用 `WIRELESS=none src/uefi/build.sh daily` 打包。这样的镜像不打开 Wi-Fi 和蓝牙，只用于测试其余部分。
 - 协处理器的固件不会自动放进内核，编译内核时要写 `GTS7L_DSP_FIRMWARE=slpi,adsp,files`。
 
-镜像旁边的 `.manifest` 记录源码和补丁的版本、内核参数、内核里的每份固件和每个入包文件的 SHA-256。最后一行 `构建` 是它们合成的摘要，不含启动参数。保存镜像时把 `.manifest` 一起保存，以后可以证明两份镜像（例如测试用的和日用的）出自同一次构建：
+镜像旁边的 `.manifest` 记录源码和补丁的版本、内核参数、内核里的每份固件和每个入包文件的 SHA-256。最后一行 `构建` 是它们合成的摘要，不含启动参数。UEFI 每次打包都重新编译，里面有调试信息编号和日期，两次的摘要不同，所以比较的是它的源码。双系统镜像里的 UEFI 和 `boot.img` 是否逐字节相同，由 `src/dualboot/verify.py` 检查。保存镜像时把 `.manifest` 一起保存，以后可以证明两份镜像（例如测试用的和日用的）出自同一次构建：
 
 ```sh
 python3 src/uefi/manifest.py same daily.img test.img   # 列出不同的启动参数；内核、固件、插件有不同时返回非 0
