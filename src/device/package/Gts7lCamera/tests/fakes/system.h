@@ -12,6 +12,7 @@ struct node_input { uint32_t type; } ;            // 「mediaType」的答案
 
 // 由 plugin-kernel.cpp 提供
 void kernel_publish(void);
+void kernel_parts(uint32_t parts);
 void kernel_break(void);                          // 画面的来源放弃了
 unsigned logged(const char *text);                // 日志里有几行包含它
 bool last_line(const char *text, char *line, size_t size);

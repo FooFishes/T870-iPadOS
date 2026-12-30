@@ -244,8 +244,12 @@ static void movies(void) {
 }
 
 int main(void) {
+  // 插件可能在内核核对文件之前就连上。那时记下的结果是旧的，再问一次才知道
   kernel_publish();
-  CHECK(link_open(), "");
+  CHECK(link_open() && !link_parts(false), "%x", link_parts(false));
+  kernel_parts(CAMERA_PART_FORMATS | CAMERA_PART_JPEG);
+  CHECK(link_open() && !link_parts(false), "%x", link_parts(false));
+  CHECK(link_parts(true) == (CAMERA_PART_FORMATS | CAMERA_PART_JPEG) && link_parts(false) == (CAMERA_PART_FORMATS | CAMERA_PART_JPEG), "%x", link_parts(false));
   CHECK(!stream_create(0, &stream), "");
   prepare();
   photos();

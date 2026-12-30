@@ -4,7 +4,9 @@
 #include "../CameraAbi.h"
 
 bool link_open(void);                          // 成功之后直接返回。服务还没有准备好时返回假，下次再试
-const struct camera_info *link_info(void);
+const struct camera_info *link_info(void);     // 连上时的内容。parts 之后还会变，用下面的
+// 内核对各个文件的检查结果，enum camera_part。连上得早的话，记住的是检查之前的结果；again 为真时再问一次内核
+uint32_t link_parts(bool again);
 // 写进内核日志。相同的行只在第 1、2、4、8…… 次写，后面注明次数：应用不停重试时，否则几秒就会用完内核允许的行数。返回这次是否写了
 bool link_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 // 同上，但内核日志快满时仍然写得进去。只用于失败的原因和每次使用的结论

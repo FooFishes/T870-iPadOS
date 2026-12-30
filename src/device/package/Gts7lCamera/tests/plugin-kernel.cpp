@@ -19,7 +19,8 @@ bool last_line(const char *text, char *line, size_t size) {
   return false;
 }
 void nap(unsigned ms) { usleep(ms * 1000); }
-void kernel_publish(void) { camera_set_parts(CAMERA_PART_FORMATS | CAMERA_PART_JPEG); camera_publish(&syntheticCamera); }
+void kernel_publish(void) { camera_publish(&syntheticCamera); }
+void kernel_parts(uint32_t parts) { camera_set_parts(parts); }
 void kernel_break(void) { camera_source_failed(); }
 
 static IOUserClient *port;
