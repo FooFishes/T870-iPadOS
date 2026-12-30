@@ -4,13 +4,15 @@
 // 按键：电源键和音量下接在 PM8150 的 PON，音量上接在 PM8150L 的 3 号引脚，每 20 毫秒看一次，经触摸驱动发布的按键设备交给系统。
 // 电池：MAX77705 里的电量计，每 10 秒读一次，作为 IOPMPowerSource 交给 powerd。
 // 时钟：PM8150 的 RTC 从上电开始计数，三星把它和真实时间的差存在别处，所以差值由启动参数给出。
-// 温度：两组 TSENS，每秒读一次。处理器过热时逐档降低最高频率，冷却后恢复。
+// 温度：两组 TSENS，每秒读一次。芯片过热时逐档降低处理器的最高频率，冷却后恢复。
+// 每样一个线程，写记录的另有一个，哪个停住都不影响别的。
 //
 // 启动参数
 //   gts7l-power=1        启用
 //   gts7l-power=2        不接触硬件，发布一个 80% 的电池，并照常写 gts7l-health.txt（QEMU 测试用）
 //   gts7l-clock=N        RTC 计数加上 N 等于 UTC 秒数
 //   gts7l-health=1       每 2 秒把温度、电池和频率写进 /private/var/gts7l-health.txt 并落盘，用来查突然断电的原因
+//   gts7l-health=N       2 到 60：仍然每 2 秒记一次，先攒在内存里，每 N 秒写一次，少打扰闪存
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
@@ -21,6 +23,7 @@
 #include "Spmi.h"
 extern "C" {
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <sys/fcntl.h>
 #include <sys/ubc.h>
 #include <sys/uio.h>
@@ -55,15 +58,31 @@ public:
 OSDefineMetaClassAndStructors(Gts7lBattery, IOPMPowerSource)
 
 namespace {
-struct battery_state battery;
-bool connected, batteryKnown;
-int cpuHottest = INT32_MIN, gpuHottest = INT32_MIN, otherHottest = INT32_MIN, reduced;
+// 几个线程共用的最新状态和待写的记录。lock 只在抄写时持有，温控不会因为别的线程在等磁盘或总线而停住
+IOSimpleLock *lock;
+struct health_sample latest = {0, 0, INT32_MIN, INT32_MIN, INT32_MIN, 0, {}, false};
+struct health_ring samples;
+uint32_t batteryRead;         // 电池的数据是什么时候读到的
+
+template <typename Body> void locked(Body body) {
+  const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
+  body();
+  IOSimpleLockUnlockEnableInterrupt(lock, state);
+}
 
 uint32_t uptime() {
   clock_sec_t seconds;
   clock_usec_t fraction;
   clock_get_system_microtime(&seconds, &fraction);
   return static_cast<uint32_t>(seconds);
+}
+
+// 只记录第 1、2、4、8…次，日志不会被刷屏
+bool worthLogging(uint32_t count) { return (count & (count - 1)) == 0; }
+
+void launch(thread_continue_t function, void *parameter = nullptr) {
+  thread_t thread;
+  if (kernel_thread_start(function, parameter, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
 
 // ---- 温度 ----
@@ -76,15 +95,14 @@ class Sensors {
 
 public:
   bool start() { return groups[0].adopt(mapPhysical(0xc263000, 0x1000)) && groups[1].adopt(mapPhysical(0xc265000, 0x1000)); }
-  void read() {
-    int cpu = INT32_MIN, gpu = INT32_MIN, other = INT32_MIN;
+  // 传进来的初值是 INT32_MIN，一个有效的都没有时不变
+  void read(int *cpu, int *gpu, int *other) {
     for (unsigned group = 0; group < 2; group++)
       for (unsigned i = 0; i < (group ? 9u : 16u); i++) {
         if (group && (i == 1 || i == 6)) continue;
         const int value = temperature_decode(groups[group].read(statusBase + 4 * i));
-        raise(!group && i >= 1 && i <= 14 ? &cpu : i == (group ? 8u : 15u) ? &gpu : &other, value);
+        raise(!group && i >= 1 && i <= 14 ? cpu : i == (group ? 8u : 15u) ? gpu : other, value);
       }
-    cpuHottest = cpu, gpuHottest = gpu, otherHottest = other;
   }
 };
 
@@ -103,65 +121,118 @@ public:
   // 设备树 i2c@980000：QUP 0 号组第 0 个引擎，引脚 28 和 29
   constexpr FuelGauge() : bus({0x980000, 0x014, 0x00c, 10, {28, 29}, -1}) {}
   bool start() { return bus.start(); }
-  bool read() {
+  // 只有充电器没有回答时，*connected 保持原来的值，不当作拔掉了电源
+  bool read(struct battery_state *state, bool *connected) {
     uint16_t soc, temperature, voltage, current, cycles;
     uint8_t at = CHARGER_INPUT_OK, input = 0;
-    struct battery_state next;
     if (!word(FUEL_SOC, &soc) || !word(FUEL_TEMPERATURE, &temperature) || !word(FUEL_VOLTAGE, &voltage) || !word(FUEL_CURRENT, &current) ||
         !word(FUEL_CYCLES, &cycles)) return false;
-    if (!battery_decode(soc, temperature, voltage, current, cycles, &next)) {
+    if (!battery_decode(soc, temperature, voltage, current, cycles, state)) {
       LOG("unlikely battery values %04x %04x %04x %04x", soc, temperature, voltage, current);
       return false;
     }
-    if (!bus.transfer(CHARGER_ADDRESS, &at, 1, &input, 1)) input = 0;
-    battery = next;
-    connected = input & CHARGER_CONNECTED;
-    batteryKnown = true;
+    if (bus.transfer(CHARGER_ADDRESS, &at, 1, &input, 1)) *connected = input & CHARGER_CONNECTED;
     return true;
   }
   uint32_t error() const { return bus.lastError; }
 };
 
-Gts7lBattery *publishBattery() {
+Gts7lBattery *publishBattery(const struct battery_state &state, bool connected) {
   auto *source = OSTypeAlloc(Gts7lBattery);
   if (!source || !source->init() || !source->attach(IOService::getPlatform())) { OSSafeReleaseNULL(source); return nullptr; }
-  source->publish(battery, connected);
+  source->publish(state, connected);
   source->registerService();
   return source;
 }
 
 // ---- 记录 ----
 
-// 每条记录 128 字节，接着上一条写，写完落盘。突然断电时，最后一条就是断电前 2 秒之内的状态。
+struct lease health;          // 写文件的权利，关机时收回
+unsigned batch;               // 攒够几条写一次，0 表示不记录
+
+// 每条记录 128 字节，接着上一条写，写完落盘。
 // 每次写完都要关闭文件：vnode_open 得到的引用不放开，关机时卸载数据卷会一直等它（vnode_drain 没有期限）
-class Health {
+class HealthFile {
   static constexpr int lineBytes = 128;
+  struct health_sample taken[HEALTH_SAMPLES] = {};
+  char text[HEALTH_SAMPLES * lineBytes + 1] = {};
   off_t at = 0;
 
-public:
-  void write() {
+  bool append(int length) {
     vfs_context_t context = vfs_context_kernel();
     vnode_t file = nullptr;
-    if (vnode_open("/private/var/gts7l-health.txt", O_CREAT | FWRITE, 0644, VNODE_LOOKUP_NOFOLLOW, &file, context)) return;
+    if (vnode_open("/private/var/gts7l-health.txt", O_CREAT | FWRITE, 0644, VNODE_LOOKUP_NOFOLLOW, &file, context)) return false;
     if (!at) { // vnode_open 不处理 O_TRUNC，不清空会留下上一次的内容
       struct vnode_attr attributes;
       VATTR_INIT(&attributes);
       VATTR_SET(&attributes, va_data_size, 0);
       vnode_setattr(file, &attributes, context);
     }
-    char line[lineBytes + 1];
-    int used = scnprintf(line, sizeof(line), "%4u s  cpu %d gpu %d other %d (0.1 C)  reduced %d  battery %d%% %d mV %d mA %d (0.1 C)%s", uptime(), cpuHottest, gpuHottest,
-                         otherHottest, reduced, battery.percent, battery.millivolts, battery.milliamps, battery.tenths, connected ? " powered" : "");
-    memset(line + used, ' ', static_cast<size_t>(lineBytes - used));
-    line[lineBytes - 1] = '\n';
     int left = 0;
-    if (vn_rdwr(UIO_WRITE, file, line, lineBytes, at, UIO_SYSSPACE, IO_NODELOCKED | IO_SYNC, vfs_context_ucred(context), &left, vfs_context_proc(context)) == 0 && !left) {
-      at += lineBytes;
+    const bool written = vn_rdwr(UIO_WRITE, file, text, length, at, UIO_SYSSPACE, IO_NODELOCKED | IO_SYNC, vfs_context_ucred(context), &left, vfs_context_proc(context)) == 0 && !left;
+    if (written) {
+      at += length;
       VNOP_IOCTL(file, F_FULLFSYNC, nullptr, 0, context);
     }
     vnode_close(file, FWRITE, context);
+    return written;
+  }
+
+public:
+  // 写出现在攒着的。数据卷还没有挂载等原因写不成时返回 false，记录留着下次写
+  bool write() {
+    uint64_t from = 0, lost = 0;
+    unsigned count = 0;
+    locked([&] { count = health_peek(&samples, taken, HEALTH_SAMPLES, &from); lost = samples.lost; });
+    for (unsigned i = 0; i < count; i++) {
+      const struct health_sample &s = taken[i];
+      char *line = text + i * lineBytes, old[24] = "", gone[32] = "";
+      if (s.battery_age > 30) scnprintf(old, sizeof(old), " %u s old", s.battery_age);
+      if (lost) scnprintf(gone, sizeof(gone), " lost %llu", lost);
+      const int used = scnprintf(line, lineBytes + 1, "%4u s  cpu %d gpu %d other %d (0.1 C)  reduced %d  battery %d%% %d mV %d mA %d (0.1 C)%s%s%s", s.second, s.cpu, s.gpu, s.other,
+                                 s.reduced, s.battery.percent, s.battery.millivolts, s.battery.milliamps, s.battery.tenths, s.powered ? " powered" : "", old, gone);
+      memset(line + used, ' ', static_cast<size_t>(lineBytes - used));
+      line[lineBytes - 1] = '\n';
+    }
+    if (!count) return true;
+    if (!append(static_cast<int>(count) * lineBytes)) return false;
+    locked([&] { health_written(&samples, from, count); });
+    return true;
   }
 };
+
+void writeHealth(void *, wait_result_t) {
+  static HealthFile file;
+  for (;;) {
+    bool enough = false;
+    locked([&] { if (!(enough = samples.next - samples.first >= batch)) assert_wait(&samples, THREAD_UNINT); });
+    if (!enough) { thread_block(THREAD_CONTINUE_NULL); continue; }
+    if (!lease_enter(&health)) return;     // 已经开始关机
+    const bool written = file.write();
+    lease_leave(&health);
+    if (!written) IOSleep(2000);
+  }
+}
+
+void startHealth() {
+  uint32_t seconds = 0;
+  if (!PE_parse_boot_argn("gts7l-health", &seconds, sizeof(seconds)) || !seconds) return;
+  batch = max(1u, min(seconds, 60u) / 2);
+  launch(writeHealth);
+}
+
+// 每 2 秒调用一次，只抄进内存，不等磁盘
+void recordHealth() {
+  if (!batch) return;
+  bool enough = false;
+  locked([&] {
+    latest.second = uptime();
+    latest.battery_age = batteryRead ? latest.second - batteryRead : 0;
+    health_push(&samples, &latest);
+    enough = samples.next - samples.first >= batch;
+  });
+  if (enough) thread_wakeup(&samples);
+}
 
 // ---- 线程 ----
 
@@ -182,35 +253,61 @@ void watchButtons(void *parameter, wait_result_t) {
   }
 }
 
-bool recording() {
-  uint32_t record = 0;
-  return PE_parse_boot_argn("gts7l-health", &record, sizeof(record)) && record;
+// 只读温度和降频，不碰磁盘、I2C 和电源服务，它们再慢也不耽误保护
+void watchHeat(void *, wait_result_t) {
+  static Sensors sensors;
+  struct throttle throttle = {};
+  const bool sensing = sensors.start();
+  const int limit = gts7l_cpufreq_reduce(0);
+  LOG("temperature sensors %s, %d rows to reduce", sensing ? "ready" : "unavailable", limit);
+  uint64_t period, millisecond, before = 0, longest = 0;
+  clock_interval_to_absolutetime_interval(1, kSecondScale, &period);
+  clock_interval_to_absolutetime_interval(1, kMillisecondScale, &millisecond);
+  uint64_t due = mach_absolute_time();
+  for (uint32_t second = 0;; second++) {
+    const uint64_t now = mach_absolute_time();
+    if (before) longest = max(longest, now - before);
+    before = now;
+    struct health_sample s = {};
+    s.cpu = s.gpu = s.other = INT32_MIN;
+    if (sensing) sensors.read(&s.cpu, &s.gpu, &s.other);
+    const int rows = throttle.rows;
+    s.reduced = throttle_step(&throttle, s.cpu, s.gpu, s.other, limit);
+    if (s.reduced != rows) {
+      gts7l_cpufreq_reduce(s.reduced);
+      if (!rows || !s.reduced) LOG("cpu %d gpu %d other %d, reduced by %d rows%s", s.cpu, s.gpu, s.other, s.reduced, throttle.blind ? ", the cpu temperature is unknown" : "");
+    }
+    locked([&] { latest.cpu = s.cpu; latest.gpu = s.gpu; latest.other = s.other; latest.reduced = s.reduced; s = latest; });
+    if (second % 2 == 0) recordHealth();
+    if (second % 10 == 0) {
+      LOG("cpu %d gpu %d other %d, battery %d%% %d mV %d mA %d%s, sampled every %llu ms or less", s.cpu, s.gpu, s.other, s.battery.percent, s.battery.millivolts, s.battery.milliamps,
+          s.battery.tenths, s.powered ? ", powered" : "", longest / millisecond);
+      longest = 0;
+    }
+    due = next_tick(due, mach_absolute_time(), period);
+    clock_delay_until(due);
+  }
 }
 
-void watchPower(void *, wait_result_t) {
-  static Sensors sensors;
+void watchBattery(void *, wait_result_t) {
   static FuelGauge gauge;
-  static Health health;
-  const bool record = recording();
-  const bool sensing = sensors.start(), measuring = gauge.start();
+  bool connected = false;
   Gts7lBattery *source = nullptr;
-  const int limit = gts7l_cpufreq_reduce(0);
-  LOG("temperature sensors %s, fuel gauge bus %s, %d rows to reduce", sensing ? "ready" : "unavailable", measuring ? "ready" : "unavailable", limit);
-  for (uint32_t second = 0;; second++, IOSleep(1000)) {
-    if (sensing) {
-      sensors.read();
-      const int rows = cpuHottest == INT32_MIN ? reduced : throttle_rows(reduced, cpuHottest, limit);
-      if (rows != reduced) { gts7l_cpufreq_reduce(rows); if (!reduced || !rows) LOG("cpu %d, reduced by %d rows", cpuHottest, rows); reduced = rows; }
+  uint32_t failures = 0;
+  const bool measuring = gauge.start();
+  LOG("fuel gauge bus %s", measuring ? "ready" : "unavailable");
+  if (!measuring) return;
+  for (;; IOSleep(10000)) {
+    struct battery_state state;
+    if (!gauge.read(&state, &connected)) {
+      // 系统继续显示上一次的数值，记录里会注明是多久以前的
+      if (worthLogging(++failures)) LOG("cannot read the fuel gauge, %u times in a row, bus status %08x", failures, gauge.error());
+      continue;
     }
-    if (measuring && second % 10 == 0) {
-      if (!gauge.read()) { if (second < 60) LOG("cannot read the fuel gauge, bus status %08x", gauge.error()); }
-      else if (source) source->publish(battery, connected);
-      else source = publishBattery();
-    }
-    if (second % 10 == 0)
-      LOG("cpu %d gpu %d other %d, battery %d%% %d mV %d mA %d%s", cpuHottest, gpuHottest, otherHottest, battery.percent, battery.millivolts, battery.milliamps, battery.tenths,
-          connected ? ", powered" : "");
-    if (record && second % 2 == 0) health.write();
+    failures = 0;
+    locked([&] { latest.battery = state; latest.powered = connected; batteryRead = uptime(); });
+    if (source) source->publish(state, connected);
+    else source = publishBattery(state, connected);
   }
 }
 
@@ -227,32 +324,41 @@ void setClock(uint32_t offset) {
   if (seconds) clock_set_calendar_microtime(static_cast<clock_sec_t>(seconds), 0);
 }
 
-void launch(thread_continue_t function, void *parameter) {
-  thread_t thread;
-  if (kernel_thread_start(function, parameter, &thread) == KERN_SUCCESS) thread_deallocate(thread);
-}
-
 void run(void *parameter, wait_result_t) {
   static Spmi spmi;
   if (!parameter) {
-    battery_decode(0x5000, 0x1900, 0xC800, 0, 0, &battery);
-    connected = true;
-    LOG("test battery %s", publishBattery() ? "published" : "FAILED");
-    static Health health;
-    while (recording()) { health.write(); IOSleep(2000); }
+    battery_decode(0x5000, 0x1900, 0xC800, 0, 0, &latest.battery);
+    latest.powered = true;
+    LOG("test battery %s", publishBattery(latest.battery, true) ? "published" : "FAILED");
+    startHealth();
+    for (; batch; IOSleep(2000)) recordHealth();
     return;
   }
   if (!isThisChip()) return;
+  startHealth();
+  launch(watchHeat);
+  launch(watchBattery);
   if (!spmi.start()) return LOG("no access to the power chip");
   launch(watchButtons, &spmi);
-  launch(watchPower, nullptr);
 }
 }  // namespace
+
+// 关机时由 Gts7lPlatform 调用，可以重复调用，不能在中断里调用。从此不再开始写状态记录，等正在进行的一次写完、关闭文件。
+// 返回是否在这么多毫秒内写完；没有写完时文件还开着，数据卷不能卸载
+extern "C" bool gts7l_health_stop(unsigned milliseconds) {
+  uint64_t deadline;
+  clock_interval_to_deadline(milliseconds, kMillisecondScale, &deadline);
+  lease_close(&health);
+  while (!lease_idle(&health) && mach_absolute_time() < deadline) IOSleep(5);
+  const bool idle = lease_idle(&health);
+  if (batch) LOG("health records %s", idle ? "stopped" : "still being written");
+  return idle;
+}
 
 // 由 Gts7lPlatform 在 bsd_init 里调用
 extern "C" void gts7l_power_start(void) {
   uint32_t mode = 0;
-  if (PE_parse_boot_argn("gts7l-power", &mode, sizeof(mode)) && mode) launch(run, reinterpret_cast<void *>(static_cast<uintptr_t>(mode == 1)));
+  if (PE_parse_boot_argn("gts7l-power", &mode, sizeof(mode)) && mode && (lock = IOSimpleLockAlloc())) launch(run, reinterpret_cast<void *>(static_cast<uintptr_t>(mode == 1)));
 }
 
 // 内核初始化日历之后、launchd 启动之前调用（data-volume.patch）。更早设置会被内核的日历初始化覆盖

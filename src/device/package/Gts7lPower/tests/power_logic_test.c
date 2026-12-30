@@ -1,9 +1,22 @@
-// 编译：gcc -Wall -Wextra -Werror -fsanitize=address,undefined -I.. power_logic_test.c ../PowerLogic.c
+// 运行：run.sh
 #include "PowerLogic.h"
+#include <pthread.h>
 #include <stdio.h>
 
 static int checks, failures;
 #define CHECK(x) do { checks++; if (!(x)) { failures++; printf("%d: %s\n", __LINE__, #x); } } while (0)
+
+// ---- 收回 ----
+static struct lease shared;
+static int owner, clashes;
+static void *borrow(void *unused) {
+  while (lease_enter(&shared)) {
+    if (__atomic_exchange_n(&owner, 1, __ATOMIC_SEQ_CST)) __atomic_add_fetch(&clashes, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&owner, 0, __ATOMIC_SEQ_CST);
+    lease_leave(&shared);
+  }
+  return unused;
+}
 
 int main(void) {
   struct battery_state s;
@@ -15,7 +28,7 @@ int main(void) {
   CHECK(!battery_decode(0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, &s));
   CHECK(!battery_decode(0x3200, 0x7000, 0xC800, 0, 0, &s));                        // 112 度
 
-  struct button_filter f = {0, 0};
+  struct button_filter f = {0};
   uint8_t stable = 9;
   CHECK(!buttons_changed(&f, 0, &stable) && stable == 0);
   CHECK(!buttons_changed(&f, 2, &stable) && stable == 0);                          // 第一次读到
@@ -33,6 +46,62 @@ int main(void) {
   CHECK(temperature_decode(452) == INT32_MIN);
   CHECK(throttle_rows(0, 600, 16) == 0 && throttle_rows(0, 860, 16) == 1 && throttle_rows(4, 960, 16) == 7);
   CHECK(throttle_rows(16, 990, 16) == 16 && throttle_rows(5, 800, 16) == 5 && throttle_rows(5, 740, 16) == 4);
-  printf("%d 项检查，%d 项失败\n", checks, failures);
+
+  // 温控：图形核心热、处理器不热时也要降；处理器一直读不到时先降一半，期间不恢复，读到以后逐档恢复
+  {
+    struct throttle t = {0};
+    for (int i = 1; i <= 3; i++) CHECK(throttle_step(&t, 680, 980, 500, 16) == 3 * i);
+    CHECK(throttle_step(&t, 680, 800, 500, 16) == 9 && throttle_step(&t, 680, 740, 500, 16) == 8);
+    CHECK(throttle_step(&t, INT32_MIN, 500, 500, 16) == 8 && throttle_step(&t, INT32_MIN, 960, 500, 16) == 11);
+    t = (struct throttle){0};
+    for (int i = 1; i <= 10; i++) CHECK(throttle_step(&t, INT32_MIN, INT32_MIN, INT32_MIN, 16) == (i < THROTTLE_BLIND ? 0 : 8));
+    CHECK(throttle_step(&t, 500, INT32_MIN, 400, 16) == 7 && throttle_step(&t, 500, 480, 400, 16) == 6);
+    CHECK(throttle_step(&t, INT32_MIN, 480, 400, 16) == 6);                           // 只有一次读不到
+    t = (struct throttle){0};
+    for (int i = 0; i < 100; i++) CHECK(throttle_step(&t, 480, INT32_MIN, 450, 16) == 0);
+  }
+  // 采样时刻：正常时间隔不变，耽误了就跳过，不会连着补
+  CHECK(next_tick(1000, 1003, 1000) == 2000 && next_tick(1000, 1999, 1000) == 2000 && next_tick(1000, 2000, 1000) == 3000 && next_tick(1000, 6400, 1000) == 7000);
+
+  // 状态记录：按顺序写出，放满时丢最旧的并计数，写的期间被挤掉的不算丢
+  {
+    static struct health_ring ring;
+    static struct health_sample out[HEALTH_SAMPLES];
+    struct health_sample one = {0};
+    uint64_t from;
+    CHECK(health_peek(&ring, out, HEALTH_SAMPLES, &from) == 0);
+    for (one.second = 0; one.second < 10; one.second++) health_push(&ring, &one);
+    CHECK(health_peek(&ring, out, 4, &from) == 4 && from == 0 && out[0].second == 0 && out[3].second == 3);
+    CHECK(health_peek(&ring, out, HEALTH_SAMPLES, &from) == 10);                      // 没有写成时不会少
+    health_written(&ring, 0, 4);
+    CHECK(health_peek(&ring, out, HEALTH_SAMPLES, &from) == 6 && from == 4 && out[0].second == 4 && out[5].second == 9 && !ring.lost);
+    for (; one.second < 10 + HEALTH_SAMPLES; one.second++) health_push(&ring, &one);  // 写盘很慢，又来了 64 条
+    CHECK(ring.lost == 6);
+    health_written(&ring, 4, 6);
+    CHECK(ring.lost == 0 && health_peek(&ring, out, HEALTH_SAMPLES, &from) == HEALTH_SAMPLES && from == 10 && out[0].second == 10);
+    for (; one.second < 200; one.second++) health_push(&ring, &one);
+    CHECK(ring.lost == 200 - 10 - HEALTH_SAMPLES);
+    health_written(&ring, 10, HEALTH_SAMPLES);
+    CHECK(ring.lost == 200 - 10 - 2 * HEALTH_SAMPLES);                               // 刚写好的 64 条不算
+    CHECK(health_peek(&ring, out, HEALTH_SAMPLES, &from) == HEALTH_SAMPLES && out[HEALTH_SAMPLES - 1].second == 199);
+    health_written(&ring, from, HEALTH_SAMPLES);
+    CHECK(health_peek(&ring, out, HEALTH_SAMPLES, &from) == 0 && ring.first == ring.next);
+  }
+
+  // 收回：关上以后等到 idle，对方就再也不会用
+  for (int i = 0; i < 200; i++) {
+    pthread_t thread;
+    shared = (struct lease){0};
+    CHECK(pthread_create(&thread, NULL, borrow, NULL) == 0);
+    for (volatile int n = 0; n < i * 50; n++) {}
+    lease_close(&shared);
+    while (!lease_idle(&shared)) {}
+    CHECK(!__atomic_exchange_n(&owner, 1, __ATOMIC_SEQ_CST));
+    CHECK(!lease_enter(&shared) && lease_idle(&shared));
+    pthread_join(thread, NULL);
+    __atomic_store_n(&owner, 0, __ATOMIC_SEQ_CST);
+  }
+  CHECK(clashes == 0);
+  printf("%s：%d 项检查，%d 项失败\n", failures ? "FAIL" : "PASS", checks, failures);
   return failures != 0;
 }
