@@ -104,6 +104,10 @@ static void declare(struct stream *s, const struct camera_stream *camera) {
   put(size, CFSTR("width"), number(NATIVE_WIDTH));
   put(size, CFSTR("height"), number(NATIVE_HEIGHT));
   add_collection(v, CFSTR("SensorDimensions"), false, size);
+  // 系统按 sensorID 在 CMCapture 的 CameraSetup.plist 里找处理参数，找不到时用默认的；没有这一项时整个查找都放弃
+  CFMutableDictionaryRef module = dictionary();
+  put(module, CFSTR("sensorID"), number((int32_t)camera->sensor));
+  add_collection(v, CFSTR("ModuleInfo"), false, module);
   add_collection(v, CFSTR("VideoOutputConfigurations"), true, NULL);
   add_collection(v, CFSTR("VideoOutputHandlers"), true, NULL);
   add_collection(v, CFSTR("VideoOutputsEnabled"), true, dictionary());
@@ -316,8 +320,8 @@ static void *run(void *context) {
       for (int i = 0; i < OUTPUTS; i++) deliver(s, i, &c, &picture, when, metadata);
       CFRelease(metadata);
       if (++frames == 1 || frames == 30 || !(frames % 300)) {
-        link_log("frame %u (sequence %u, %u dropped): %llu ticks to develop, luma %u, bright %u, exposure %u lines gain %u, balance %u %u, sent %u %u %u, failed %u",
-                 frames, f.sequence, f.dropped, spent / frames, stats.luma, stats.bright, e.lines, e.gain, e.balance.red, e.balance.blue,
+        link_log("frame %u (sequence %u, %u dropped): %llu us to develop, luma %u, bright %u, exposure %u lines gain %u, balance %u %u, sent %u %u %u, failed %u",
+                 frames, f.sequence, f.dropped, microseconds(spent) / frames, stats.luma, stats.bright, e.lines, e.gain, e.balance.red, e.balance.blue,
                  s->outputs[0].sent, s->outputs[1].sent, s->outputs[2].sent, s->outputs[0].failed);
       }
     }

@@ -148,3 +148,11 @@ void *memset(void *, int, size_t);
 int snprintf(char *, size_t, const char *, ...) __attribute__((format(printf, 3, 4)));
 int vsnprintf(char *, size_t, const char *, __builtin_va_list);
 uint64_t mach_absolute_time(void);
+struct timebase { uint32_t numer, denom; };
+int mach_timebase_info(struct timebase *);
+// 平板的计时器是 19.2 MHz，苹果的设备是 24 MHz，所以每次都问系统
+static inline uint64_t microseconds(uint64_t ticks) {
+  struct timebase t = {1, 1};
+  mach_timebase_info(&t);
+  return ticks * t.numer / t.denom / 1000;
+}
