@@ -126,14 +126,20 @@ const struct qrtr_service *qrtr_find(const struct qrtr *q, uint32_t service) {
   for (uint32_t i = 0; i < q->count; i++) if (q->services[i].service == service) return &q->services[i];
   return NULL;
 }
-int qrtr_send(struct qrtr *q, uint32_t node, uint32_t port, uint32_t fromPort, const uint8_t *data, size_t bytes) {
-  uint8_t message[QRTR_HEADER + 2048];
-  if (bytes > 2048) return 0;
+size_t qrtr_data(struct qrtr *q, uint8_t *message, size_t room, uint32_t node, uint32_t port, uint32_t fromPort, const uint8_t *data, size_t bytes) {
+  if (bytes > mostData) return 0;
   const struct qrtr_packet p = {QRTR_DATA, QRTR_LOCAL_NODE, fromPort, node, port, (q->sent + 1) % 5 == 0, (uint32_t)bytes, data};
-  const size_t length = qrtr_write(message, sizeof message, &p);
-  if (!length || !q->send(q->context, message, length)) return 0;
-  q->sent++;
-  return 1;
+  const size_t length = qrtr_write(message, room, &p);
+  if (length) q->sent++;
+  return length;
+}
+int qrtr_send(struct qrtr *q, uint32_t node, uint32_t port, uint32_t fromPort, const uint8_t *data, size_t bytes) {
+  uint8_t message[QRTR_HEADER + QRTR_DATA_MOST];
+  const size_t length = qrtr_data(q, message, sizeof message, node, port, fromPort, data, bytes);
+  if (!length) return 0;
+  if (q->send(q->context, message, length)) return 1;
+  q->sent--;
+  return 0;
 }
 
 int qmi_read(const uint8_t *data, size_t bytes, struct qmi_message *m) {

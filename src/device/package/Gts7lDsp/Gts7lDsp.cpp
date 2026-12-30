@@ -133,7 +133,7 @@ DspChannel *dsp_open(Processor which, const char *name, DspReceive receive, void
   static const struct glink_need need[] = {{0x200, 0x14}, {0x1000, 2}};   // 前一组是设备树给音频通道的数量
   const auto index = static_cast<unsigned>(which);
   if (index > 1 || !receive || !dsp_start(which)) return nullptr;
-  return links[index].open(name, need, 2, receive, context);
+  return links[index].open(name, need, 2, receive, context, true);
 }
 
 // 由 Gts7lPlatform 在 bsd_init 里调用

@@ -46,7 +46,7 @@ bool Link::openGlink() { return true; }
 bool Link::openNetwork() { return true; }
 unsigned Link::waitProcess(unsigned) { return 0; }
 void Link::interrupted(unsigned) {}
-DspChannel *Link::open(const char *, const struct glink_need *, unsigned, DspReceive, void *) { return nullptr; }
+DspChannel *Link::open(const char *, const struct glink_need *, unsigned, DspReceive, void *, bool) { return nullptr; }
 }  // namespace dsp
 
 // 5 秒以内没有返回就是被拖住了

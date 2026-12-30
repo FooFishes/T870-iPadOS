@@ -1,10 +1,14 @@
 // dsp_sensors_test.cpp 用的内核函数和 SMMU。时间比真的快 speed 倍
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include "start_fakes.h"
 
-constexpr unsigned speed = 50;
+#ifndef SPEED
+#define SPEED 50
+#endif
+constexpr unsigned speed = SPEED;
 typedef uint64_t AbsoluteTime, IOByteCount;
 typedef uint32_t IOOptionBits;
 enum { THREAD_TIMED_OUT = 1, kMillisecondScale = 1000000, kIODirectionInOut = 3, kIOMapWriteCombineCache = 0, kIOMemoryPhysicallyContiguous = 0, kIOMemoryMapperNone = 0 };
@@ -21,9 +25,10 @@ inline int IOLockSleepDeadline(IOLock *l, const void *, AbsoluteTime until, int)
   l->changed.wait_for(l->mutex, std::chrono::nanoseconds((until - now) / speed));
   return mach_absolute_time() >= until ? THREAD_TIMED_OUT : 0;
 }
-inline void *IOMallocData(size_t bytes) { return malloc(bytes); }
-inline void *IOMallocZeroData(size_t bytes) { return calloc(1, bytes); }
-inline void IOFreeData(void *data, size_t) { free(data); }
+inline std::atomic<size_t> allocated;                       // 还没有释放的字节数
+inline void *IOMallocData(size_t bytes) { allocated += bytes; return malloc(bytes); }
+inline void *IOMallocZeroData(size_t bytes) { allocated += bytes; return calloc(1, bytes); }
+inline void IOFreeData(void *data, size_t bytes) { allocated -= bytes; free(data); }
 inline void barrier() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 struct IOBufferMemoryDescriptor {

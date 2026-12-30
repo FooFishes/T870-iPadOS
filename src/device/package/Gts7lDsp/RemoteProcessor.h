@@ -11,8 +11,8 @@ enum class Processor { audio, sensors };
 // 启动参数 gts7l-dsp 限制能走到哪一步，不够时返回 false，见 Gts7lDsp.cpp
 bool dsp_start(Processor);
 
-// 收到一条完整的消息。在这个驱动自己的线程里调用，不在中断里；可以在里面调用 dsp_send，不要久等。
-// data 只在调用期间有效
+// 收到一条完整的消息。每条通道有自己的线程，按到达的顺序一条一条调用，不在中断里，也不持有锁；可以在里面调用 dsp_send。
+// 慢了只耽误这条通道自己。data 只在调用期间有效
 typedef void (*DspReceive)(void *context, const void *data, size_t size);
 
 // 处理器里提供服务的进程（ADSP 的音频进程、SLPI 的传感器进程）比处理器本身晚就绪，在那以前发给它的消息会被丢掉或者拒绝。
