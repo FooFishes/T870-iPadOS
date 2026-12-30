@@ -8,7 +8,7 @@
 //
 // 启动参数
 //   gts7l-power=1        启用
-//   gts7l-power=2        不接触硬件，发布一个 80% 的电池（QEMU 测试用）
+//   gts7l-power=2        不接触硬件，发布一个 80% 的电池，并照常写 gts7l-health.txt（QEMU 测试用）
 //   gts7l-clock=N        RTC 计数加上 N 等于 UTC 秒数
 //   gts7l-health=1       每 2 秒把温度、电池和频率写进 /private/var/gts7l-health.txt 并落盘，用来查突然断电的原因
 #include <IOKit/IOLib.h>
@@ -17,6 +17,7 @@
 #include <pexpert/pexpert.h>
 #include "../Gts7lTouch/I2cBus.h"
 #include "PowerLogic.h"
+#include "PowerOff.h"
 #include "Spmi.h"
 extern "C" {
 #include <kern/clock.h>
@@ -131,16 +132,17 @@ Gts7lBattery *publishBattery() {
 
 // ---- 记录 ----
 
-// 每条记录 128 字节，接着上一条写，写完落盘。突然断电时，最后一条就是断电前 2 秒之内的状态
+// 每条记录 128 字节，接着上一条写，写完落盘。突然断电时，最后一条就是断电前 2 秒之内的状态。
+// 每次写完都要关闭文件：vnode_open 得到的引用不放开，关机时卸载数据卷会一直等它（vnode_drain 没有期限）
 class Health {
   static constexpr int lineBytes = 128;
-  vnode_t file = nullptr;
   off_t at = 0;
 
 public:
   void write() {
     vfs_context_t context = vfs_context_kernel();
-    if (!file && vnode_open("/private/var/gts7l-health.txt", O_CREAT | FWRITE, 0644, VNODE_LOOKUP_NOFOLLOW, &file, context)) { file = nullptr; return; }
+    vnode_t file = nullptr;
+    if (vnode_open("/private/var/gts7l-health.txt", O_CREAT | FWRITE, 0644, VNODE_LOOKUP_NOFOLLOW, &file, context)) return;
     if (!at) { // vnode_open 不处理 O_TRUNC，不清空会留下上一次的内容
       struct vnode_attr attributes;
       VATTR_INIT(&attributes);
@@ -153,9 +155,11 @@ public:
     memset(line + used, ' ', static_cast<size_t>(lineBytes - used));
     line[lineBytes - 1] = '\n';
     int left = 0;
-    if (vn_rdwr(UIO_WRITE, file, line, lineBytes, at, UIO_SYSSPACE, IO_NODELOCKED | IO_SYNC, vfs_context_ucred(context), &left, vfs_context_proc(context)) || left) return;
-    at += lineBytes;
-    VNOP_IOCTL(file, F_FULLFSYNC, nullptr, 0, context);
+    if (vn_rdwr(UIO_WRITE, file, line, lineBytes, at, UIO_SYSSPACE, IO_NODELOCKED | IO_SYNC, vfs_context_ucred(context), &left, vfs_context_proc(context)) == 0 && !left) {
+      at += lineBytes;
+      VNOP_IOCTL(file, F_FULLFSYNC, nullptr, 0, context);
+    }
+    vnode_close(file, FWRITE, context);
   }
 };
 
@@ -166,8 +170,9 @@ void watchButtons(void *parameter, wait_result_t) {
   const int power = spmi->channel(0, 0x08), pins = spmi->channel(4, 0xc2);
   struct button_filter filter = {};
   LOG("buttons on channels %d and %d", power, pins);
+  powerOffStart(spmi, power);
   if (power < 0 || pins < 0) return;
-  for (;; IOSleep(20)) {
+  for (; !powerOffStopping(); IOSleep(20)) {
     uint32_t state, up;
     uint8_t pressed;
     if (!spmi->read(power, 0x10, 1, &state) || !spmi->read(pins, 0x08, 1, &up)) continue;
@@ -177,12 +182,16 @@ void watchButtons(void *parameter, wait_result_t) {
   }
 }
 
+bool recording() {
+  uint32_t record = 0;
+  return PE_parse_boot_argn("gts7l-health", &record, sizeof(record)) && record;
+}
+
 void watchPower(void *, wait_result_t) {
   static Sensors sensors;
   static FuelGauge gauge;
   static Health health;
-  uint32_t record = 0;
-  PE_parse_boot_argn("gts7l-health", &record, sizeof(record));
+  const bool record = recording();
   const bool sensing = sensors.start(), measuring = gauge.start();
   Gts7lBattery *source = nullptr;
   const int limit = gts7l_cpufreq_reduce(0);
@@ -229,6 +238,8 @@ void run(void *parameter, wait_result_t) {
     battery_decode(0x5000, 0x1900, 0xC800, 0, 0, &battery);
     connected = true;
     LOG("test battery %s", publishBattery() ? "published" : "FAILED");
+    static Health health;
+    while (recording()) { health.write(); IOSleep(2000); }
     return;
   }
   if (!isThisChip()) return;

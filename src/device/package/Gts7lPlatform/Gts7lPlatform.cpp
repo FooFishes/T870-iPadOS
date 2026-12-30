@@ -52,11 +52,13 @@ static void spin (unsigned milliseconds)
 
 extern "C" void gts7l_last_write (unsigned type);  // LastLog.cpp
 extern "C" void gts7l_last_start (void);
+extern "C" void gts7l_power_off_show (void);  // package/Gts7lPower
 
 static int haltRestart (unsigned int type)
 {
   const bool restart = type == kPERestartCPU || type == kPEPanicRestartCPU;
   if (!restart && type != kPEHaltCPU) { return 0; }
+  if (!restart) { gts7l_power_off_show (); }
   gts7l_last_write (type);
   __asm__ volatile ("dsb sy");
   if (restart && psHold) {
@@ -210,6 +212,7 @@ extern "C" void gts7l_trace_start (void);  // SyscallTrace.cpp
 extern "C" void gts7l_stuck_start (void);
 extern "C" void gts7l_top_start (void);  // SyscallTrace.cpp
 extern "C" void gts7l_swap_start (void);  // SwapFile.cpp
+extern "C" void gts7l_shutdown_start (void);  // Shutdown.cpp
 extern "C" void gts7l_cpufreq_start (void);  // CpuFrequency.cpp
 extern "C" void gts7l_ufs_start (void);  // package/Gts7lUfs
 extern "C" void gts7l_touch_start (void);  // package/Gts7lTouch
@@ -294,6 +297,7 @@ extern "C" void gts7l_platform_start (void)
   gts7l_stuck_start ();
   gts7l_top_start ();
   gts7l_swap_start ();
+  gts7l_shutdown_start ();
 
   thread_t  thread;
   if (kernel_thread_start (LogCores, nullptr, &thread) == KERN_SUCCESS) {

@@ -1,0 +1,38 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8290,6 +8290,15 @@
+ 	/* The platform expert reports no time, so the calendar still starts in 1970 here. */
+ 	extern void gts7l_clock_start(void);
+ 	gts7l_clock_start();
++	/* At shutdown the kernel first unmounts every volume that is not marked as belonging to the system, and stops launchd
++	 * only after that. SystemOS holds the libraries launchd runs from: without the mark, the next page launchd touches is
++	 * gone, it dies, and the kernel panics and restarts instead of switching off. */
++	vnode_t upper = NULLVP;
++	if (vnode_lookup("/", 0, &upper, vfs_context_current()) == 0) {
++		vfs_setmntsystem(vnode_mount(upper));
++		printf("gts7l: %s stays until launchd has stopped\n", vfs_statfs(vnode_mount(upper))->f_mntfromname);
++		vnode_put(upper);
++	}
+ 	/* Weather, Notes, Calendar and the other removable apps ship in the system volume's own /private/var, which the data
+ 	 * volume is about to cover. A restore copies them into the data volume and installs them during the first setup, which
+ 	 * is skipped here. As built-in apps they need no copy and no installation. gts7l-apps=0 leaves them out. */
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -4253,8 +4253,15 @@
+ 	mntname = zalloc_flags(ZV_NAMEI, Z_WAITOK | Z_NOFAIL);
+ 	strlcpy(mntname, mp->mnt_vfsstat.f_mntonname, MAXPATHLEN);
+ 
+-	if (uip->u_only_non_system
+-	    && ((mp->mnt_flag & MNT_ROOTFS) || (mp->mnt_kern_flag & MNTK_SYSTEM))) { //MNTK_BACKS_ROOT
++	/*
++	 * The root is a union of two read-only volumes here. Taking it apart releases the vnode of the root once too often,
++	 * which panics and restarts the tablet instead of switching it off. Nothing is left to write on volumes that are
++	 * read-only or have no disk, so gts7l-shutdown-keep=1 leaves them mounted.
++	 */
++	int keep = 0;
++	PE_parse_boot_argn("gts7l-shutdown-keep", &keep, sizeof(keep));
++	if ((uip->u_only_non_system || (keep && ((mp->mnt_flag & MNT_RDONLY) || mp->mnt_devvp == NULLVP)))
++	    && ((mp->mnt_flag & MNT_ROOTFS) || (mp->mnt_kern_flag & MNTK_SYSTEM))) { //MNTK_BACKS_ROOT
+ 		printf("unmount(%d) %s skipped\n", uip->u_only_non_system, mntname);
+ 		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
+ 	} else {
