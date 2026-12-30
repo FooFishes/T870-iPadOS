@@ -29,6 +29,7 @@ python3 src/uefi/select-dtb.py t870/backup/partitions/boot.img t870/firmware/boo
 src/uefi/build.sh setup
 src/uefi/build.sh qemu    # 模拟器测试
 src/uefi/build.sh boot    # 真机用的镜像
+src/uefi/build.sh daily   # 平时使用的镜像：打开所有验证过的功能，不自动重启
 ```
 
 ## 日志

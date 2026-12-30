@@ -2,10 +2,12 @@
 # 在 WSL 里编译自己的 UEFI，并打包 boot 镜像。只做编译，不接触平板。
 #   build.sh setup   取 Mu-Silicium 和 EDK2 子模块，打补丁
 #   build.sh boot    编译固件，打包 payload 和真机用的 boot 镜像
+#   build.sh daily   同 boot，内核参数是真机验证过的一整套，不自动重启，平时使用
 #   build.sh qemu [内核参数...]  编译 QEMU 测试版并运行，每个参数是一项测试；SECONDS_TO_RUN 为运行秒数
 #   build.sh root [内核参数]     编译 QEMU 测试版，从 SYSTEM_DISK（src/system/make-disk.py 的输出）启动
 # 环境变量：CORE 是 src/kernel/build.sh 编译好内核的 UniXNU 目录，UEFI 是 Mu-Silicium 目录，
 #           VENV 是装有 edk2-pytool 的 Python 环境，OUT_DIR 存放结果，
+#           CLOCK_OFFSET 是平板时钟芯片的读数与 UTC 秒数之差（daily 用，见 gts7l-clock），
 #           PLUGIN 是 src/metal/build-plugin.sh 编译的 Metal 插件，没有时不影响打包
 # 系统软件包：nasm acpica-tools uuid-dev mtools device-tree-compiler clang lld llvm；QEMU 测试另需 qemu-system-arm
 set -euo pipefail
@@ -21,6 +23,8 @@ UEFI_REV=e97f9b0
 DTB=$IPADOS/t870/firmware/boot/base.dtb
 SEED=$IPADOS/t870/firmware/boot/chip-seed
 BUILD=$CORE/out/gts7lwifi/ipados-17.7.11-21H461/gts7lwifi
+# 每一项都在真机上单独验证过，含义见 src/device/README.md
+DAILY_ARGS='"ps-hold=0xc264000", "gts7l-pmgr=1", "gts7l-ufs=2", "gts7l-touch=1", "gts7l-gpu=10", "gpu-prime=0", "fb-gpu=1", "gts7l-power=1", "gts7l-health=1", "gts7l-last=1", "gts7l-wifi=1", "gts7l-bluetooth=2", "gts7l-cpufreq=3", "gts7l-memory-bus=1", "kern.swap_all_apps=1", "vm_compressor=4", "gts7l-swap=1", "gts7l-flip=3", "gts7l-watchdog=30"'
 QEMU_DEFAULT_ARGS='"autoreset=30", "gts7l-pmgr=1", "gts7l-ufs=0"'
 export NO_COLOR=1 CLANG_BIN=${CLANG_BIN:-/usr/bin} PATH=$VENV/bin:$PATH
 
@@ -120,6 +124,7 @@ case ${1:-} in
     fi
     firmware QEMU_TEST=0; pack boot.img
     ;;
+  daily) exec bash "$0" boot "$DAILY_ARGS${CLOCK_OFFSET:+, \"gts7l-clock=$CLOCK_OFFSET\"}" ;;
   qemu)
     # 每个参数是一项测试的内核参数，不给时用默认参数。先依次打包，再同时运行
     qemu_device; firmware QEMU_TEST=1
@@ -149,5 +154,5 @@ case ${1:-} in
       --kernel "$BUILD/kernel/kernel.macho" --ufs "$SYSTEM_DISK" --overlay
     [ "$before" = "$(stat -c '%Y %s' "$SYSTEM_DISK")" ] && echo "系统盘没有被改动"
     ;;
-  *) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 2 ;;
+  *) sed -n '2,13s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac
