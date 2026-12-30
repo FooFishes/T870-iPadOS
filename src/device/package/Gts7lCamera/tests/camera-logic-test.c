@@ -229,6 +229,40 @@ static void check_claims(void) {
 
 // 登记表里的一项，和每次打开时的取舍
 static void check_mapping(void) {
+  // 某个编号会走到哪里：看整张表，不是只看自己写的那一项
+  {
+    enum { ours = 12, valid = 1u << 31, either = 0x400u << 16 };
+    const struct stream_claim c[] = {{0x800, true, true, true}, {0x840, true, true, true}, {0x801, false, false, false}};
+    uint32_t match[6] = {valid | either | 0x800, valid | either | 0x840, 0, 0, 0, 0}, target[6] = {ours, ours, 0, 0, 0, 0};
+    uint16_t bad = 1;
+    CHECK(stream_look(match, target, 6, 0x800, ours) == STREAM_OURS && stream_look(match, target, 6, 0xc40, ours) == STREAM_OURS && stream_look(match, target, 6, 0x801, ours) == STREAM_NONE);
+    CHECK(streams_ours(match, target, 6, c, 3, 0x400, ours, false, &bad) && !bad);
+    // 回滚不完整：0x800 和 0xc00 各匹配两项，不管多出来的一项指向哪里
+    match[4] = valid | either | 0x800;
+    for (target[4] = 0; target[4] <= ours; target[4] += ours) {
+      CHECK(stream_look(match, target, 6, 0x800, ours) == STREAM_TWICE && stream_look(match, target, 6, 0xc00, ours) == STREAM_TWICE && stream_look(match, target, 6, 0x840, ours) == STREAM_OURS);
+      CHECK(!streams_ours(match, target, 6, c, 3, 0x400, ours, false, &bad) && bad == 0x800 && !streams_ours(match, target, 6, c, 3, 0x400, ours, true, &bad));
+    }
+    // 别人加的一项只匹配 0x800，另一半和另一个编号不受影响
+    match[4] = valid | 0x800; target[4] = 3;
+    CHECK(stream_look(match, target, 6, 0x800, ours) == STREAM_TWICE && stream_look(match, target, 6, 0xc00, ours) == STREAM_OURS);
+    match[4] = valid | 0xc40;
+    CHECK(!streams_ours(match, target, 6, c, 3, 0x400, ours, false, &bad) && bad == 0xc40);
+    match[4] &= ~valid;                                          // 没有启用的一项不算
+    CHECK(streams_ours(match, target, 6, c, 3, 0x400, ours, false, &bad));
+    // 不需要的编号被别人用着，不妨碍
+    match[4] = valid | 0x801;
+    CHECK(streams_ours(match, target, 6, c, 3, 0x400, ours, false, &bad) && stream_look(match, target, 6, 0x801, ours) == STREAM_ELSEWHERE);
+    match[4] = 0;
+    // 只有一项，但不经映射、出错，或者用别的表
+    for (unsigned kind = 0; kind < 4; kind++) {
+      target[1] = kind << 16 | (kind ? ours : 3);
+      CHECK(stream_look(match, target, 6, 0x840, ours) == STREAM_ELSEWHERE && !streams_ours(match, target, 6, c, 3, 0x400, ours, true, &bad) && bad == 0x840);
+    }
+    // 还缺的：登记之前可以，开始写之前不行
+    match[1] = 0;
+    CHECK(streams_ours(match, target, 6, c, 3, 0x400, ours, true, &bad) && !streams_ours(match, target, 6, c, 3, 0x400, ours, false, &bad) && bad == 0x840);
+  }
   const uint32_t match = 1u << 31 | 0x400u << 16 | 0x800, target = 5;
   CHECK(entry_look(match, target, match, target) == ENTRY_OURS && entry_look(match, target | 0x3f00ff00, match, target) == ENTRY_OURS);
   CHECK(entry_look(match, 6, match, target) == ENTRY_AWAY && entry_look(match, target | 1u << 16, match, target) == ENTRY_AWAY && entry_look(match, target | 2u << 16, match, target) == ENTRY_AWAY);

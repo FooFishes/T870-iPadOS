@@ -69,6 +69,12 @@ void claim_lost(struct stream_claim *claims, unsigned count, uint16_t half, uint
 // 登记表里的一项还是不是我们写的。match：匹配哪些编号；target：用哪张映射表。都是寄存器里的原样
 enum entry_state { ENTRY_OURS, ENTRY_AWAY, ENTRY_GONE };         // 还是；编号还是我们的，却指向别处；编号已经不是我们的
 enum entry_state entry_look(uint32_t match, uint32_t target, uint32_t our_match, uint32_t our_target);
+// 硬件用某个编号访问内存时会走到哪里。match 和 target 是整张登记表：没有一项匹配；只有一项，用的是我们的表；只有一项，用别的表或者不经映射；不止一项
+enum stream_state { STREAM_NONE, STREAM_OURS, STREAM_ELSEWHERE, STREAM_TWICE };
+enum stream_state stream_look(const uint32_t *match, const uint32_t *target, unsigned entries, uint16_t stream, uint32_t our_target);
+// 需要的编号是不是都走到我们的表。missing：还没有登记的也可以，用在登记之前。bad：第一个不行的编号，都行时是 0
+bool streams_ours(const uint32_t *match, const uint32_t *target, unsigned entries, const struct stream_claim *claims, unsigned count, uint16_t half, uint32_t our_target,
+                  bool missing, uint16_t *bad);
 // 每次打开相机时，按刚读到的内容决定怎么做
 struct mapping {
   bool table;                                                    // 映射表启用过，而且还是我们写的那张

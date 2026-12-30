@@ -294,6 +294,65 @@ static void reopening(Client &a) {
   }
 }
 
+// 只有核对过整张表才能开始写内存：每个需要的编号正好匹配一项，那一项用的是我们的表
+static void doubting(Client &a) {
+  auto refused = [&a] {
+    const int placed = hardware.placed, tried = hardware.refused;
+    uint32_t match[16], target[16];
+    memcpy(match, hardware.match, sizeof match); memcpy(target, hardware.target, sizeof target);
+    clear();
+    a.start(0, kIOReturnIOError);
+    CHECK(!hardware.writing && !hardware.count("writer on"));
+    // 弄不清时保留现场，一项也不写
+    CHECK(hardware.placed == placed && hardware.refused == tried && !memcmp(match, hardware.match, sizeof match) && !memcmp(target, hardware.target, sizeof target));
+  };
+  const unsigned bank = hardware.target[15] & 0xff;
+  CHECK(registered() && !hardware.match[0]);
+  // 相机关着的时候多了一项：匹配其中一个编号或者两个，指向别处或者我们的表，都不能开始。它不见了就能用
+  for (uint32_t extra : {gpu_smr(0x800, 0), gpu_smr(0xc00, 0), gpu_smr(0x840, 0x400), gpu_smr(0, 0x7fff)})
+    for (uint32_t target : {0u, bank, 1u << 16}) {
+      hardware.match[0] = extra; hardware.target[0] = target;
+      refused();
+      refused();
+      hardware.match[0] = hardware.target[0] = 0;
+      a.call(CAMERA_STOP, {a.start()});
+      CHECK(registered());
+    }
+  // 多出来的一项与相机无关
+  hardware.match[0] = gpu_smr(0x1000, 0x400);
+  a.call(CAMERA_STOP, {a.start()});
+  hardware.match[0] = 0;
+  // 别人占着需要的编号时，其余的也不登记
+  uint32_t match[16];
+  memcpy(match, hardware.match, sizeof match);
+  memset(hardware.match, 0, sizeof hardware.match);
+  hardware.match[0] = gpu_smr(0xc00, 0);
+  refused();
+  hardware.match[0] = 0;
+  // 被拒绝，但恢复了原样：换一项再试
+  hardware.refuse = 1;
+  int tried = hardware.refused;
+  a.call(CAMERA_STOP, {a.start()});
+  CHECK(registered() && hardware.refused == tried + 1);
+  // 被拒绝，编号却留在了表里：这一次到此为止，不写别的项。以后每次也不能开始，直到它不见
+  for (int nth = 0; nth < 2; nth++) {
+    memset(hardware.match, 0, sizeof hardware.match);
+    hardware.residue = true;
+    hardware.refuse = 1;
+    tried = hardware.refused;
+    const int placed = hardware.placed;
+    memset(hardware.target, 0, sizeof hardware.target);
+    a.start(0, kIOReturnIOError);
+    CHECK(!hardware.writing && hardware.refused == tried + 1 && hardware.placed == placed);
+    hardware.residue = false;
+    refused();
+    refused();
+    memset(hardware.match, 0, sizeof hardware.match);
+    a.call(CAMERA_STOP, {a.start()});
+    CHECK(registered());
+  }
+}
+
 // 启用映射表失败可能占掉一张，所以三次之后不再试。放在最后：这之后相机打不开了
 static void exhausting(Client &a) {
   const int programmed = hardware.programmed;
@@ -356,6 +415,7 @@ int main() {
   failing(a);
   remapping(a);
   reopening(a);
+  doubting(a);
   rates(a);
   exhausting(a);
   puts(failures ? "FAILED" : "all checks passed");

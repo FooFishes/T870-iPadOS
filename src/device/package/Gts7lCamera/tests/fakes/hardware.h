@@ -13,6 +13,8 @@ struct Hardware {
   uint32_t match[16] = {}, target[16] = {};      // SMMU 里实际的登记
   bool bank = false;                             // SMMU 里的映射表还是我们写的那张
   int programmed = 0, placed = 0;
+  int refuse = 0, refused = 0;                   // 接下来有几次登记被拒绝；一共拒绝过几次
+  bool residue = false;                          // 被拒绝之后，编号留在了登记表里，没有恢复
   void step(const std::string &s) { std::lock_guard<std::recursive_mutex> hold(mutex); steps.push_back(s); }
   int count(const char *s) { std::lock_guard<std::recursive_mutex> hold(mutex); int n = 0; for (auto &x : steps) n += x == s; return n; }
 };
@@ -60,7 +62,15 @@ struct SmmuBank {
   ArmSmmu4KStatus status = ArmSmmu4KSuccess;
   bool readTable() { for (unsigned i = 0; i < 16; i++) { smr[i] = hardware.match[i]; s2cr[i] = hardware.target[i]; } return true; }
   bool program(const ArmSmmu4KConfig *, const ArmSmmu4KResult *, unsigned first, unsigned) { number = first; hardware.programmed++; return hardware.bank = !hardware.program_fails; }
-  bool attach(unsigned entry, uint32_t match) { hardware.match[entry] = match; hardware.target[entry] = gpu_s2cr(number); hardware.placed++; return true; }
+  bool attach(unsigned entry, uint32_t match) {
+    if (hardware.refuse) {
+      hardware.refuse--; hardware.refused++;
+      if (hardware.residue) hardware.match[entry] = match;
+      return false;
+    }
+    hardware.match[entry] = match; hardware.target[entry] = gpu_s2cr(number); hardware.placed++;
+    return true;
+  }
   uint32_t fault() const { return 0; }
   uint64_t faultAddress() const { return 0; }
   uint32_t faultReason() const { return 0; }

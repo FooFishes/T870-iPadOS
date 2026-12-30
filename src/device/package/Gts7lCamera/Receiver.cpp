@@ -53,7 +53,10 @@ void remember(uint16_t stream, uint16_t mask, unsigned entry) {
   if (placedCount < sizeof(placed) / sizeof(*placed)) placed[placedCount++] = {stream, mask, entry, false};
 }
 
-bool registerOne(void *, uint16_t stream, uint16_t mask, int attempts) {
+// context 指向一个 bool：登记表里留下了弄不清的内容，这一次不再写任何一项
+bool registerOne(void *context, uint16_t stream, uint16_t mask, int attempts) {
+  bool &stuck = *static_cast<bool *>(context);
+  if (stuck) return false;
   const uint32_t match = gpu_smr(stream, mask);
   // 已经有一项和我们要写的完全相同，用的也是我们的表：那就是以前写的，接着用。再加一项的话，同一个编号会匹配到两项
   int mine = -1;
@@ -80,12 +83,15 @@ bool registerOne(void *, uint16_t stream, uint16_t mask, int attempts) {
       remember(stream, mask, static_cast<unsigned>(entry));
       return true;
     }
-    // 被拒绝后要恢复成原样。没有恢复时按实际内容记下来，免得以后把它当成空的
+    // 被拒绝后要恢复成原样。没有恢复时按实际内容记下来，免得以后把它当成空的。编号没有恢复时还要马上停下：
+    // 它可能已经启用，再用另一项登记同样的编号，硬件就会匹配到两项。只有目标没有恢复时，这一项没有启用，不影响别的
     const uint32_t nowMatch = bank.smmu.read(smmuMatch + 4 * static_cast<unsigned>(entry)), nowTarget = bank.smmu.read(smmuTarget + 4 * static_cast<unsigned>(entry));
     if (nowMatch != bank.smr[entry] || nowTarget != bank.s2cr[entry]) {
       LOG("SMMU entry %d NOT restored: %08x %08x instead of %08x %08x", entry, nowMatch, nowTarget, bank.smr[entry], bank.s2cr[entry]);
+      stuck = nowMatch != bank.smr[entry];
       bank.smr[entry] = nowMatch;
       bank.s2cr[entry] = nowTarget;
+      if (stuck) return false;
     }
   }
   return false;
@@ -127,14 +133,24 @@ bool stillOurs() {
   return false;
 }
 
-// 分两步：启用映射表；登记使用它的设备编号。登记可能只成功一部分，下次只补剩下的（v146 接受过分开的 0x840 和 0xc40）
+// 相机要用的每个编号是不是正好匹配一项，而且那一项用的是我们的表。写过的几项都对还不够：别人可能在相机关着的时候又加了一项
+bool confirmed(bool missing) {
+  uint16_t bad = 0;
+  if (streams_ours(bank.smr, bank.s2cr, bank.entries, claims, sizeof(claims) / sizeof(*claims), eitherHalf, gpu_s2cr(bank.number), missing, &bad)) return true;
+  LOG("SMMU stream %x does NOT lead only to bank %u, not starting", bad, bank.number);
+  for (unsigned i = 0; i < bank.entries; i++) if (gpu_smr_overlaps(bank.smr[i], bad, 0)) LOG("SMMU entry %u matches it: %08x %08x", i, bank.smr[i], bank.s2cr[i]);
+  return false;
+}
+
+// 分两步：启用映射表；登记使用它的设备编号。登记可能只成功一部分，下次只补剩下的（v146 接受过分开的 0x840 和 0xc40）。
+// 开始之前不管有没有改过，都按整张表确认一次；不能确认时什么也不改，相机不能用，下次打开再看
 bool openBank(const ArmSmmu4KConfig *config, const ArmSmmu4KResult *tables) {
   if (!bank.readTable()) return false;
   unsigned away = 0;
   const bool whole = stillPlaced(&away);
   const mapping now = {bankReady && stillOurs(), mapped && whole, placedCount, away, bankFailures};
   const mapping_step step = mapping_decide(&now);
-  if (step == MAPPING_READY) return true;
+  if (step == MAPPING_READY) return confirmed(false);
   if (step == MAPPING_REFUSE) return false;
   if (step == MAPPING_PROGRAM) {
     bankReady = bank.program(config, tables, firstBank, addressSpaceId);
@@ -142,8 +158,11 @@ bool openBank(const ArmSmmu4KConfig *config, const ArmSmmu4KResult *tables) {
     LOG("SMMU bank %u: status %d phase %u, sctlr %08x tcr %08x ttbr %llx", bank.number, bank.status, r.phase, r.readback.sctlr, r.readback.tcr, r.readback.ttbr0);
     if (!bankReady) { bankFailures++; return false; }
   }
+  if (!confirmed(true)) return false;
   logUnmatched("before");
-  return claim_streams(claims, sizeof(claims) / sizeof(*claims), eitherHalf, registerOne, nullptr);
+  bool stuck = false;
+  if (!claim_streams(claims, sizeof(claims) / sizeof(*claims), eitherHalf, registerOne, &stuck) || stuck) return false;
+  return bank.readTable() && confirmed(false);
 }
 
 // ---- 各个部件 ----

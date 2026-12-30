@@ -147,11 +147,32 @@ void claim_lost(struct stream_claim *claims, unsigned count, uint16_t half, uint
   }
 }
 
+enum { kindAndBank = 3u << 16 | 0xff };                                                    // S2CR 里其余的位由平板的固件决定
 enum entry_state entry_look(uint32_t match, uint32_t target, uint32_t our_match, uint32_t our_target) {
-  enum { kindAndBank = 3u << 16 | 0xff };                                                  // 其余的位由平板的固件决定
   return match != our_match ? ENTRY_GONE : (target & kindAndBank) != (our_target & kindAndBank) ? ENTRY_AWAY : ENTRY_OURS;
 }
 
+enum stream_state stream_look(const uint32_t *match, const uint32_t *target, unsigned entries, uint16_t stream, uint32_t our_target) {
+  enum stream_state state = STREAM_NONE;
+  for (unsigned i = 0; i < entries; i++) {
+    // 最高位是启用；低 15 位是编号，16 位起的 15 位是不用比较的位
+    if (!(match[i] >> 31) || ((match[i] ^ stream) & ~(match[i] >> 16) & 0x7fff)) continue;
+    if (state != STREAM_NONE) return STREAM_TWICE;
+    state = (target[i] ^ our_target) & kindAndBank ? STREAM_ELSEWHERE : STREAM_OURS;
+  }
+  return state;
+}
+bool streams_ours(const uint32_t *match, const uint32_t *target, unsigned entries, const struct stream_claim *claims, unsigned count, uint16_t half, uint32_t our_target,
+                  bool missing, uint16_t *bad) {
+  for (unsigned i = 0; i < 2 * count; i++) {
+    const uint16_t stream = (uint16_t)(claims[i / 2].stream | (i & 1 ? half : 0));
+    if (!claims[i / 2].needed) continue;
+    const enum stream_state state = stream_look(match, target, entries, stream, our_target);
+    if (state != STREAM_OURS && !(missing && state == STREAM_NONE)) { *bad = stream; return false; }
+  }
+  *bad = 0;
+  return true;
+}
 enum mapping_step mapping_decide(const struct mapping *m) {
   if (m->away) return MAPPING_REFUSE;                                                      // 不知道是谁改的，不能覆盖，等它恢复
   if (m->table) return m->complete ? MAPPING_READY : MAPPING_PLACE;
