@@ -15,7 +15,8 @@ Android starts in  5 s
 - 菜单里的 Recovery 会重启到 TWRP。欧版引导器的“电源 + 音量上”要插着 USB 数据线才有效，所以留了这一项。
 - 选择程序自己出错、iPadOS 部分不能启动时，都回到安卓。
 
-目前只在 QEMU 里运行过，还没有上过真机。
+2026-12-30 在真机上测试过（`--default android --timeout 5 --remember 0`）：菜单、音量键和电源键、倒计时后进安卓、选 Recovery 进 TWRP、
+选 iPadOS 进桌面都正常；安卓运行过之后 `recovery` 分区没有变化。
 
 ## 为什么用这个办法
 
@@ -70,7 +71,9 @@ python3 src/dualboot/verify.py dual.img t870/backup/partitions/boot.img boot.img
 重新写入 iPadOS 系统（`src/partition` 的写入脚本）不会碰到这一块，重新分区后要再建立一次。
 
 从安卓切换到 iPadOS：重启，在菜单里选；或先运行 `record.sh ipados`（要 root）再重启。
-从 iPadOS 切换到安卓：现在 iPadOS 的重启总是进 TWRP，在 TWRP 里选“重启到系统”，再出现菜单。
+从 iPadOS 切换到安卓：现在 iPadOS 自己重启时总是进 TWRP，在 TWRP 里选“重启到系统”，再出现菜单。
+用按键强制重启则先出现菜单，不直接进 TWRP：固件开机时写的“下次进 recovery”标记在按键复位后不起作用
+（真机上见过一次，随后菜单的日志是 `status 1 spare 0`）。所以 iPadOS 卡死时，按键重启后要自己在菜单里选 Recovery。
 
 ## 测试
 
