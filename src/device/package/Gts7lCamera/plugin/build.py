@@ -20,7 +20,7 @@ from sign import sign, trust_list  # noqa: E402
 NAME = 'H13ISP.mediacapture'                                   # CMCapture 里写死的文件名
 INSTALL = f'/System/Library/MediaCapture/{NAME}'
 TARGET = 'arm64-apple-ios17.0'
-SOURCES = ('Device', 'Stream', 'Values', 'Link', 'Develop', 'Exposure', 'Watch', 'Metal')
+SOURCES = ('Device', 'Stream', 'Values', 'Link', 'Develop', 'Exposure', 'Watch', 'Metal', 'Encoder')
 CHECK = 'sleepd'                                               # 测试程序代替的后台程序，见 check/Check.c
 # 沙盒与系统自带的「相机」相同（MobileSlideShow），否则后台程序默认的沙盒不允许它找相机服务
 CHECK_ENTITLEMENTS = {'platform-application': True, 'com.apple.private.avfoundation.background-camera-access': True,
@@ -33,11 +33,12 @@ LIBRARIES = {
     f'{FRAMEWORKS}/CoreGraphics.framework/CoreGraphics': r'CGRect\w+',
     f'{FRAMEWORKS}/CoreMedia.framework/CoreMedia': r'CM\w+',
     f'{FRAMEWORKS}/CoreVideo.framework/CoreVideo': r'CV\w+|kCV\w+',
+    f'{FRAMEWORKS}/VideoToolbox.framework/VideoToolbox': r'VT\w+',
     f'{FRAMEWORKS}/IOKit.framework/Versions/A/IOKit': r'IO\w+',
     '/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture': r'FigCapture\w+',
     '/usr/lib/libMobileGestalt.dylib': r'MG\w+',
     '/usr/lib/libobjc.A.dylib': r'objc_\w+|sel_\w+|class_\w+|method_\w+',
-    '/usr/lib/libSystem.B.dylib': r'pthread_\w+|dispatch_\w+|dlopen|dladdr|sleep|malloc|calloc|free|memcpy|memset|bzero|snprintf|vsnprintf|mach_\w+|os_log_\w+|_NSConcrete\w+|_\w*chk\w*|_\w+_chk',
+    '/usr/lib/libSystem.B.dylib': r'pthread_\w+|dispatch_\w+|dlopen|dlsym|dladdr|getpid|getprogname|sleep|malloc|calloc|free|memcpy|memset|bzero|snprintf|vsnprintf|mach_\w+|os_log_\w+|_NSConcrete\w+|_\w*chk\w*|_\w+_chk',
 }
 
 
@@ -102,8 +103,10 @@ def build(out):
     hashes = [link([f'{name}.c' for name in SOURCES], out, out / NAME, 'org.t870.camera', ['-dylib', '-install_name', INSTALL]),
               link(['../check/Check.c', 'Link.c'], out, out / CHECK, 'org.t870.camera-check', ['-e', '_main'], CHECK_ENTITLEMENTS)]
     (out / 'AVCaptureSession.plist').write_bytes(profile.profile())
+    (out / 'AVCaptureSession-720p30.plist').write_bytes(profile.profile(profile.SMALL))
     (out / 'camera.trustcache').write_bytes(trust_list(hashes))
-    return {'plugin': out / NAME, 'profile': out / 'AVCaptureSession.plist', 'check': out / CHECK}
+    return {'plugin': out / NAME, 'profile': out / 'AVCaptureSession.plist', 'profile720': out / 'AVCaptureSession-720p30.plist',
+            'check': out / CHECK}
 
 
 if __name__ == '__main__':

@@ -5,7 +5,7 @@
 #pragma once
 #include <stdint.h>
 
-enum { CAMERA_ABI = 2, CAMERA_BUFFERS = 4, CAMERA_STREAMS = 3, CAMERA_LOG_BYTES = 480 };
+enum { CAMERA_ABI = 3, CAMERA_BUFFERS = 4, CAMERA_STREAMS = 3, CAMERA_LOG_BYTES = 480 };
 
 // IOConnectCallMethod 的编号
 enum camera_call {
@@ -35,6 +35,7 @@ struct camera_stream {
 
 struct camera_info {
   uint32_t abi, streams;
+  uint32_t video;                     // 启动参数 gts7l-camera-video，见 plugin/Encoder.c
   struct camera_stream stream[CAMERA_STREAMS];
 };
 

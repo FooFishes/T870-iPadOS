@@ -1,6 +1,7 @@
 // 插件运行在 mediaserverd 里，与 CMCapture 是同一个进程。没有调试线时看不到系统日志，所以把有关相机的部分转进内核日志。
 // 平板上只能从日志判断应用为什么没有画面，这些行指出是哪个源文件的哪一行、什么错误码
 #include "Watch.h"
+#include "Encoder.h"
 #include "Link.h"
 #include "Metal.h"
 #include "Objc.h"
@@ -85,6 +86,7 @@ void watch_start(void) {
       method_setImplementation(method, (void *)show_outputs);
     }
     metal_start();
+    encoder_start();
     link_log("watching CMCapture%s", method ? "" : ", its camera node was not found");
   }
   pthread_mutex_unlock(&lock);

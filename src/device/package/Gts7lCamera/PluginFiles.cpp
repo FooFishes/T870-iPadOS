@@ -8,16 +8,18 @@ extern "C" {
 #include <sys/uio.h>
 #include <sys/vnode.h>
 extern const uint8_t gts7l_camera_plugin_start[], gts7l_camera_plugin_end[], gts7l_camera_profile_start[], gts7l_camera_profile_end[],
-    gts7l_camera_check_start[], gts7l_camera_check_end[];
+    gts7l_camera_profile720_start[], gts7l_camera_profile720_end[], gts7l_camera_check_start[], gts7l_camera_check_end[];
 const char *gts7l_camera_folder(unsigned number, const char **point);
 void gts7l_camera_write(void);
 }
 
 namespace {
 struct File { const char *path; const uint8_t *start, *end; };
+const char profile[] = "/private/var/ngpu/camera/profile/AVCaptureSession.plist";
 const File files[] = {
   {"/private/var/ngpu/camera/plugin/H13ISP.mediacapture", gts7l_camera_plugin_start, gts7l_camera_plugin_end},
-  {"/private/var/ngpu/camera/profile/AVCaptureSession.plist", gts7l_camera_profile_start, gts7l_camera_profile_end},
+  {profile, gts7l_camera_profile_start, gts7l_camera_profile_end},
+  {profile, gts7l_camera_profile720_start, gts7l_camera_profile720_end},
   {"/private/var/ngpu/camera/check/sleepd", gts7l_camera_check_start, gts7l_camera_check_end},
 };
 // CMCapture 把相机列表存在这里，只要系统版本不变就一直用旧的，里面没有我们的相机。换成空表，它会重新生成
@@ -28,10 +30,11 @@ const char answers[] = "/private/var/containers/Shared/SystemGroup/systemgroup.c
 const char seen[] = "/private/var/ngpu/camera/seen", seenText[] = "front and rear\n";
 const char empty[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict/></plist>\n";
 
-bool enabled(const char *name) {
+unsigned argument(const char *name) {
   unsigned level = 0;
-  return PE_parse_boot_argn(name, &level, sizeof(level)) && level;
+  return PE_parse_boot_argn(name, &level, sizeof(level)) ? level : 0;
 }
+bool enabled(const char *name) { return argument(name); }
 
 // 测试程序（check/Check.c）排在最后，只在 gts7l-camera-check=1 时使用
 constexpr char checkArgument[] = "gts7l-camera-check";
@@ -97,8 +100,10 @@ extern "C" const char *gts7l_camera_folder(unsigned number, const char **point) 
 
 extern "C" void gts7l_camera_write(void) {
   vfs_context_t context = vfs_context_kernel();
+  // 两份格式表只写一份。应用按「1080p」录像，第二份把它换成 720p30
+  const uint8_t *unused = argument("gts7l-camera-video") == 1 ? gts7l_camera_profile_start : gts7l_camera_profile720_start;
   for (const File &f : files) {
-    if (f.start == gts7l_camera_check_start && !enabled(checkArgument)) continue;
+    if (f.start == unused || (f.start == gts7l_camera_check_start && !enabled(checkArgument))) continue;
     const int error = f.start == f.end ? ENOENT : write(f, 0755, 0, context);
     LOG("%s: %s (%d)", f.path, error < 0 ? "written" : error ? "failed" : "unchanged", error);
   }

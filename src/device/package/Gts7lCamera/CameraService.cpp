@@ -211,6 +211,7 @@ bool camera_publish(const CameraSource *wanted) {
   source = wanted;
   info.abi = CAMERA_ABI;
   source->describe(&info);
+  PE_parse_boot_argn("gts7l-camera-video", &info.video, sizeof(info.video));
   if (info.streams) describeHardware();
   // 沙盒只允许 mediaserverd 打开苹果的相机服务，这个名字的服务在它的名单之外（IOUserClient.cpp 的 native_sandbox_grant）
   // 测试程序（check/Check.c）也要打开它，用来写日志

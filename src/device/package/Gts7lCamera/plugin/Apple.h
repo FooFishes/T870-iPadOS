@@ -95,6 +95,7 @@ typedef struct {
 } FigCaptureStreamClass;
 OSStatus CMDerivedObjectCreate(CFAllocatorRef, const CMBaseVTable *, unsigned long classID, CMBaseObjectRef *);
 void *CMBaseObjectGetDerivedStorage(CMBaseObjectRef);
+const CMBaseVTable *CMBaseObjectGetVTable(CMBaseObjectRef);
 unsigned long FigCaptureDeviceGetClassID(void);
 unsigned long FigCaptureStreamGetClassID(void);
 
@@ -121,6 +122,10 @@ size_t CVPixelBufferGetHeight(CVPixelBufferRef);
 uint32_t CVPixelBufferGetPixelFormatType(CVPixelBufferRef);
 void CVBufferSetAttachment(CVPixelBufferRef, CFStringRef, CFTypeRef, uint32_t mode);
 CFTypeRef CVBufferCopyAttachment(CVPixelBufferRef, CFStringRef, uint32_t *mode);
+
+// VideoToolbox 登记编码器的接口，没有公开
+unsigned long VTVideoEncoderGetClassID(void);
+OSStatus VTRegisterVideoEncoderWithInfo(uint32_t codec, CFDictionaryRef about, OSStatus (*create)(uint32_t codec, CFAllocatorRef, CMBaseObjectRef *));
 
 typedef uint32_t io_object_t;
 CFMutableDictionaryRef IOServiceMatching(const char *);
@@ -151,6 +156,10 @@ void *memcpy(void *, const void *, size_t);
 void *memset(void *, int, size_t);
 int snprintf(char *, size_t, const char *, ...) __attribute__((format(printf, 3, 4)));
 int vsnprintf(char *, size_t, const char *, __builtin_va_list);
+void *dlopen(const char *, int);
+void *dlsym(void *, const char *);
+int getpid(void);
+const char *getprogname(void);
 uint64_t mach_absolute_time(void);
 struct timebase { uint32_t numer, denom; };
 int mach_timebase_info(struct timebase *);
