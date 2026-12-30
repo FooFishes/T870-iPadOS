@@ -7,6 +7,10 @@
 //   gts7l-touch=1        读触摸芯片并发布
 //   gts7l-touch=2        不接触硬件，只发布 HID 设备（QEMU 测试用）
 //   gts7l-touch-demo=N   启动 N 秒后开始自动演示：上划、横划、点按，每 10 秒一个动作
+//   gts7l-script=步骤/步骤/…   按时间表操作，每步 3 秒后截图（Gts7lDisplay/Screenshot.cpp）。没有人在平板旁边时用来测试
+//       t秒               只截图
+//       t秒:横.纵          点一下
+//       t秒:横.纵.横.纵[.毫秒]   从一处划到另一处，默认 200 毫秒
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOCatalogue.h>
 #include <IOKit/IOLib.h>
@@ -37,6 +41,7 @@ static const char personalities[] =
   "</dict></array>";
 static_assert(VENDOR == 1256 && PRODUCT == 2160, "personalities");
 
+extern "C" void gts7l_screenshot(uint32_t number);   // Gts7lDisplay
 extern "C" uintptr_t gts7l_event_driver_vtable[];   // IOHIDEventDriver 的虚函数表，由构建脚本绑定
 
 // ---- 交给系统的设备 ----
@@ -160,18 +165,54 @@ void deliver(const struct nvt_contact *contacts, int count) {
     LOG("report %llu: %d fingers, first at %u,%u", reports, count, count ? contacts[0].x : 0, count ? contacts[0].y : 0);
 }
 
-void demonstrate() {
-  static const struct { uint16_t x0, y0, x1, y1; } moves[] = {{800, 2552, 800, 900}, {1400, 1400, 200, 1400}, {800, 1400, 800, 1400}};
-  static unsigned next;
-  auto move = moves[next++ % 3];
-  constexpr int steps = 16;
+void slide(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ms) {
+  const int steps = static_cast<int>(max(ms / 12, 1u)), dx = static_cast<int>(x1 - x0), dy = static_cast<int>(y1 - y0);
   for (int i = 0; i <= steps; i++) {
-    struct nvt_contact c = {0, 5, static_cast<uint16_t>(move.x0 + (move.x1 - move.x0) * i / steps), static_cast<uint16_t>(move.y0 + (move.y1 - move.y0) * i / steps)};
+    struct nvt_contact c = {0, 5, static_cast<uint16_t>(static_cast<int>(x0) + dx * i / steps), static_cast<uint16_t>(static_cast<int>(y0) + dy * i / steps)};
     deliver(&c, 1);
     IOSleep(12);
   }
   deliver(nullptr, 0);
 }
+
+void demonstrate() {
+  static const struct { uint16_t x0, y0, x1, y1; } moves[] = {{800, 2552, 800, 900}, {1400, 1400, 200, 1400}, {800, 1400, 800, 1400}};
+  static unsigned next;
+  auto move = moves[next++ % 3];
+  slide(move.x0, move.y0, move.x1, move.y1, 192);
+}
+
+// 参数 gts7l-script 的内容，边走边读
+class Script {
+  char text[640] = {};
+  const char *at = text;
+  uint32_t due = 0, shotDue = 0, shots = 0;
+  bool number(uint32_t *value) {
+    if (*at < '0' || *at > '9') return false;
+    for (*value = 0; *at >= '0' && *at <= '9' && *value < 100000; at++) *value = *value * 10 + static_cast<uint32_t>(*at - '0');
+    return true;
+  }
+  void advance() {
+    due = 0;
+    if (*at == '/') at++;
+    if (*at != 't' || (at++, !number(&due))) { if (*at) LOG("script stops at %s", at); due = 0; }
+  }
+
+public:
+  void load() { if (PE_parse_boot_argn("gts7l-script", text, sizeof(text))) advance(); }
+  void run(uint32_t now) {
+    if (shotDue && now >= shotDue) { shotDue = 0; gts7l_screenshot(++shots); }
+    if (!due || now < due || shotDue) return;
+    uint32_t v[5] = {}, count = 0;
+    if (*at == ':') do at++; while (count < 5 && number(&v[count]) && ++count && *at == '.');
+    LOG("script at %u s, screenshot %u: %u numbers %u %u %u %u", now, shots + 1, count, v[0], v[1], v[2], v[3]);
+    const bool inside = v[0] < TOUCH_WIDTH && v[2] < TOUCH_WIDTH && v[1] < TOUCH_HEIGHT && v[3] < TOUCH_HEIGHT;
+    if (count == 2 && inside) slide(v[0], v[1], v[0], v[1], 72);
+    if (count >= 4 && inside) slide(v[0], v[1], v[2], v[3], count == 5 ? v[4] : 200);
+    shotDue = now + 3;
+    advance();
+  }
+};
 
 class Nt36523 {
   I2cBus bus;
@@ -246,6 +287,7 @@ bool publish() {
 
 void run(void *parameter, wait_result_t) {
   static Nt36523 chip;
+  static Script script;
   uint32_t demo = 0;
   bool hardware = parameter != nullptr;
   PE_parse_boot_argn("gts7l-touch-demo", &demo, sizeof(demo));
@@ -260,6 +302,7 @@ void run(void *parameter, wait_result_t) {
       EdgeMarker::install(driver) ? "on" : "unavailable");
 
   int count = 0;
+  script.load();
   for (;;) {
     struct nvt_contact contacts[NVT_CONTACTS];
     if (hardware && chip.poll(contacts, &count) && count >= 0) deliver(contacts, count);
@@ -268,6 +311,7 @@ void run(void *parameter, wait_result_t) {
     clock_usec_t fraction;
     clock_get_system_microtime(&seconds, &fraction);
     if (demo && seconds >= demo) { demo = static_cast<uint32_t>(seconds) + 10; demonstrate(); }
+    script.run(static_cast<uint32_t>(seconds));
   }
 }
 }  // namespace
