@@ -32,7 +32,8 @@ DspChannel *channel;
 MicSink sink;
 void *sinkContext;
 bool streaming, wanted;                          // wanted：系统要录音；streaming：这一次录音的声音可以交出去，系统一停止就不再是
-uint32_t filled, shortPeriods;
+uint32_t filled;                                 // 这一次录音交出去了多少段声音，只有它增加才算还有声音。全是 0 的样本是真的安静，也算
+uint32_t emptyPeriods, shortPeriods, unreturned;  // 连一帧都没有的、不满一段的、没能还给 ADSP 的
 struct audio_level level;                         // 从上一次写进日志以来的音量
 struct audio_pick pick;                          // 交给系统的是哪一路，下一次录音沿用
 constexpr const char *names[AUDIO_CHANNELS] = {"main", "sub"};
@@ -76,8 +77,6 @@ void receive(void *, const void *data, size_t size) {
   if (event == MIC_ANSWER) IOLockWakeup(lock, &session, false);
   const bool use = event == MIC_FILLED && streaming;
   if (use) {
-    filled++;
-    if (bytes != periodBytes) shortPeriods++;
     generation = session.generation;
     length = mic_read(&session, index, next, sizeof(next));
   }
@@ -91,17 +90,23 @@ void receive(void *, const void *data, size_t size) {
   memcpy(samples, static_cast<const uint8_t *>(window->getBytesNoCopy()) + index * periodBytes, sizeof(samples));
   // 取走以后马上把这一段还给 ADSP。还不回去就少一段，少得太多时由 watch() 重新开始
   const bool returned = send(next, length);
-  const uint32_t frames = bytes / (AUDIO_CHANNELS * sizeof(int16_t));
+  const uint32_t frames = bytes / (AUDIO_CHANNELS * sizeof(int16_t));      // 不完整的一帧不要
   bool changed = false;
   uint32_t channel = 0;
   IOLockLock(lock);
   if (!returned) mic_read_failed(&session, generation, index);
   // 上面发送时可能等过，其间系统可能已经停止录音，甚至又开始了一次。交出去时仍持有锁，停止以后就不会再有旧的声音
   if (streaming && generation == session.generation) {
-    audio_level_add(&level, samples, frames);
-    changed = audio_pick_update(&pick, samples, frames);
-    channel = pick.channel;
-    if (sink) sink(sinkContext, samples + channel, frames);
+    if (!returned) unreturned++;
+    if (!frames) emptyPeriods++;
+    else {
+      filled++;
+      if (bytes != periodBytes) shortPeriods++;
+      audio_level_add(&level, samples, frames);
+      changed = audio_pick_update(&pick, samples, frames);
+      channel = pick.channel;
+      if (sink) sink(sinkContext, samples + channel, frames);
+    }
   }
   IOLockUnlock(lock);
   if (changed) LOG("the other microphone is silent, iPadOS now gets the %s microphone", names[channel]);
@@ -334,7 +339,7 @@ void undo(int last) {
 // 系统已经停止录音时不再交，也不算失败，由 watch() 发现以后撤销
 bool lend() {
   IOLockLock(lock);
-  filled = shortPeriods = 0;
+  filled = emptyPeriods = shortPeriods = unreturned = 0;
   pick.level = {};
   streaming = wanted;
   IOLockUnlock(lock);
@@ -359,7 +364,7 @@ bool hear() {
     if (some) return true;
     IOSleep(10);
   }
-  LOG("NO sound within a second after the start, %u strange %u stale", session.strange, session.stale);
+  LOG("NO sound within a second after the start, %u empty %u strange %u stale", emptyPeriods, session.strange, session.stale);
   return false;
 }
 
@@ -386,8 +391,8 @@ bool logStream(const char *when) {
   level = {};
   IOLockUnlock(lock);
   const uint32_t left = audio_level_rms10(&l, 0), right = audio_level_rms10(&l, 1);
-  LOG("%s: %u frames; main peak %u rms %u.%u mean %d; sub peak %u rms %u.%u mean %d; %u periods, %u short, %u strange, using %s", when, l.frames, l.peak[0], left / 10, left % 10, audio_level_mean(&l, 0),
-      l.peak[1], right / 10, right % 10, audio_level_mean(&l, 1), filled, shortPeriods, session.strange, names[channel]);
+  LOG("%s: %u frames; main peak %u rms %u.%u mean %d; sub peak %u rms %u.%u mean %d; %u periods, %u short, %u empty, %u not returned, %u stale, %u strange, using %s", when, l.frames, l.peak[0], left / 10, left % 10, audio_level_mean(&l, 0),
+      l.peak[1], right / 10, right % 10, audio_level_mean(&l, 1), filled, shortPeriods, emptyPeriods, unreturned, session.stale, session.strange, names[channel]);
   const uint32_t fault = bank.fault() & SmmuBank::faultBits;
   if (fault) LOG("SMMU FAULT %08x at %llx, reason %08x", fault, bank.faultAddress(), bank.faultReason());
   return left >= AUDIO_SILENT_RMS10;
@@ -492,7 +497,7 @@ bool watch(unsigned *lasted) {
     IOLockLock(lock);
     const uint32_t now = filled, lent = static_cast<uint32_t>(__builtin_popcount(session.lent));
     IOLockUnlock(lock);
-    if (now == before || lent < periods / 2) { LOG("sound stopped arriving after %u periods, %u of %u buffers at the audio processor", now, lent, periods); return false; }
+    if (now == before || lent < periods / 2) { LOG("sound stopped arriving after %u periods, %u of %u buffers at the audio processor, %u empty", now, lent, periods, emptyPeriods); return false; }
     before = now;
   }
 }

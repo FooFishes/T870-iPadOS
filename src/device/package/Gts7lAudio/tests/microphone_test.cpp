@@ -28,7 +28,8 @@ void failed(int line, const char *what) {
 enum : uint32_t { READ = 0x10DAC, OPEN = 0x10DB4, VERSIONS = 0x12905 };
 static struct adsp chip;
 static uint32_t recording;                       // 第几次录音，写在声音里。系统停止或者 ADSP 开始时都算新的一次
-static bool mute, unanswered;                    // ADSP 不再写声音；不回答 lost 指的命令
+static bool mute, unanswered, quiet;             // ADSP 不再写声音；不回答 lost 指的命令；周围完全安静，样本都是 0
+static uint32_t bytesFilled = PERIOD;            // 通知里说写了多少字节
 static uint32_t lost, readsLost;                 // readsLost：前几条读取命令发不出去
 static uint64_t late, again;                     // 声音写满以后，通知晚多久才到；again 不是 0 时，隔这么久再通知一次
 static struct { uint64_t frames, old, last, gap; } heard;   // gap：两次之间最长隔了多久
@@ -42,8 +43,9 @@ static void fill() {
   if (!mute && chip.filled < chip.queued) {
     uint8_t out[APR_MAX_MESSAGE];
     auto *samples = reinterpret_cast<int16_t *>(world.window + (chip.queue[chip.filled % 16] & 0xF) * PERIOD);
-    for (unsigned i = 0; i < PERIOD / 2; i++) samples[i] = static_cast<int16_t>(recording * (i & 2 ? 10 : -10));
+    for (unsigned i = 0; i < PERIOD / 2; i++) samples[i] = quiet ? 0 : static_cast<int16_t>(recording * (i & 2 ? 10 : -10));
     const uint32_t size = dsp_fill(&chip, out);
+    w32(out + 36, bytesFilled);
     deliver(out, size, 100 + late);
     if (again) deliver(out, size, 100 + late + again);
   }
@@ -70,7 +72,7 @@ static void sink(void *, const int16_t *samples, uint32_t frames) {
   if (heard.last) heard.gap = std::max(heard.gap, world.now - heard.last);
   heard.last = world.now;
   const int size = samples[0] < 0 ? -samples[0] : samples[0];
-  if (static_cast<uint32_t>(size) != recording * 10 || !chip.running) heard.old += frames;
+  if (static_cast<uint32_t>(size) != (quiet ? 0 : recording * 10) || !chip.running) heard.old += frames;
 }
 static bool clean() { return !chip.votes[0] && !chip.votes[1] && !chip.clocks[0] && !chip.started && !chip.mapped && !chip.open && !chip.device && !chip.running; }
 
@@ -132,7 +134,39 @@ static void notReturned() {                      // 录音中有几段还不回�
   world.at(world.now + 6 * second, [] { readsLost = 5; });
   listen(second, 21 * second);
   run(23 * second);
-  CHECK(world.logged("3 of 8 buffers") == 1 && world.logged("recording started") == 2 && heard.frames >= 17 * 48000 && clean());
+  CHECK(world.logged("3 of 8 buffers") == 1 && world.logged(" 5 not returned") == 1 && world.logged("recording started") == 2 && heard.frames >= 17 * 48000 && clean());
+}
+static void emptyFrom(uint64_t from, uint64_t to, uint32_t bytes) {
+  world.at(world.now + from, [bytes] { bytesFilled = bytes; });
+  world.at(world.now + to, [] { bytesFilled = PERIOD; });
+}
+static void emptyAtFirst() {                     // 通知照常来，里面却一帧都没有：不算有声音
+  prepare();
+  emptyFrom(0, 5 * second, 0);
+  listen(second, 21 * second);
+  run(23 * second);
+  CHECK(world.logged("NO sound") >= 1 && world.logged("recording started") == 1 && heard.frames >= 10 * 48000 && heard.old == 0 && clean());
+}
+static void emptyLater() {                       // 录到一半开始这样，3 个字节也不够一帧
+  prepare();
+  emptyFrom(6 * second, 9 * second, 3);
+  listen(second, 21 * second);
+  run(23 * second);
+  CHECK(world.logged("sound stopped arriving") == 1 && world.logged("recording started") == 2 && heard.frames >= 14 * 48000 && clean());
+}
+static void shorter() {                          // 每段都不满：有多少交多少，不用重新开始
+  prepare();
+  emptyFrom(0, 30 * second, PERIOD / 2 + 2);
+  listen(second, 21 * second);
+  run(23 * second);
+  CHECK(world.logged("recording started") == 1 && world.logged("starting again") == 0 && heard.frames >= 19 * 24000 && heard.frames <= 20 * 24000 && !world.logged(" 0 short"));
+}
+static void silence() {                          // 真的安静：照常交出去，不当成断流
+  prepare();
+  quiet = true;
+  listen(second, 21 * second);
+  run(23 * second);
+  CHECK(world.logged("recording started") == 1 && world.logged("starting again") == 0 && heard.frames >= 19 * 48000 && heard.old == 0 && clean());
 }
 static void answerLost() {                       // 打开会话成功了，但回答没有到
   prepare();
@@ -207,7 +241,8 @@ static void selfTest() {                         // 第 7 级：做完以后恢�
 int main() {
   static const struct { const char *name; void (*body)(); } cases[] = {
     {"正常录音", normal}, {"读取命令都发不出去", nothingSent}, {"第一次发不出去", sentAgain}, {"开始了却没有声音", neverHeard}, {"录到一半没有声音", goneQuiet},
-    {"缓冲区还不回去", notReturned}, {"回答丢失", answerLost}, {"迟到的旧声音", oldSound}, {"停止以后立刻开始", atOnce}, {"开始的途中停止", whileStarting},
+    {"缓冲区还不回去", notReturned}, {"回答丢失", answerLost}, {"通知里没有声音", emptyAtFirst}, {"录到一半只有空的", emptyLater},
+    {"每段都不满", shorter}, {"完全安静", silence}, {"迟到的旧声音", oldSound}, {"停止以后立刻开始", atOnce}, {"开始的途中停止", whileStarting},
     {"通知两次", twiceSoon}, {"隔很久再通知一次", twiceLate}, {"反复启停", often}, {"自检", selfTest},
   };
   int bad = 0;
