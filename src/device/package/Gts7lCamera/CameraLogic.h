@@ -36,7 +36,8 @@ int frame_done(struct frame_queue *q);
 // ---- 检查收到的数据 ----
 // 开始前缓冲区填满 fill。每行可能连续存放，也可能补齐到 16 字节，看超出连续长度的部分有没有被写过。返回每行的字节数
 uint32_t received_row(const uint8_t *data, uint32_t width, uint32_t height, uint8_t fill);
-struct raw_summary { uint16_t mean[4], low, high; };        // mean：2×2 里四个位置各自的平均值，10 位
+// mean：2×2 里四个位置各自的平均值，10 位。detail：同色的左右两个像素平均差多少，单位是十分之一，画面越清晰、噪点越多就越大
+struct raw_summary { uint16_t mean[4], low, high, detail; };
 struct raw_summary raw_look(const uint8_t *data, uint32_t width, uint32_t height, uint32_t row);
 
 // 曝光不能超过一帧的行数，也不能是 0

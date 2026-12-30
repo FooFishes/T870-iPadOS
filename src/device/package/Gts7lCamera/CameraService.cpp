@@ -189,7 +189,7 @@ static void describeHardware() {
   bool placed = false;
   if (node && node->init()) {
     const uint32_t one = 1;
-    node->setName("isp");   // 总的名字和设备树里的名字都是 isp。系统的 front-facing-camera 仍然是 0，原因还没查清；rear-facing-camera 是 1
+    node->setName("isp");   // 总的名字和设备树里的名字都是 isp。系统由它得出有没有前后镜头，并把旧的答案存在数据分区里，见 PluginFiles.cpp
     node->setProperty("name", const_cast<char *>("isp"), 4);
     for (uint32_t i = 0; i < info.streams; i++)
       node->setProperty(info.stream[i].position == CAMERA_FRONT ? "camera-front" : "camera-rear", const_cast<uint32_t *>(&one), sizeof(one));

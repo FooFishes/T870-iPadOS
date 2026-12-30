@@ -70,22 +70,26 @@ uint32_t received_row(const uint8_t *data, uint32_t width, uint32_t height, uint
 }
 
 struct raw_summary raw_look(const uint8_t *data, uint32_t width, uint32_t height, uint32_t row) {
-  struct raw_summary s = {{0}, 1023, 0};
-  uint64_t sum[4] = {0};
+  struct raw_summary s = {{0}, 1023, 0, 0};
+  uint64_t sum[4] = {0}, differences = 0;
   uint32_t groups = 0;
   // 每 8 行取相邻两行，每 40 个字节取一组 4 个像素，足够看出画面是否正常
   for (uint32_t y = 0; y + 1 < height; y += 8)
     for (uint32_t x = 0; x + 5 <= width / 4 * 5; x += 40, groups++)
       for (unsigned line = 0; line < 2; line++) {
         const uint8_t *p = data + (uint64_t)(y + line) * row + x;
+        uint16_t pixel[4];
         for (unsigned i = 0; i < 4; i++) {
           const uint16_t v = (uint16_t)(p[i] << 2 | (p[4] >> 2 * i & 3));
+          pixel[i] = v;
           sum[2 * line + i % 2] += v;
           if (v < s.low) s.low = v;
           if (v > s.high) s.high = v;
         }
+        for (unsigned i = 0; i < 2; i++) differences += pixel[i] > pixel[i + 2] ? pixel[i] - pixel[i + 2] : pixel[i + 2] - pixel[i];
       }
   for (unsigned i = 0; i < 4 && groups; i++) s.mean[i] = (uint16_t)(sum[i] / (2 * groups));
+  if (groups) s.detail = (uint16_t)(10 * differences / (4 * groups));
   return s;
 }
 

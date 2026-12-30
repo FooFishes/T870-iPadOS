@@ -49,6 +49,12 @@ int main(void) {
     CHECK(s.low >= 32 && s.high <= 1023 && s.high > 400);
     CHECK(abs(s.mean[0] - s.mean[3]) < 30);                    // 两个绿色位置应当接近
   }
+  for (int sharp = 0; sharp < 2; sharp++) {                    // 全部是 512；然后每组后两个像素改成 576，同色的左右两个就相差 64
+    const uint8_t group[5] = {0x80, 0x80, sharp ? 0x90 : 0x80, sharp ? 0x90 : 0x80, 0};
+    for (uint32_t at = 0; at < plain * height; at++) data[at] = group[at % 5];
+    const struct raw_summary s = raw_look(data, width, height, plain);
+    CHECK(s.detail == (sharp ? 640 : 0) && s.mean[0] == (sharp ? 544 : 512));
+  }
   free(data);
   puts(failures ? "FAILED" : "all checks passed");
   return failures != 0;

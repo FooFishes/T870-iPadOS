@@ -185,7 +185,8 @@ void exposure(uint32_t lines, uint32_t gain) {
 
 // ---- 逐级检查 ----
 
-// 收几帧，打印内容的摘要。count 帧之后停止
+// 收几帧，打印内容的摘要。count 帧之后停止。
+// 真实的画面只留在内存里：日志里只有统计数字，没有像素，看完就清掉，也不写进任何文件
 void tryReceive(const char *name, const sensor *s, uint32_t width, uint32_t height, unsigned pattern, unsigned count) {
   wantedLines = s ? s->frame_lines_30 / 4u : 0;
   wantedGain = 64;
@@ -209,15 +210,16 @@ void tryReceive(const char *name, const sensor *s, uint32_t width, uint32_t heig
   absolutetime_to_nanoseconds(last - first, &elapsed);
   LOG("%s: %s, %u frames, %llu us each", name, started ? "started" : "did NOT start", frames, frames > 1 ? elapsed / 1000 / (frames - 1) : 0);
   end(s);
-  if (!frames) return;
+  if (!frames) { if (s) clearBuffers(); return; }
   refresh(0);
   const uint8_t *data = bytes(0);
   uint32_t used = bufferBytes;
   while (used && data[used - 1] == untouched) used--;
   const uint32_t row = received_row(data, width, height, untouched);
   const raw_summary r = raw_look(data, width, height, row);
-  LOG("%s: %u bytes written, expected %u or %u, row %u, means %u %u %u %u, %u to %u", name, used, width / 4 * 5 * height, padded(width) * height, row, r.mean[0], r.mean[1],
-      r.mean[2], r.mean[3], r.low, r.high);
+  LOG("%s: %u bytes written, expected %u or %u, row %u, means %u %u %u %u, %u to %u, detail %u", name, used, width / 4 * 5 * height, padded(width) * height, row, r.mean[0], r.mean[1],
+      r.mean[2], r.mean[3], r.low, r.high, r.detail);
+  if (s && !pattern) return clearBuffers();
   const uint32_t shown[] = {0, 1, height / 2};
   for (uint32_t line : shown) {
     const uint8_t *p = data + line * row;
