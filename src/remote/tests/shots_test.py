@@ -67,6 +67,7 @@ class Shots(unittest.TestCase):
             shutil.copy(self.d / arguments[0].lstrip('/'), arguments[1])
             return None
         script = input.decode().replace('cd /tmp ', f'cd {self.d / "tmp"} ').replace(' /tmp/shots.gz', f' {self.d / "tmp/shots.gz"}')
+        script = "alias r='fc -e -' history='fc -l'\n" + script   # 平板的 mksh 自带这些别名
         return subprocess.run(['sh'], input=script.encode(), capture_output=True, env={**os.environ, 'PATH': f'{self.d / "bin"}:{os.environ["PATH"]}'})
 
     def fake_dd(self, body):

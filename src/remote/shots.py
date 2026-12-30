@@ -9,6 +9,7 @@ import hashlib
 import os
 import pathlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -87,18 +88,21 @@ def png(data):
 
 
 def pad(*arguments, **options):
-    # Windows 上直接写 bash 会找到 WSL 的那一个，它连不到平板
-    git = pathlib.Path(os.environ.get('ProgramFiles', ''), 'Git', 'bin', 'bash.exe')
-    return subprocess.run([str(git) if git.exists() else 'bash', (HERE / 'pad.sh').as_posix(), *arguments], capture_output=True,
+    # Windows 上直接写 bash 会找到 WSL 的那一个，它连不到平板。shutil.which 按 PATH 找，在 Git 的终端里先找到 Git 的
+    bash = shutil.which('bash') or 'bash'
+    if os.name == 'nt' and pathlib.Path(bash).parent.name.lower() in ('system32', 'windowsapps'):
+        sys.exit('找到的 bash 是 WSL 的，请在 Git 的终端里运行')
+    return subprocess.run([bash, (HERE / 'pad.sh').as_posix(), *arguments], capture_output=True,
                           env={**os.environ, 'MSYS_NO_PATHCONV': '1'}, **options)
 
 
 def request(files):
     """让平板把这些文件依次压缩成 /tmp/shots.gz。返回它的 SHA-256，和没有读全的文件的序号。
-    dd 读到末尾或读错时，管道和 gzip 都看不出来，所以每一次都检查它的结果和它报告的块数；总长度由 fetch 再核对。"""
-    reads = '\n'.join(f'r {n} {block} {count}' for n, (_, _, e) in enumerate(files) for block, count in zip(e[::2], e[1::2]))
+    dd 读到末尾或读错时，管道和 gzip 都看不出来，所以每一次都检查它的结果和它报告的块数；总长度由 fetch 再核对。
+    函数不能叫 r：平板的 mksh 里它是自带的别名，函数不会执行。"""
+    reads = '\n'.join(f'copy {n} {block} {count}' for n, (_, _, e) in enumerate(files) for block, count in zip(e[::2], e[1::2]))
     script = f'''cd /tmp && rm -f shots.gz shots.bad || exit
-r() {{
+copy() {{
   if [ $2 = 0 ]; then dd if=/dev/zero bs={BLOCK} count=$3 2> shots.err; else dd if={DEVICE} bs={BLOCK} skip=$2 count=$3 2> shots.err; fi || echo $1 >> shots.bad
   n=$(sed -n 's/ records in.*//p' shots.err); [ "${{n:-$3+0}}" = $3+0 ] || echo $1 >> shots.bad
 }}
