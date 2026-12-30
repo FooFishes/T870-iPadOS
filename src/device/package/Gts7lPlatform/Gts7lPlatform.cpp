@@ -206,6 +206,7 @@ static void LogCores (void *, wait_result_t)
 extern "C" void gts7l_trace_start (void);  // SyscallTrace.cpp
 extern "C" void gts7l_stuck_start (void);
 extern "C" void gts7l_top_start (void);  // SyscallTrace.cpp
+extern "C" void gts7l_swap_start (void);  // SwapFile.cpp
 extern "C" void gts7l_cpufreq_start (void);  // CpuFrequency.cpp
 extern "C" void gts7l_ufs_start (void);  // package/Gts7lUfs
 extern "C" void gts7l_touch_start (void);  // package/Gts7lTouch
@@ -269,6 +270,7 @@ extern "C" void gts7l_platform_start (void)
   gts7l_trace_start ();
   gts7l_stuck_start ();
   gts7l_top_start ();
+  gts7l_swap_start ();
 
   thread_t  thread;
   if (kernel_thread_start (LogCores, nullptr, &thread) == KERN_SUCCESS) {

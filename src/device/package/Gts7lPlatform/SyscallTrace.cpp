@@ -259,6 +259,10 @@ extern "C" void gts7l_stuck_start (void)
 extern "C" {
 #include <sys/proc_info.h>
 task_t proc_task (proc_t p);
+extern unsigned int  vm_page_free_count, vm_page_active_count, vm_page_inactive_count, vm_page_wire_count, vm_page_speculative_count, vm_page_pageable_external_count;
+extern int           vm_num_swap_files;
+extern int64_t       compressor_bytes_used;
+extern uint64_t      c_segment_input_bytes;
 void fill_taskprocinfo (task_t task, struct proc_taskinfo *info);   // 参数类型在内核里叫 proc_taskinfo_internal，布局相同
 }
 
@@ -309,6 +313,11 @@ static void ReportUsage (void *, wait_result_t)
                          row.Used.System * 100 / elapsed, row.Used.Faults);
     }
     IOLog ("TOP %llu%%:%s\n", sum * 100 / elapsed, text);
+    // 单位 MiB。压缩的内存写成“原来的大小/压缩后的大小”；空闲加文件缓存就是还能分给应用的
+    auto  mib = [] (uint64_t count) { return static_cast<unsigned>(count * PAGE_SIZE >> 20); };
+    IOLog ("MEMORY free %u, active %u, inactive %u, speculative %u, wired %u, files %u, compressed %llu/%llu, %d swap files\n", mib (vm_page_free_count),
+           mib (vm_page_active_count), mib (vm_page_inactive_count), mib (vm_page_speculative_count), mib (vm_page_wire_count),
+           mib (vm_page_pageable_external_count), c_segment_input_bytes >> 20, static_cast<uint64_t>(compressor_bytes_used) >> 20, vm_num_swap_files);
   }
 }
 
