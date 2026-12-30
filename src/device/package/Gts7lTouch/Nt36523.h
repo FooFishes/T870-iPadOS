@@ -14,7 +14,7 @@ enum {
   NVT_ADDRESS = 0x01,
   NVT_RESET_ADDRESS = 0x62,
   NVT_REPORT_PAGE = 0x2FE00,
-  NVT_REPORT_SIZE = 60,       // 页内偏移 0：手指数据。只在芯片发出中断后读；第一次触摸之前这里是随机内容
+  NVT_REPORT_SIZE = 60,       // 页内偏移 0：手指数据，每一帧都是全部触点的快照。第一次中断之前这里是随机内容，之后随时可以重读
   NVT_STATE_OFFSET = 0x60,    // 1 字节：固件运行状态
   NVT_STATE_READY = 0xA0,     // 0xA0 到 0xAF 表示固件已启动
   NVT_INFO_OFFSET = 0x78,
@@ -37,7 +37,7 @@ struct nvt_contact {
 int nvt_parse_info(const uint8_t data[NVT_INFO_SIZE], struct nvt_info *info);
 
 // 解析一次手指数据，返回按在屏幕上的手指数。没有出现在里面的手指就是已经抬起。
-// 数据不合理（坐标越界、编号重复）时返回 -1，调用者应当丢弃这一帧
+// 数据不合理（坐标越界、编号重复）时返回 -1，调用者应当丢弃这一帧，再读一次
 int nvt_parse_report(const uint8_t data[NVT_REPORT_SIZE], const struct nvt_info *info, struct nvt_contact contacts[NVT_CONTACTS]);
 
 #ifdef __cplusplus

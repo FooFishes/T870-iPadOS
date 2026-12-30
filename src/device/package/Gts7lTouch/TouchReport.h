@@ -40,6 +40,19 @@ int palm_reject(struct palm_filter *p, const struct nvt_contact *contacts, int c
 // 已经报告过的触点变成手掌时，要先报告“取消”，否则接下来的抬起会被当成点按。没有要取消的触点时返回 0
 int touch_cancel(const struct touch_tracker *tracker, unsigned rejected, uint8_t report[TOUCH_REPORT_SIZE]);
 
+// 芯片只在触点变化时发中断，每一帧都是全部触点的快照。抬起的那一帧没有读到或者不合理时，之后不会再有中断，手指会一直按着，
+// 所以要主动补读。一直读不到可靠的快照就不知道手指还在不在，应当取消所有触点（touch_cancel，再用 0 个触点调用 touch_encode）。
+// 手指按着不动时没有新的数据是正常的，隔一会儿核对一次，不按时间清除
+enum { TOUCH_LOST_AFTER = 100, TOUCH_CHECK_EVERY = 1000 };   // 毫秒
+struct touch_recovery {
+  uint64_t good, failed;                          // 最后一次读到可靠快照、第一次失败的时刻
+  bool pending;                                   // 上一次没有读到，要补读
+};
+// 现在要不要读一次。interrupted：芯片发过中断；down：有手指按着
+bool touch_should_read(const struct touch_recovery *r, bool interrupted, bool down, uint64_t now);
+// 读完以后调用。返回 true 表示应当取消所有触点，之后等下一次中断
+bool touch_after_read(struct touch_recovery *r, bool good, uint64_t now);
+
 // 从屏幕边缘开始的触点，第 i 位对应编号为 i + 1 的触点。抬起的那一帧仍然包含它
 unsigned touch_edges(const struct touch_tracker *tracker);
 

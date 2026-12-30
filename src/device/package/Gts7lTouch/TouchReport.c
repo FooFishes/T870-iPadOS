@@ -83,6 +83,18 @@ int touch_encode(struct touch_tracker *t, const struct nvt_contact *contacts, in
   return changed;
 }
 
+bool touch_should_read(const struct touch_recovery *r, bool interrupted, bool down, uint64_t now) {
+  return interrupted || r->pending || (down && now - r->good >= TOUCH_CHECK_EVERY);
+}
+
+bool touch_after_read(struct touch_recovery *r, bool good, uint64_t now) {
+  if (good) { r->good = now; r->pending = false; return false; }
+  if (!r->pending) { r->failed = now; r->pending = true; }
+  if (now - r->failed < TOUCH_LOST_AFTER) return false;
+  r->pending = false;
+  return true;
+}
+
 unsigned touch_edges(const struct touch_tracker *t) {
   unsigned mask = 0;
   for (unsigned i = 0; i < NVT_CONTACTS; i++) mask |= (unsigned)t->fingers[i].edge << i;

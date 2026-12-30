@@ -1,4 +1,4 @@
-// 编译：gcc -Wall -Wextra -Werror -fsanitize=address,undefined -I.. touch_report_test.c ../TouchReport.c
+// 运行：run.sh
 #include "TouchReport.h"
 #include <stdio.h>
 #include <string.h>
@@ -31,6 +31,29 @@ static unsigned input_bits(const uint8_t *d, size_t size, unsigned *collections,
   }
   CHECK(depth == 0 && at == size);
   return bits;
+}
+
+// 照驱动的读取循环走一遍：每毫秒一步，按下、抬起时芯片各发一次中断。lost 是抬起之后有多少毫秒读不到，返回系统什么时候知道手指离开了，-1 表示一直不知道
+static int lift_reported(uint64_t lost, bool *cancelled) {
+  const uint64_t lift = 2000;
+  const struct nvt_contact finger = {.id = 0, .size = 5, .x = 800, .y = 2550};
+  struct touch_tracker t = {0};
+  struct touch_recovery r = {0};
+  uint8_t report[TOUCH_REPORT_SIZE];
+  int count = 0;
+  *cancelled = false;
+  for (uint64_t now = 1000; now < 6000; now += count > 0 || r.pending ? 3 : 8) {
+    const bool interrupted = now == 1000 || (now >= lift && now < lift + 3);
+    if (!touch_should_read(&r, interrupted, count > 0, now)) continue;
+    const bool good = now < lift || now >= lift + lost;
+    if (good) {
+      count = now < lift;
+      touch_encode(&t, &finger, count, report);
+    }
+    if (touch_after_read(&r, good, now)) { count = 0; *cancelled = touch_cancel(&t, ~0u, report); touch_encode(&t, NULL, 0, report); }
+    if (!t.fingers[0].down) return (int)(now - lift);
+  }
+  return -1;
 }
 
 int main(void) {
@@ -90,6 +113,39 @@ int main(void) {
     // 双击之后的下一次点按不会再算一次双击
     CHECK(!touch_double_tap(&d, c, 1, taps[i].up2 + 700) && !touch_double_tap(&d, c, 0, taps[i].up2 + 760));
   }
+  // 抬起的那一帧没有读到：补读；一直读不到就取消
+  bool cancelled;
+  CHECK(lift_reported(0, &cancelled) <= 3 && !cancelled);
+  for (uint64_t lost = 1; lost <= 90; lost++) CHECK(lift_reported(lost, &cancelled) >= 0 && lift_reported(lost, &cancelled) <= (int)lost + 6 && !cancelled);
+  const int gone = lift_reported(100000, &cancelled);
+  CHECK(gone >= TOUCH_LOST_AFTER && gone <= TOUCH_LOST_AFTER + 6 && cancelled);
+  // 静止的长按：没有中断也没有失败时，只是每秒核对一次，不会取消
+  {
+    struct touch_recovery r = {0};
+    int reads = 0;
+    for (uint64_t now = 1000; now < 61000; now += 3)
+      if (touch_should_read(&r, now == 1000, now > 1000, now)) { reads++; CHECK(!touch_after_read(&r, true, now)); }
+    CHECK(reads >= 55 && reads <= 61);
+    CHECK(!touch_should_read(&r, false, false, 100000));                             // 没有手指时只等中断
+  }
+  // 取消以后不再补读，等下一次中断；中间成功一次就重新计时
+  {
+    struct touch_recovery r = {0};
+    CHECK(!touch_after_read(&r, false, 5000) && touch_should_read(&r, false, false, 5003) && !touch_after_read(&r, false, 5099));
+    CHECK(!touch_after_read(&r, true, 5102) && !touch_should_read(&r, false, true, 5105) && !touch_after_read(&r, false, 5110) && !touch_after_read(&r, false, 5209));
+    CHECK(touch_after_read(&r, false, 5210) && !touch_should_read(&r, false, false, 9000) && touch_should_read(&r, true, false, 9000));
+    CHECK(!touch_after_read(&r, false, 9000) && touch_after_read(&r, false, 9100));
+  }
+  // 多指时全部取消，之后同一个编号再按下算新的触摸，不继承边缘手势
+  {
+    struct touch_tracker t3 = {0};
+    const struct nvt_contact two[2] = {{.id = 0, .size = 5, .x = 800, .y = 2550}, {.id = 6, .size = 5, .x = 300, .y = 900}}, again = {.id = 0, .size = 5, .x = 800, .y = 1200};
+    CHECK(touch_encode(&t3, two, 2, r) && touch_edges(&t3) == 1);
+    CHECK(touch_cancel(&t3, ~0u, r) && r[0] == 15 && r[36] == 15 && r[6] == 4 && touch_encode(&t3, NULL, 0, r) && r[0] == 4 && r[36] == 4);
+    CHECK(!touch_cancel(&t3, ~0u, r) && !touch_encode(&t3, NULL, 0, r));
+    CHECK(touch_encode(&t3, &again, 1, r) && r[0] == 7 && touch_edges(&t3) == 0);
+  }
+
   struct double_tap d = {0};
   CHECK(!touch_double_tap(&d, c, 2, 1000) && !touch_double_tap(&d, c, 0, 1050) && !touch_double_tap(&d, c, 1, 1200) && !touch_double_tap(&d, c, 0, 1250));
   printf("%s：%d 项检查，%d 项失败\n", failures ? "FAIL" : "PASS", checks, failures);

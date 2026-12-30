@@ -135,6 +135,12 @@ uint64_t reports, palmsIgnored;
 // 只记录第 1、2、4、8…次，日志不会被刷屏
 bool worthLogging(uint64_t count) { return (count & (count - 1)) == 0; }
 
+uint64_t milliseconds() {
+  uint64_t nanoseconds;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &nanoseconds);
+  return nanoseconds / 1000000;
+}
+
 // 系统靠触点事件里的 FromEdgeTip 标记识别从屏幕边缘划入的手势。苹果的触摸驱动会加上它，IOHIDEventDriver 不会。
 // 这里替换那一个驱动对象的 dispatchEvent，发出事件之前给从边缘开始的触点补上标记。
 // 类布局和虚函数的格号由 build-gts7l-touch.py 对照内核缓存核对
@@ -185,9 +191,7 @@ bool install(IOService *driver, gts7l_event_hook &hook) {
 
 // 本机扮演的 iPad 有主屏幕按钮，系统没有“轻点唤醒”。熄屏时双击，等于按一下主屏幕按钮
 void wakeOnDoubleTap(const struct nvt_contact *contacts, int count) {
-  uint64_t now;
-  absolutetime_to_nanoseconds(mach_absolute_time(), &now);
-  if (!touch_double_tap(&taps, contacts, count, now / 1000000) || !gts7l_display_blank() || gts7l_cover_closed()) return;
+  if (!touch_double_tap(&taps, contacts, count, milliseconds()) || !gts7l_display_blank() || gts7l_cover_closed()) return;
   LOG("double tap, waking up");
   gts7l_buttons(1);
   IOSleep(60);
@@ -205,6 +209,17 @@ void deliver(const struct nvt_contact *contacts, int count) {
   if (!touch_encode(&tracker, fingers, count, report)) return;
   screen->send(report, sizeof(report));
   if (worthLogging(++reports)) LOG("report %llu: %d fingers", reports, count);   // 不记位置，屏幕键盘上的位置就是输入的内容
+}
+
+// 读不到可靠的数据，不知道手指还在不在。按取消报告，不会变成点按
+void cancelTouches() {
+  static uint64_t times;
+  uint8_t report[TOUCH_REPORT_SIZE];
+  const bool cancelled = touch_cancel(&tracker, ~0u, report);
+  if (cancelled) screen->send(report, sizeof(report));
+  if (touch_encode(&tracker, nullptr, 0, report)) screen->send(report, sizeof(report));
+  taps = {};
+  if (worthLogging(++times)) LOG("no usable data for %u ms, %llu times%s", TOUCH_LOST_AFTER, times, cancelled ? ", touches cancelled" : "");
 }
 
 void slide(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ms, bool penArrives = false) {
@@ -302,6 +317,7 @@ class Nt36523 {
   // 设备树 i2c@994000：第 5 个引擎，引脚 12 和 13，芯片的中断输出接 15 号引脚
   I2cBus bus{{0x994000, 0x604, 0x5fc, 15, {12, 13}, 15}};
   struct nvt_info info = {};
+  bool selected = false;                           // 芯片上选中的是手指数据那一页
   bool selectReports() {
     const uint8_t page[] = {0xFF, NVT_REPORT_PAGE >> 16, NVT_REPORT_PAGE >> 8 & 0xFF};
     return bus.transfer(NVT_ADDRESS, page, sizeof(page), nullptr, 0);
@@ -329,18 +345,19 @@ public:
     return false;
   }
 
-  // 有新数据时返回 true。手指数量为 -1 表示这一帧无效
-  bool poll(struct nvt_contact contacts[NVT_CONTACTS], int *count) {
+  bool interrupted() { return bus.takeInterrupt(); }
+
+  // 读一次全部触点的快照，返回手指数量。读取失败或者数据不合理时返回 -1，下一次先重新选页：可能是芯片重启过，读到了别的页
+  int read(struct nvt_contact contacts[NVT_CONTACTS]) {
     static uint64_t failures;
     uint8_t data[NVT_REPORT_SIZE];
-    if (!bus.takeInterrupt()) return false;
-    if (!readAt(0, data, sizeof(data))) {
-      if (worthLogging(++failures)) LOG("read failed %llu times, bus status %08x", failures, bus.lastError);
-      selectReports();
-      return false;
-    }
-    *count = nvt_parse_report(data, &info, contacts);
-    return true;
+    selected = selected || selectReports();
+    const bool answered = selected && readAt(0, data, sizeof(data));
+    const int count = answered ? nvt_parse_report(data, &info, contacts) : -1;
+    if (count >= 0) return count;
+    selected = false;
+    if (worthLogging(++failures)) LOG("%s %llu times, bus status %08x", answered ? "unusable data" : "read failed", failures, bus.lastError);
+    return -1;
   }
 };
 
@@ -407,12 +424,17 @@ void run(void *parameter, wait_result_t) {
   LOG("driver %s%s, edge gestures %s", driver->getMetaClass()->getClassName(), driver->getProperty("DisplayIntegrated") == kOSBooleanTrue ? ", main screen" : "",
       install(driver, EdgeMarker::hook) ? "on" : "unavailable");
 
-  int count = 0;
+  int count = 0;                                   // 最后一次可靠的快照里有几根手指
+  struct touch_recovery recovery = {};
   script.load();
   for (;;) {
-    struct nvt_contact contacts[NVT_CONTACTS];
-    if (hardware && chip.poll(contacts, &count) && count >= 0) { deliver(contacts, count); wakeOnDoubleTap(contacts, count); }
-    IOSleep(count > 0 ? 3 : 8);
+    if (hardware && touch_should_read(&recovery, chip.interrupted(), count > 0, milliseconds())) {
+      struct nvt_contact contacts[NVT_CONTACTS];
+      const int now = chip.read(contacts);
+      if (now >= 0) { count = now; deliver(contacts, count); wakeOnDoubleTap(contacts, count); }
+      if (touch_after_read(&recovery, now >= 0, milliseconds())) { count = 0; cancelTouches(); }
+    }
+    IOSleep(count > 0 || recovery.pending ? 3 : 8);
     clock_sec_t seconds;
     clock_usec_t fraction;
     clock_get_system_microtime(&seconds, &fraction);

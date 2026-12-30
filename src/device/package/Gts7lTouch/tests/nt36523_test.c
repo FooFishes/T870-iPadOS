@@ -1,4 +1,4 @@
-// 编译：gcc -Wall -Wextra -Werror -fsanitize=address,undefined -I.. nt36523_test.c ../Nt36523.c
+// 运行：run.sh
 #include "Nt36523.h"
 #include <stdio.h>
 #include <string.h>
