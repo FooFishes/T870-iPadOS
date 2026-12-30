@@ -20,7 +20,7 @@ void camera_set_parts(uint32_t parts);               // 告诉插件哪些部分
 
 // 画面来源用下面两个函数轮换缓冲区。next 给出可以写的那个，busy 是除此之外还不能动的（硬件已经排队的），没有时填 -1
 int camera_next_buffer(int busy);
-void camera_frame_done(uint32_t buffer, uint64_t hostTime, uint32_t exposure, uint32_t gain, uint32_t rowBytes);
+void camera_frame_done(uint32_t buffer, uint64_t hostTime, uint32_t exposure, uint32_t gain, uint32_t rowBytes, uint32_t leastNs, uint32_t mostNs);
 void camera_source_failed();                         // 不会再有画面了。使用者会收到错误，然后来停止
 // 分配 CAMERA_BUFFERS 个缓冲区。已经有的不动；不够时这次分配的都还回去
 bool camera_allocate(IOBufferMemoryDescriptor *buffers[CAMERA_BUFFERS], uint32_t bytes);

@@ -145,8 +145,8 @@ void receive(void *, wait_result_t) {
     const uint32_t newFrame = frameLines(s, newLines, wantedRate);
     IOLockUnlock(lock);
     const uint64_t now = mach_absolute_time(), nowNs = nanoseconds();
-    uint32_t longest = frame;                                              // 刚写入的值何时生效不确定，按最近几帧里最长的算
-    for (const auto &h : history) longest = max(longest, h.frame);
+    uint32_t longest = frame, shortest = frame;                            // 刚写入的值何时生效不确定，等待时按最近几帧里最长的算
+    for (const auto &h : history) { longest = max(longest, h.frame); shortest = min(shortest, h.frame); }
     const uint64_t period = static_cast<uint64_t>(s.line_ns) * longest, waited = nowNs - state.last;
     frameMs = static_cast<unsigned>(period / NSEC_PER_MSEC) + 8;
     const bool done = receiver_frame_done();
@@ -159,7 +159,7 @@ void receive(void *, wait_result_t) {
           rowBytes = received_row(bytes(buffer), s.width, s.height, untouched);
           LOG("%s: rows of %u bytes", s.name, rowBytes);
         }
-        camera_frame_done(static_cast<uint32_t>(buffer), now - readoutTicks, history[0].lines, history[0].gain, rowBytes);
+        camera_frame_done(static_cast<uint32_t>(buffer), now - readoutTicks, history[0].lines, history[0].gain, rowBytes, s.line_ns * shortest, s.line_ns * longest);
       }
       queue.next = static_cast<int8_t>(camera_next_buffer(queue.writing));
       receiver_queue(queue.next);

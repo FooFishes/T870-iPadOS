@@ -30,7 +30,8 @@ void draw(void *, wait_result_t) {
   while (running) {
     const uint32_t lines = exposureLines, gain = exposureGain;
     uint64_t period;
-    nanoseconds_to_absolutetime(1000 * NSEC_PER_SEC / frameRate, &period);
+    const uint32_t every = static_cast<uint32_t>(1000 * NSEC_PER_SEC / frameRate);
+    nanoseconds_to_absolutetime(every, &period);
     IOLockUnlock(lock);
     next = max(next + period, mach_absolute_time());                       // 按时刻表走，醒得晚一点不会使后面的都推迟
     const int buffer = camera_next_buffer(-1);
@@ -44,7 +45,7 @@ void draw(void *, wait_result_t) {
       const uint64_t took = mach_absolute_time() - now;
       spent += took;
       most = max(most, took);
-      camera_frame_done(static_cast<uint32_t>(buffer), now, lines, gain, shape.row_bytes);
+      camera_frame_done(static_cast<uint32_t>(buffer), now, lines, gain, shape.row_bytes, every, every);
     }
     IOLockLock(lock);
     if (running) IOLockSleepDeadline(lock, &running, next, THREAD_UNINT);

@@ -35,7 +35,7 @@ struct encoder {
   int32_t confirmed;                             // 编码器接受了的用途，0 是默认的。请求被拒绝时它仍用着原来的
   OSStatus over;                                 // 换不了用途，这次编码到此为止。之后的每一帧都返回它
   uint32_t frames, waiting, refused, dropped;    // 送进去的；其中当时还没有输出的（正常）、被拒绝的、编码器说丢掉的
-  struct rhythm rhythm;                          // 送来之前就缺了的
+  struct rhythm rhythm;                          // 送来之前就缺了的，以及分不清是不是缺了的，见 Flow.h
   uint64_t sum, most;                            // 这一段每次调用的用时，微秒。不是一帧从送进到出来的时间
   uint32_t part;                                 // 这一段的帧数
 };
@@ -49,9 +49,9 @@ static const EncoderClass *class_of(const struct encoder *e) { return CMBaseObje
 static void show(struct encoder *e, const char *when) {
   if (!e->part && !e->over) return;              // 已经放弃的没有新的调用，但要写出一共拒绝了多少
   const uint32_t part = e->part ? e->part : 1;
-  link_log("encoder: %s, frame %u, last %u calls took %u us on average, %u at most, %u without output yet, %u refused, %u dropped, %u missing (and %u at the end), "
+  link_log("encoder: %s, frame %u, last %u calls took %u us on average, %u at most, %u without output yet, %u refused, %u dropped, %u missing (and %u at the end), %u unclear, "
            "%u us apart, usage %d", when, e->frames, e->part, (uint32_t)(e->sum / part), (uint32_t)e->most, e->waiting, e->refused, e->dropped, e->rhythm.missing,
-           rhythm_tail(&e->rhythm), (uint32_t)(e->rhythm.step / 1000), (int)e->confirmed);
+           rhythm_tail(&e->rhythm), e->rhythm.unclear, (uint32_t)(e->rhythm.step / 1000), (int)e->confirmed);
   e->sum = e->most = e->part = 0;
 }
 

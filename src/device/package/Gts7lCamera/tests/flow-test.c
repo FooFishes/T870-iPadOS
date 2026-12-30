@@ -176,14 +176,75 @@ static void rhythm(void) {
   struct rhythm r = {0};
   int64_t at = 0;
   for (int i = 0; i < 300; i++) rhythm_add(&r, at += (i / 100 == 1 ? 2 : 1) * (int64_t)second / 30);
-  CHECK(!r.missing, "%u after a slower part", r.missing);
+  CHECK(!r.missing && r.unclear == 100, "%u missing, %u unclear after a slower part", r.missing, r.unclear);     // 也可能是每隔一张缺一张
+  // 变慢到 1.6 倍不是整数倍，只能是帧率变了
+  r = (struct rhythm){0};
+  for (int i = 0, t = 0; i < 300; i++) rhythm_add(&r, (t += i / 100 == 1 ? 16 : 10) * (int64_t)(3 * ms));
+  CHECK(!r.missing && !r.unclear, "%u missing, %u unclear at 1.6 times", r.missing, r.unclear);
+  // 报告里的情况：缺第 100 和 102 帧。连着两个间隔都是两倍，像是降了帧率：分不清，但不能说一张也没有缺
+  r = (struct rhythm){0};
+  for (int i = 0; i < 300; i++) if (i != 100 && i != 102) rhythm_add(&r, i * (int64_t)second / 30);
+  CHECK(!r.missing && r.unclear == 2, "%u missing, %u unclear", r.missing, r.unclear);
+  // 任意地缺：缺了的不是算在缺，就是算在分不清，一张不多，一张不少
+  for (int run = 0; run < 3000; run++) {
+    uint32_t lost = 0;
+    const int bad = rand() % 45;                             // 再多时会连着缺十几张，抖动使张数取整后差一张
+    r = (struct rhythm){0};
+    for (int i = 0; i < 400; i++) {
+      if (i > 9 && rand() % 100 < bad) lost++;
+      else { rhythm_add(&r, (int64_t)jitter(second + (uint64_t)i * second / 30)); if (i < 399) continue; }
+      if (i < 399) continue;
+      const uint32_t end = rhythm_tail(&r);
+      uint32_t after = 0;                        // 最后一张之后缺的看不到
+      for (int64_t t = r.last; t + (int64_t)second / 60 < (int64_t)(second + 399 * second / 30); t += (int64_t)second / 30) after++;
+      CHECK(r.missing + r.unclear + end + after == lost, "%u missing, %u unclear, %u and %u at the end instead of %u", r.missing, r.unclear, end, after, lost);
+    }
+  }
   // 缺的正好在最后：没有下一个间隔可以对照，单独给出
   r = (struct rhythm){0};
   for (int i = 0; i < 100; i++) rhythm_add(&r, (i + (i == 99 ? 2 : 0)) * (int64_t)second / 30);
   CHECK(!r.missing && rhythm_tail(&r) == 2, "%u at the end", rhythm_tail(&r));
 }
 
+// 从内核收到的画面：有编号，也知道传感器的帧期
+static void supply(void) {
+  const uint32_t period = 33333333, slow = 66666666;
+  // 没有收到第 100 和 102 帧，编号连续；另有第 200、201 帧收到了却没有读，编号不连续
+  struct supply s = {0};
+  uint32_t sequence = 0;
+  for (uint32_t i = 0; i < 300; i++) {
+    if (i == 100 || i == 102) continue;
+    sequence++;
+    if (i == 200 || i == 201) continue;
+    supply_add(&s, jitter(second + (uint64_t)i * period), sequence, period, period);
+  }
+  CHECK(s.missing == 4 && !s.unclear, "%u missing, %u unclear", s.missing, s.unclear);
+  // 帧期按范围给出。真正生效的那一帧可以比内核以为的早两帧到晚一帧，都不能说缺了
+  for (int early = -1; early <= 2; early++) for (int back = 0; back < 2; back++) {
+    uint64_t at = second;
+    s = (struct supply){0};
+    for (int i = 0; i < 200; i++) {
+      const bool applied = i >= 100 - early;                               // 这一帧的长短已经是新的
+      const uint32_t was = back ? slow : period, is = back ? period : slow;
+      supply_add(&s, jitter(at), (uint32_t)i + 1, i < 98 ? was : i <= 100 ? period : is, i < 98 ? was : i <= 100 ? slow : is);
+      at += applied ? is : was;
+    }
+    CHECK(!s.missing && s.unclear <= 5, "early %d: %u missing, %u unclear", early, s.missing, s.unclear);
+  }
+  // 正在改变时缺一帧：两种解释都说得通，记成分不清；之后再缺就清楚了
+  s = (struct supply){0};
+  supply_add(&s, second, 1, period, period);
+  supply_add(&s, second + 2 * (uint64_t)period, 2, period, slow);
+  CHECK(!s.missing && s.unclear == 1, "%u missing, %u unclear", s.missing, s.unclear);
+  supply_add(&s, second + 4 * (uint64_t)period, 3, slow, slow);
+  supply_add(&s, second + 6 * (uint64_t)period, 4, slow, slow);
+  CHECK(!s.missing && s.unclear == 2, "%u missing, %u unclear", s.missing, s.unclear);
+  supply_add(&s, second + 10 * (uint64_t)period, 5, slow, slow);
+  CHECK(s.missing == 1 && s.unclear == 2, "%u missing, %u unclear", s.missing, s.unclear);
+}
+
 int main(void) {
+  supply();
   photos();
   feeding();
   pacing();

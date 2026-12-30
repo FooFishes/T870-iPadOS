@@ -317,9 +317,18 @@ static void exhausting(Client &a) {
 static void rates(Client &a) {
   const uint64_t n = a.start();
   const struct { uint32_t rate, lines, expected; } cases[] = {{24000, 200, 1250}, {25000, 200, 1200}, {29970, 200, 1001}, {15000, 200, 2000}, {30000, 200, 1000}, {30000, 1500, 1506}};
+  uint32_t previous = 1000;
   for (const auto &c : cases) {
     CHECK(!a.call(CAMERA_EXPOSURE, {n, c.lines, 64, c.rate}));
-    for (int i = 0; i < 4; i++) a.wait(n);
+    camera_frame f = {};
+    for (int i = 0; i < 4; i++) {                          // 新的帧期从第几帧起生效没有把握，所以给出一个范围，两头只能是旧的和新的
+      f = a.wait(n);
+      for (uint32_t ns : {f.least_ns, f.most_ns}) CHECK(ns == c.expected * 33333 || ns == previous * 33333);
+      CHECK(f.least_ns <= f.most_ns);
+    }
+    for (int i = 0; i < 4 && f.least_ns != f.most_ns; i++) f = a.wait(n);
+    CHECK(f.least_ns == c.expected * 33333 && f.most_ns == c.expected * 33333);
+    previous = c.expected;
     if (frameLines != c.expected) printf("rate %u: %u lines\n", c.rate, frameLines.load());
     CHECK(frameLines == c.expected);
   }

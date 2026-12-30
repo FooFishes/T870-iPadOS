@@ -491,7 +491,7 @@ static void *run(void *context) {
   struct exposure *e = &c->exposure;
   struct meter meter = {0};
   struct pace pace = {0};
-  struct rhythm feed = {0};                                    // 收到的全部画面，包括按帧率跳过的
+  struct supply supply = {0};                                  // 收到的全部画面，包括按帧率跳过的
   uint64_t spent = 0, last = nanoseconds(mach_absolute_time());
   uint32_t frames = 0, seen = 0, skipped = 0, dropped = 0, rate = RATE_MOST;      // rate：要求传感器用的帧率
   int error = 0;
@@ -514,7 +514,7 @@ static void *run(void *context) {
     seen++;
     dropped = f.dropped;
     meter_add(&meter, at, f.sequence);
-    rhythm_add(&feed, (int64_t)at);
+    supply_add(&supply, at, f.sequence, f.least_ns, f.most_ns);
     if (source_rate(most) != rate) { rate = source_rate(most); link_exposure(c->number, e->lines, e->gain, rate); }
     const bool video = pace_take(&pace, at, most);             // 系统要的帧率比传感器能用的还低时，多出来的画面不转换。照片不受影响
     skipped += !video;
@@ -548,8 +548,8 @@ static void *run(void *context) {
     notify(c->object, NOTICE_NO_FRAMES, c->turn);
   }
   // 每次采集的结论。跳过是按系统要的帧率，不是出错；缺的画面分成来不及读的（内核里被新的盖掉）和镜头根本没有给的
-  link_error("stream %u, capture %u: %u frames read, %u converted, %u skipped for the rate, %u missing (%u of them not read in time, %u at the very end), sent %u %u %u, failed %u",
-             s->index, c->turn, seen, frames, skipped, feed.missing, dropped, rhythm_tail(&feed), c->sent[0], c->sent[1], c->sent[STILL], c->failed[0] + c->failed[1] + c->failed[STILL]);
+  link_error("stream %u, capture %u: %u frames read, %u converted, %u skipped for the rate, %u missing (%u of them not read in time), %u unclear, sent %u %u %u, failed %u",
+             s->index, c->turn, seen, frames, skipped, supply.missing, dropped, supply.unclear, c->sent[0], c->sent[1], c->sent[STILL], c->failed[0] + c->failed[1] + c->failed[STILL]);
   if (c->orphan) {
     CMBaseObjectRef object = c->object;
     release(c);

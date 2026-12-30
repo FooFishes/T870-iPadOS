@@ -34,8 +34,15 @@ bool pace_take(struct pace *p, uint64_t at, uint32_t rate);              // 这�
 struct meter { uint64_t last, period; uint32_t sequence; };              // period：平滑后的一帧的时间，0 表示还不知道
 void meter_add(struct meter *m, uint64_t at, uint32_t sequence);
 
-// ---- 录像的时间戳：缺了画面，还是帧率本来就低 ----
-// 一个间隔突然变长时，先看下一个：也这么长就是帧率变低了，恢复原样才是中间缺了画面
-struct rhythm { int64_t last, step, doubt; uint32_t missing; bool begun; };
+// ---- 从内核收到的画面缺了多少 ----
+// sequence 不连续：内核收到了，却没有来得及读。编号连续而间隔太长：接收端没有收到，这要对照传感器的帧期 least 到 most，见 CameraAbi.h。
+// 帧期正在改变时，一个长的间隔可能是缺了，也可能是新的帧期已经生效。分不清的部分算在 unclear 里
+struct supply { uint64_t last; uint32_t sequence, least, most, missing, unclear; };
+void supply_add(struct supply *s, uint64_t at, uint32_t sequence, uint32_t least, uint32_t most);
+
+// ---- 送去编码的画面：缺了，还是帧率本来就低 ----
+// 编码器只知道时间。一个间隔突然变长时，先看下一个：恢复原样就是中间缺了画面；也这么长，多半是帧率变低了。
+// 但如果正好是原来的整数倍，也可能是每隔一张就缺一张，只看时间分不清。所以在恢复原来的间隔之前，按缺了算会是几张，都记在 unclear 里
+struct rhythm { int64_t last, step, doubt, base; uint32_t missing, unclear; bool begun; };     // base：变长之前的间隔，0 表示没有疑问
 void rhythm_add(struct rhythm *r, int64_t at);
 uint32_t rhythm_tail(const struct rhythm *r);                            // 最后一个间隔变长，没有下一个可以对照：如果是缺画面，缺了几张

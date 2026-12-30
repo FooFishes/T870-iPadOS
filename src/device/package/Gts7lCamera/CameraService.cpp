@@ -147,10 +147,10 @@ int camera_next_buffer(int busy) {
   return found;                      // 四个缓冲区最多占用三个，总能找到
 }
 
-void camera_frame_done(uint32_t buffer, uint64_t hostTime, uint32_t exposure, uint32_t gain, uint32_t rowBytes) {
+void camera_frame_done(uint32_t buffer, uint64_t hostTime, uint32_t exposure, uint32_t gain, uint32_t rowBytes, uint32_t leastNs, uint32_t mostNs) {
   IOLockLock(frameLock);
   if (latest.sequence != taken) dropped++;
-  latest = {hostTime, latest.sequence + 1, buffer, exposure, gain, 0, rowBytes};
+  latest = {hostTime, latest.sequence + 1, buffer, exposure, gain, 0, rowBytes, leastNs, mostNs};
   IOLockWakeup(frameLock, &latest, false);
   IOLockUnlock(frameLock);
 }
