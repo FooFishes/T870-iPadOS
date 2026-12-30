@@ -397,6 +397,7 @@ static void lost(int reason) {
   if (serving_connection == wanted_connection && !connected(&status)) lose(reason);
 }
 // 打开失败时组件自己停在关闭状态，不另外通知，系统会一直显示为打开。替它报告以后，开关变回关闭，用户再打开一次就重做只属于无线的那些步骤。
+// 依赖组件的一个做法：nw_wifi_power(1) 返回时状态已经是 IDLE，只有打开失败才变回 OFF（nw_mainline.c）。所以还在上电时看到的不是 OFF，不会误报
 // 系统也可能自己马上再打开，所以连续失败几次以后不再报告，直到有一次能用
 int wifi_system_check(void) {
   enum { MOST_REPORTS = 3 };

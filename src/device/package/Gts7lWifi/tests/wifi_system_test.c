@@ -26,7 +26,7 @@ int nw_wifi_connect(const uint8_t *ssid, size_t length, const uint8_t *bssid, co
   return refuse;
 }
 void nw_wifi_disconnect(void) { leaves++; status.state = NW_STA_IDLE; }
-void nw_wifi_power(int on) { power = on; }
+void nw_wifi_power(int on) { power = on; status.state = on ? NW_STA_IDLE : NW_STA_OFF; }   // 和 nw_mainline.c 一样，返回时状态已经改变
 void nw_wifi_status_get(struct nw_wifi_status *out) { *out = status; }
 int wifi_system_channel(int index, struct wifi_channel *channel) {
   static const struct wifi_channel list[] = {{2412, 0, 0, 1, 0}, {2484, 1, 0, 0, 0}, {5180, 0, 0, 1, 1}, {5260, 1, 1, 1, 1}, {5825, 0, 0, 0, 0}, {5955, 0, 0, 1, 1}};
@@ -312,6 +312,15 @@ static void order(void) {
   }
   status.state = NW_STA_SCANNING; CHECK(!wifi_system_check());
   status.state = NW_STA_OFF; event_count = 0; CHECK(wifi_system_check() && event_count == 1);
+  // 正在上电：组件返回时状态已经不是 OFF，不管要多久，都不能当成失败，开关不会自己跳回去。真的失败才变回 OFF
+  for (int i = 0; i < 3; i++) {
+    CHECK(ask(1, 19, off, 24) == 0 && status.state == NW_STA_OFF && ask(1, 19, on, 24) == 0 && status.state != NW_STA_OFF);
+    event_count = 0;
+    for (int wait = 0; wait < 1000; wait++) CHECK(!wifi_system_check());
+    CHECK(event_count == 0 && radio());
+    if (i == 1) status.state = NW_STA_SCANNING;                        // 上电完成
+    if (i == 2) { status.state = NW_STA_OFF; CHECK(wifi_system_check() && event_count == 1 && !radio()); }
+  }
   // 系统自己关闭的不是失败
   CHECK(ask(1, 19, off, 24) == 0);
   event_count = 0; CHECK(!wifi_system_check() && event_count == 0);
