@@ -116,6 +116,9 @@ text_fixups = [
   "dyld_shared_cache_arm64.03,271ad44,f3179f1a04000014,1300805204000014",
 ]
 
+# 菜单不等待，直接启动。UEFI 里没有按键可用，等待时上游菜单还会把高亮轮流移到下一项，看起来像默认项错了
+timeout = 0
+
 [payload.adt]
 chip_id = "8011" # iPad7,1 的 A10X，与系统镜像一致
 unique_chip_id = "required"
