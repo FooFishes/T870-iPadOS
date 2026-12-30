@@ -39,11 +39,40 @@ static struct {
   int sample;
   enum choice stored, saved;
   bool stop_on_load, stop_on_save, stopped;
-  bool offered;             // 菜单里列出过 iPadOS
+  bool busy;                // 停掉以后没有确认
+  bool offered, android;    // 菜单里列出过 iPadOS、安卓
+  bool marks;               // “下次进 recovery”的标记写得成
+  int resets_after, reset;  // 第几次请求重启才有效，0 表示一直无效；已经请求了几次
+  int presses;              // 几次请求以后有人按下电源键，0 表示没有人
+  uint32_t release;         // 那时在菜单里先按的键
   int fault;                // 第几次写回缓存时出现异常，0 表示没有
   int cleaned;
 } h;
-static jmp_buf fault;
+static jmp_buf fault, restarted;
+// 从第 at 次采样起按下再松开
+static void press(int at, int key) { for (int i = 0; i < 5; i++) h.samples[at + i] = key; }
+
+// 缓存的模型。选择程序运行时缓存关闭，直接读写内存；引导器写过的内容却可能还只在缓存里，内存里是旧的。
+// 没有写回的行不知道什么时候会自己写回，最坏是在交出控制权以后，把选择程序写的内容盖掉。
+// 所以读之前没有写回会读到垃圾，写之前没有写回则会丢掉写的内容，两种错误在这里都会表现为检查失败
+#define MEMORY 0xA0000000ull
+enum { MEMORY_SIZE = 0x10000000, CACHE_LINE = 64 };
+static uint8_t *cache, dirty[MEMORY_SIZE / CACHE_LINE];
+static uint32_t *cached(uint64_t address) { return (uint32_t *)(cache + (address - MEMORY)); }
+static void write_back(uint64_t from, uint64_t to) {
+  for (uint64_t line = (from - MEMORY) / CACHE_LINE; line <= (to - 1 - MEMORY) / CACHE_LINE; line++) {
+    if (!dirty[line]) continue;
+    memcpy((void *)(MEMORY + line * CACHE_LINE), cache + line * CACHE_LINE, CACHE_LINE);
+    dirty[line] = 0;
+  }
+}
+// 刚写好的内容只留在缓存里，内存里换成垃圾
+static void keep_in_cache(uint64_t from, uint64_t length) {
+  const uint64_t line = (from - MEMORY) / CACHE_LINE, lines = (length + CACHE_LINE - 1) / CACHE_LINE;
+  memcpy(cache + line * CACHE_LINE, (void *)(MEMORY + line * CACHE_LINE), lines * CACHE_LINE);
+  memset((void *)(MEMORY + line * CACHE_LINE), 0xDB, lines * CACHE_LINE);
+  memset(dirty + line, 1, lines);
+}
 
 void log_start(void) { log_text[0] = 0; }
 void log_print(const char *format, ...) {
@@ -58,8 +87,8 @@ void delay_us(uint32_t us) { now += us / 1000; }
 void watchdog_pet(void) { }
 void cpu_state(uint64_t *control, uint64_t *level) { *control = 0; *level = 4; }
 void clean_range(const void *start, size_t length) {
-  (void)start; (void)length;
   if (++h.cleaned == h.fault) longjmp(fault, 1);
+  write_back((uint64_t)start, (uint64_t)start + length);
 }
 bool keys_start(void) { return true; }
 bool keys_read(uint8_t *pressed) {
@@ -69,13 +98,19 @@ bool keys_read(uint8_t *pressed) {
   return true;
 }
 void screen_clear(void) { }
-void screen_line(unsigned row, const char *text, bool selected) { (void)selected; h.offered |= row == 2 && !strcmp(text, "iPadOS"); }
+void screen_line(unsigned row, const char *text, bool selected) { (void)selected; h.offered |= row == 2 && !strcmp(text, "iPadOS"); h.android |= row >= 2 && row <= 4 && !strcmp(text, "Android"); }
 bool storage_stopped(void) { return h.stopped; }
+bool storage_unconfirmed(void) { return h.stopped && h.busy; }
 enum choice storage_load(void) { if (h.stop_on_load) { h.stopped = true; return CHOICE_NONE; } return h.stored; }
 bool storage_save(enum choice choice) { if (h.stop_on_save) { h.stopped = true; return false; } h.saved = choice; return true; }
-void MarkResetToRecovery(void) { }
+void MarkResetToRecovery(void) { gResetMark.SpareWritten = gResetMark.HardReset = h.marks; }
 uint32_t read32(uintptr_t address) { (void)address; return 0; }
-void write32(uintptr_t address, uint32_t value) { (void)address; (void)value; }
+void write32(uintptr_t address, uint32_t value) {
+  if (address != 0x0C264000 || value) return;     // PS_HOLD
+  h.reset++;
+  if (h.reset == h.resets_after || h.reset == 50) longjmp(restarted, 1);   // 50 次还在重试，就不再等了
+  if (h.reset == h.presses) { h.sample = 0; memset(h.samples, 0, sizeof h.samples); press(5, h.release); press(15, BUTTON_POWER); }
+}
 
 static uint32_t *word(uint64_t address) { return (uint32_t *)address; }
 
@@ -93,12 +128,23 @@ static void start(enum choice standard, uint32_t remember, uint32_t payload) {
   memcpy((void *)TREE, tree, tree_size);
   memcpy((void *)RAMDISK, ramdisk, sizeof ramdisk);
   memset(&h, 0, sizeof h);
+  memset(dirty, 0, sizeof dirty);
+  keep_in_cache(KERNEL, CACHE_LINE);
+  keep_in_cache(KERNEL + PAYLOAD, ROOM);
+  keep_in_cache(BOOT_INPUTS_BASE, ROOM);
+  keep_in_cache(TREE, sizeof tree);
 }
 
-static uint64_t run(void) {
+static uint64_t enter(void) {
   const uint64_t saved[31] = {TREE};
   if (setjmp(fault)) return StageRescue(0x96000010, 0, 0);
+  if (setjmp(restarted)) return 0;
   return StageMain(saved);
+}
+static uint64_t run(void) {
+  const uint64_t to = enter();
+  write_back(MEMORY, MEMORY + MEMORY_SIZE);   // 剩下的行这时才写回
+  return to;
 }
 
 static bool untouched(void) { return !memcmp((void *)TREE, tree, tree_size) && !memcmp((void *)RAMDISK, ramdisk, sizeof ramdisk); }
@@ -109,11 +155,11 @@ static bool ipados(uint64_t target, uint32_t payload) {
   return target == KERNEL + FIRMWARE && !memcmp((void *)TREE, wanted, tree_size) && !memcmp((void *)BOOT_INPUTS_BASE, (void *)(KERNEL + PAYLOAD), payload) &&
          !memcmp((void *)RAMDISK, ramdisk, sizeof ramdisk);
 }
-// 从第 at 次采样起按下再松开
-static void press(int at, int key) { for (int i = 0; i < 5; i++) h.samples[at + i] = key; }
 
 int main(void) {
-  if (mmap((void *)0xA0000000, 0x10000000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) { perror("mmap"); return 1; }
+  const int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+  cache = mmap(NULL, MEMORY_SIZE, PROT_READ | PROT_WRITE, flags, -1, 0);
+  if (cache == MAP_FAILED || mmap((void *)MEMORY, MEMORY_SIZE, PROT_READ | PROT_WRITE, flags | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) { perror("mmap"); return 1; }
   tree_size = make_tree(tree, RAMDISK, RAMDISK_END, 8);
   for (size_t i = 0; i < sizeof ramdisk; i++) ramdisk[i] = (uint8_t)(i * 13);
   enum { SIZE = 0x200008 };     // 不是 16 的倍数，与现在的日用镜像一样
@@ -152,6 +198,48 @@ int main(void) {
   press(5, BUTTON_UP); press(15, BUTTON_POWER);
   CHECK(android(run()) && !h.offered && strstr(log_text, "Recovery (TWRP) by key"));
 
+  // 控制器没有确认停下：先重启，芯片复位以前哪个系统都不自动启动
+  const char *how[] = {"读记录时没有确认停下", "保存时没有确认停下"};
+  for (int saving = 0; saving < 2; saving++) for (int marks = 0; marks < 2; marks++) {
+#define BUSY(times) do { \
+    start(CHOICE_IPADOS, 2, SIZE); \
+    h.stored = CHOICE_IPADOS; h.busy = true; h.marks = marks; h.resets_after = times; \
+    if (saving) { h.stop_on_save = true; press(5, BUTTON_DOWN); press(15, BUTTON_POWER); } else h.stop_on_load = true; \
+  } while (0)
+    scene = how[saving];                             // 没有人按键。标记写不成也重启：要紧的是复位
+    BUSY(1);
+    CHECK(!run() && h.reset == 1 && *word(KERNEL) == PATCHED && untouched() && (saving || (!h.offered && !h.android)));
+    BUSY(3);                                         // 重启没有生效：倒计时结束只会再试，不会启动安卓
+    CHECK(!run() && h.reset == 3 && *word(KERNEL) == PATCHED && untouched());
+    CHECK(strstr(log_text, "Recovery (TWRP) by timeout") && !strstr(log_text, "Android by timeout"));
+    BUSY(0);
+    const uint32_t began = now;
+    CHECK(!run() && h.reset == 50 && *word(KERNEL) == PATCHED && now - began < 50 * (5000 + 2000 + 100));   // 一直重试，每次约 7 秒
+    BUSY(0);                                         // 重启过、没有生效，这时有人按键选了安卓
+    h.presses = 2; h.release = BUTTON_UP;
+    CHECK(android(run()) && h.reset == 2 && strstr(log_text, "Android by key"));
+    BUSY(0);                                         // 按的是电源键，高亮的是 Recovery：再重启一次
+    h.presses = 1; h.release = 0;
+    CHECK(!run() && h.reset == 50 && strstr(log_text, "Recovery (TWRP) by key"));
+  }
+  scene = "第一次菜单里按了各种键，也选不到安卓";
+  start(CHOICE_ANDROID, 1, SIZE);
+  h.stop_on_load = h.busy = true; h.resets_after = 1;
+  press(5, BUTTON_UP); press(15, BUTTON_DOWN); press(25, BUTTON_POWER);
+  CHECK(!run() && h.reset == 1 && !h.offered && !h.android && *word(KERNEL) == PATCHED);
+  scene = "平时重启失败过，后来保存时没有确认停下：不能沿用上一次的失败";
+  start(CHOICE_IPADOS, 2, SIZE);
+  h.stored = CHOICE_IPADOS; h.stop_on_save = h.busy = true; h.resets_after = 1;
+  press(5, BUTTON_DOWN); press(15, BUTTON_DOWN); press(25, BUTTON_POWER);     // Recovery：标记写不成，不重启
+  press(45, BUTTON_UP); press(55, BUTTON_DOWN); press(65, BUTTON_POWER);       // 然后是安卓
+  CHECK(!run() && h.reset == 1 && strstr(log_text, "Android by key") && *word(KERNEL) == PATCHED);
+  scene = "没有确认停下时出现异常";
+  start(CHOICE_IPADOS, 1, SIZE);
+  h.stopped = h.busy = true; h.resets_after = 2;
+  if (!setjmp(restarted)) StageRescue(0, 0, 0);
+  write_back(MEMORY, MEMORY + MEMORY_SIZE);
+  CHECK(h.reset == 2 && *word(KERNEL) == PATCHED);
+
   scene = "选了另一个系统，保存";
   start(CHOICE_ANDROID, 2, SIZE);
   h.stored = CHOICE_ANDROID;
@@ -165,7 +253,7 @@ int main(void) {
   scene = "iPadOS 不能启动时不保存";
   start(CHOICE_ANDROID, 2, SIZE);
   h.stored = CHOICE_ANDROID;
-  *word(TREE) = 0;
+  *cached(TREE) = 0;
   press(5, BUTTON_UP); press(15, BUTTON_POWER);
   CHECK(run() == KERNEL && h.saved == CHOICE_NONE && strstr(log_text, "does not fit"));
 

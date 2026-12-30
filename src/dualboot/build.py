@@ -80,21 +80,41 @@ def separate(*paths):
 
 
 def publish(files):
-    """先把每个文件写到旁边的临时文件并读回核对，全部成功再依次换上。"""
-    parts = []
+    """换上镜像和它的附属文件（第二个起）：要么全部换成这次的，要么都和原来一样。
+
+    先写好新的、另存旧的，都在旁边新建文件并读回核对。换的时候先拿走旧的附属文件，再换镜像，最后放新的附属文件，
+    所以就算在这中间断电，镜像旁边也不会是另一次构建的附属文件。
+    """
+    made, targets = [], [path.resolve() for path, _ in files]
+
+    def create(target, kind, data):
+        path = target.with_name(f"{target.name}.{kind}{os.getpid()}")
+        with open(path, "xb") as f:      # 已经有这个文件时在这里报错，不覆盖也不清理它
+            made.append(path)
+            f.write(data)
+        if path.read_bytes() != data:
+            sys.exit(f"{path} 写入后读回不一致")
+        return path
+
     try:
-        for path, data in files:
-            target = path.resolve()
-            part = target.with_name(f"{target.name}.part{os.getpid()}")
-            parts.append((part, target))
-            part.write_bytes(data)
-            if part.read_bytes() != data:
-                sys.exit(f"{path} 写入后读回不一致")
-        for part, target in parts:
-            os.replace(part, target)
+        new = [create(target, "part", data) for target, (_, data) in zip(targets, files)]
+        old = [create(target, "old", target.read_bytes()) if target.exists() else None for target in targets]
+        try:
+            for target in targets[1:]:
+                target.unlink(missing_ok=True)
+            for part, target in zip(new, targets):
+                os.replace(part, target)
+        except BaseException:
+            made[:] = new                # 旧的那份放回去之前不能清理
+            for kept, target in zip(old, targets):
+                if kept:
+                    os.replace(kept, target)
+                else:
+                    target.unlink(missing_ok=True)
+            raise
     finally:
-        for part, _ in parts:
-            part.unlink(missing_ok=True)
+        for path in made:
+            path.unlink(missing_ok=True)
 
 
 def font_header(uefi):

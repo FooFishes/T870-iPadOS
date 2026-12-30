@@ -7,7 +7,8 @@
 先写同目录的临时文件，全部成功才换掉原来的输出；出错时原来的文件不变。--data 直接改磁盘文件，但会先检查完镜像；
 中途失败时磁盘里没有 ipados-data，重新运行即可。
 
-原始的 OS 镜像自带一层 512 字节扇区的 GPT，里面的 APFS 没有按 4 KiB 对齐，不能直接放在 UFS 上。
+原始的 OS 镜像自带一层 512 字节扇区的 GPT，里面的 APFS 没有按 4 KiB 对齐，不能直接放在 UFS 上。这层 GPT 的校验和、分区范围都要对；
+两个系统镜像还要与 json 里各自的 SHA-256 相符。
 这里取出容器本身，每个容器占一个类型为 Apple_APFS 的分区，由系统自己的分区和 APFS 驱动识别。
 另外生成 ipados-hashes 分区，并打印要写进 board.toml 的 gts7l-root-policy，格式见 package/Gts7lUfs/RootPolicy.h。
 策略只取决于 Apple 的 IPSW，不含设备信息。
@@ -36,23 +37,47 @@ def read(image, offset, size):
     return data
 
 
-def container(image, offset):
-    """返回容器在镜像里的字节偏移和长度。整个容器都要在文件里。"""
+def first_partition(image, offset, end):
+    """外层 GPT（512 字节扇区）第一个分区的起止字节。表头和分区表的校验和要对，分区要在可用范围和 end 之前。"""
+    head = read(image, offset + 512, 92)
+    magic, _, size, crc, _, this, _, first, last, _, table, count, width, entries_crc = struct.unpack('<8sIIIIQQQQ16sQIII', head)
+    if (magic, size, this, width) != (b'EFI PART', 92, 1, 128) or not 1 <= count <= 128 or zlib.crc32(head[:16] + bytes(4) + head[20:]) != crc:
+        sys.exit(f'{image.name} 外层的分区表头不对')
+    entries = read(image, offset + table * 512, count * 128)
+    if zlib.crc32(entries) != entries_crc:
+        sys.exit(f'{image.name} 外层的分区表校验和不对')
+    if entries[:16] != APFS.bytes_le:
+        sys.exit('第一个分区不是 APFS')
+    start, stop = struct.unpack_from('<QQ', entries, 32)
+    if not first <= start <= stop <= last or offset + (stop + 1) * 512 > end:
+        sys.exit(f'{image.name} 外层第一个分区的范围不对：{start}-{stop}')
+    return offset + start * 512, offset + (stop + 1) * 512
+
+
+def container(image, offset, end):
+    """容器在镜像里的字节偏移和长度。整个容器都要在 end 之前；外面有一层 GPT 时，还要在它的分区里。"""
+    length = os.fstat(image.fileno()).st_size
+    if end > length:
+        sys.exit(f'{image.name} 不完整：应当至少有 {end} 字节，文件只有 {length} 字节')
     head = read(image, offset, BLOCK)
     if head[512:520] == b'EFI PART':
-        table, = struct.unpack_from('<Q', head, 512 + 72)
-        entry = read(image, offset + table * 512, 128)
-        if entry[:16] != APFS.bytes_le:
-            sys.exit('第一个分区不是 APFS')
-        offset += struct.unpack_from('<Q', entry, 32)[0] * 512
+        offset, end = first_partition(image, offset, end)
         head = read(image, offset, BLOCK)
     magic, size, count = struct.unpack_from('<4sIQ', head, 32)
     if magic != b'NXSB' or size != BLOCK or not count:
         sys.exit(f'{offset:#x} 处不是 4 KiB 块的 APFS 容器')
-    length = os.fstat(image.fileno()).st_size
-    if offset + count * size > length:
-        sys.exit(f'{image.name} 不完整：容器到 {offset + count * size} 字节为止，文件只有 {length} 字节')
+    if offset + count * size > end:
+        sys.exit(f'{image.name} 里的容器有 {count * size} 字节，它的分区或镜像只有 {end - offset} 字节')
     return offset, count * size
+
+
+def check_window(image, window):
+    """镜像里的这一段与报告里的 SHA-256 相同。后面的逐块校验只能说明写入的和这里读到的一样，说明不了来源是好的。"""
+    whole = hashlib.sha256()
+    for n in range(0, window['size'], 16 << 20):
+        whole.update(read(image, window['offset'] + n, min(window['size'] - n, 16 << 20)))
+    if whole.hexdigest() != window.get('sha256'):
+        sys.exit(f'{window["name"]} 与报告里的 SHA-256 不符，或者报告里没有')
 
 
 def separate(output, *inputs):
@@ -98,7 +123,7 @@ def write_table(disk, entries, total):
 def add_data(output, source):
     separate(output, source)
     with open(output, 'r+b') as disk, open(source, 'rb') as image:
-        offset, size = container(image, 0)
+        offset, size = container(image, 0, os.fstat(image.fileno()).st_size)
         if read(disk, BLOCK, 8) != b'EFI PART':
             sys.exit(f'{output} 没有 GPT')
         table = read(disk, 2 * BLOCK, 128 * 128)
@@ -133,9 +158,8 @@ def make(image, windows, disk):
     """把各个容器写进新的磁盘，返回 gts7l-root-policy 的内容。"""
     entries, at, tables, policy = b'', ALIGN, b'', b''
     for window in windows:
-        offset, size = container(image, window['offset'])
-        if offset + size > window['offset'] + window['size']:
-            sys.exit(f'{window["name"]} 的容器超出镜像')
+        check_window(image, window)
+        offset, size = container(image, window['offset'], window['offset'] + window['size'])
         blocks, name = size // BLOCK, 'ipados-' + window['name'].lower()
         entries += entry(APFS, name, at, blocks)
         hashes = []
@@ -173,15 +197,17 @@ def main():
         sys.exit(f'{report} 里没有分区')
     target = os.path.realpath(output)
     part = f'{target}.part{os.getpid()}'
-    try:
-        with open(source, 'rb') as image, open(part, 'xb') as disk:
-            policy = make(image, windows, disk)
-            disk.flush()
-            os.fsync(disk.fileno())
-        os.replace(part, target)
-    finally:
-        if os.path.exists(part):
+    with open(source, 'rb') as image:
+        disk = open(part, 'xb')          # 已经有这个文件时在这里报错，不覆盖也不删除它
+        try:
+            with disk:
+                policy = make(image, windows, disk)
+                disk.flush()
+                os.fsync(disk.fileno())
+            os.replace(part, target)
+        except BaseException:
             os.unlink(part)
+            raise
     print(f'{output}：{os.path.getsize(output)} 字节')
     print(f'gts7l-root-policy = "{policy.hex()}"')
 

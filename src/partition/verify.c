@@ -9,19 +9,6 @@ static u64 disk[CHUNK * BLOCK / 8], data[CHUNK * BLOCK / 8];
 static char list[4096];
 static long list_fd, list_size, list_at;
 
-static void say(const char *text) {
-  long n = 0;
-  while (text[n]) n++;
-  call(WRITE, 1, (long)text, n, 0);
-}
-
-static void number(u64 value) {
-  char text[24], *p = text + sizeof text;
-  *--p = 0;
-  do *--p = (char)('0' + value % 10); while (value /= 10);
-  say(p);
-}
-
 static void fail(const char *text, u64 block) {
   say("第 "); number(block); say(" 块："); say(text); say("\n");
   finish(-1);
@@ -64,12 +51,9 @@ static int parse(u64 *value, char last) {
 
 __attribute__((used)) void start(long *stack) {
   char **argument = (char **)(stack + 1);
-  u64 blocks = 0, first = 0, count = 0, end = 0;
+  u64 first = 0, count = 0, end = 0;
   if (*stack != 5) finish(-22);
-  for (const char *p = argument[2]; *p; p++) {
-    if (*p < '0' || *p > '9' || blocks > 1ul << 40) finish(-22);
-    blocks = blocks * 10 + (u64)(*p - '0');
-  }
+  const u64 blocks = decimal(argument[2]);
   const long fd = call(OPENAT, -100, (long)argument[1], 0 /* 只读 */, 0), packed = call(OPENAT, -100, (long)argument[3], 0, 0);
   list_fd = call(OPENAT, -100, (long)argument[4], 0, 0);
   if (!blocks) finish(-22);

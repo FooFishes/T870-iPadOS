@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""从平板读出的两份分区表和 F2FS 超级块，算出新的分区表。只在电脑上读写文件，不接触平板。
+"""从平板读出的两份分区表和 F2FS 超级块，算出新的分区表。只在电脑上读写文件，不接触平板。在 WSL 里运行，需要 clang。
 
-  plan.py <目录> [--data-gib 100]
+  plan.py <目录> [--data-gib 100] [--host]
 目录里需要 primary.before（开头 6 块）、backup.before（末尾 5 块）、super.before（userdata 开头 2 块）。
-生成 primary.after、backup.after 和 plan.env（on-pad.sh 使用）。检查全部通过才写文件，失败时原来的方案不变。
+每次都新建一个 <目录>/plan-<编号>，里面是 on-pad.sh 需要的全部文件和清单，把它整个推送到平板。两次的方案放在不同的目录里，
+不会混在一起；全部写好并核对以后目录才会出现，中途失败时什么都不留下，以前的方案也不变。
+--host 把里面的程序编译成给电脑用的，只用来演练（rehearse.sh）。
 
 userdata 从末尾缩小，腾出的位置依次放 ipados-os、ipados-systemos、ipados-hashes、ipados-data。
 除了 userdata 的结尾和四个新增的项，分区表的其他内容必须一字节不差。
 """
 import argparse
+import hashlib
 import os
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import uuid
 import zlib
 from pathlib import Path
@@ -75,15 +81,37 @@ def superblock(data):
     return struct.unpack_from('<Q', one, 36)[0]
 
 
-def replace(directory, files):
-    """先把几个文件都写好、读回核对，再换掉旧的。"""
-    for label, data in files.items():
-        part = directory / f'{label}.new'
-        part.write_bytes(data)
-        if part.read_bytes() != data:
-            sys.exit(f'{part} 写入后读回不一致')
-    for label in files:
-        os.replace(directory / f'{label}.new', directory / label)
+def programs(host):
+    """编译平板上要用的两个程序。"""
+    here, built = Path(__file__).resolve().parent, {}
+    with tempfile.TemporaryDirectory() as folder:
+        for name in ('shrink', 'layout'):
+            out = Path(folder) / name
+            subprocess.run(['clang', *([] if host else ['--target=aarch64-linux-gnu']), '-nostdlib', '-static', '-ffreestanding',
+                            '-fuse-ld=lld', '-O2', here / f'{name}.c', '-o', out], check=True)
+            built[name] = out.read_bytes()
+    return built
+
+
+def publish(directory, files):
+    """把整套方案放进一个新的目录，返回它。先写在旁边的临时目录里，读回核对，最后一次改名。"""
+    listed = ''.join(f'{hashlib.sha256(data).hexdigest()}  {label}\n' for label, data in files.items()).encode()
+    target = directory / f'plan-{hashlib.sha256(listed).hexdigest()[:8]}'
+    part = directory / f'{target.name}.part{os.getpid()}'
+    part.mkdir()                         # 已经有这个目录时在这里报错，不动里面的东西
+    try:
+        for label, data in {**files, 'SHA256SUMS': listed}.items():
+            with open(part / label, 'xb') as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            if (part / label).read_bytes() != data:
+                sys.exit(f'{label} 写入后读回不一致')
+        os.rename(part, target)
+    except BaseException:
+        shutil.rmtree(part, ignore_errors=True)
+        raise
+    return target
 
 
 def capacity(text):
@@ -100,6 +128,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('directory', type=Path)
     p.add_argument('--data-gib', type=capacity, default=100)
+    p.add_argument('--host', action='store_true')
     a = p.parse_args()
     read = lambda n, size: data if len(data := (a.directory / n).read_bytes()) == size else sys.exit(f'{n} 的大小不对')
     primary, backup = read('primary.before', 6 * BLOCK), read('backup.before', 5 * BLOCK)
@@ -124,7 +153,8 @@ def main():
     wanted = [*SYSTEM, ('ipados-data', APFS, a.data_gib << 18)]
     start = (f[8] + 1 - sum(up(n) for _, _, n in wanted)) // SEGMENT * SEGMENT
     limit = start - first
-    filesystem = superblock(read('super.before', 2 * BLOCK))
+    supers = read('super.before', 2 * BLOCK)
+    filesystem = superblock(supers)
     if limit <= SEGMENT:
         sys.exit(f'放不下：iPadOS 的分区要占 {sum(up(n) for _, _, n in wanted)} 块，userdata 一共只有 {end - first + 1} 块')
     if not limit < filesystem <= end - first + 1:
@@ -167,13 +197,16 @@ def main():
     environment = ''.join(f'{k}={v}\n' for k, v in dict(
         DISK_BYTES=(last + 1) * BLOCK, BACKUP_AT=last - 4, USER_AT=first, USER_BYTES=(end - first + 1) * BLOCK, LIMIT=limit,
         FILESYSTEM=filesystem, REQUEST=request, EXPECTED=expected).items())
-    replace(a.directory, {'primary.after': new_primary, 'backup.after': new_backup, 'plan.env': environment.encode()})
+    target = publish(a.directory, {
+        'primary.before': primary, 'backup.before': backup, 'super.before': supers, 'primary.after': new_primary, 'backup.after': new_backup,
+        'plan.env': environment.encode(), 'on-pad.sh': Path(__file__).with_name('on-pad.sh').read_bytes(), **programs(a.host)})
 
     gib = lambda n: f'{n * BLOCK / 2**30:7.1f} GiB'
     print(f'  {index + 1:2} userdata         {first:9}-{start - 1:9} {gib(limit)}（原来 {gib(end - first + 1).strip()}）')
     for slot, label, at, blocks in lines:
         print(f'  {slot:2} {label:16} {at:9}-{at + blocks - 1:9} {gib(blocks)}')
     print(f'  其余 {len(used) - 1} 个分区不变')
+    print(f'方案在 {target}')
 
 
 if __name__ == '__main__':

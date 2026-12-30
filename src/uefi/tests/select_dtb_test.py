@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""select-dtb.py 的测试，由 run.sh 运行。boot 镜像和设备树都是现做的。"""
+"""select-dtb.py 的测试，由 run.sh 运行。boot 镜像和设备树都是现做的。用法：select_dtb_test.py [另一份 select-dtb.py]"""
 import os
 import struct
 import subprocess
@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-TOOL = Path(__file__).resolve().parents[1] / 'select-dtb.py'
+TOOL = Path(sys.argv.pop(1) if len(sys.argv) > 1 and sys.argv[1].endswith('.py') else Path(__file__).resolve().parents[1] / 'select-dtb.py')
 
 
 def tree(rev, extra=0):
@@ -73,6 +73,14 @@ class SelectTree(unittest.TestCase):
             with self.subTest(label):
                 self.boot.write_bytes(content)
                 self.refused()
+
+    def test_temporary_file_of_somebody_else(self):
+        (self.d / 'out').mkdir()
+        (self.d / 'out/base.dtb.part77').write_bytes(b'mine')
+        code = 'import os, runpy, sys; os.getpid = lambda: 77; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")'
+        result = subprocess.run([sys.executable, '-B', '-c', code, TOOL, self.boot, self.d / 'out/base.dtb'], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual({p.name: p.read_bytes() for p in (self.d / 'out').iterdir()}, {'base.dtb.part77': b'mine'})
 
 
 if __name__ == '__main__':

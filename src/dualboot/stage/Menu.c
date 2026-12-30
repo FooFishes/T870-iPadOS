@@ -9,7 +9,7 @@ void menu_start(struct menu *m, uint8_t count, uint8_t standard, uint32_t now, u
   m->count = count;
   m->standard = m->selected = standard;
   m->sample = m->stable = 0;
-  m->primed = m->touched = false;
+  m->primed = m->touched = m->sampled = false;
   m->deadline = now + timeout;
 }
 
@@ -25,8 +25,10 @@ enum menu_result menu_tick(struct menu *m, uint32_t now) {
 }
 
 enum menu_result menu_step(struct menu *m, uint8_t pressed, uint32_t now) {
-  const bool settled = pressed == m->sample;
+  const bool settled = m->sampled && pressed == m->sample && now - m->when <= MENU_GAP_MS;
   m->sample = pressed;
+  m->sampled = true;
+  m->when = now;
   if (settled && !m->primed) {
     // 开机时就按着的键不算选择：电源键多半还没有松开。按着音量键表示想停在菜单
     m->primed = true;

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""make-disk.py 的测试：python3 make_disk_test.py。镜像都是现做的，只有几 MB。"""
+"""make-disk.py 的测试：python3 make_disk_test.py [另一份 make-disk.py]。镜像都是现做的，只有几 MB。"""
+import hashlib
 import json
 import os
 import random
@@ -9,9 +10,10 @@ import sys
 import tempfile
 import unittest
 import uuid
+import zlib
 from pathlib import Path
 
-TOOL = Path(__file__).resolve().parents[1] / 'make-disk.py'
+TOOL = Path(sys.argv.pop(1) if len(sys.argv) > 1 and sys.argv[1].endswith('.py') and __name__ == '__main__' else Path(__file__).resolve().parents[1] / 'make-disk.py')
 BLOCK = 4096
 APFS = uuid.UUID('7C3457EF-0000-11AA-AA11-00306543ECAC')
 
@@ -26,14 +28,29 @@ def container(blocks, seed=1):
     return bytes(data)
 
 
-def wrapped(content, first=40):
-    """外面带一层 512 字节扇区的 GPT，与 Apple 的 OS 镜像一样。"""
+def wrapped(content, first=40, sectors=None, usable=None, damage=None):
+    """外面带一层 512 字节扇区的 GPT，与 Apple 的 OS 镜像一样。sectors 是分区的扇区数，usable 是可用范围的最后一个扇区；
+    damage 是算好校验和以后要改掉的字节。"""
+    sectors = len(content) // 512 if sectors is None else sectors
+    last = first + sectors - 1
+    entries = (APFS.bytes_le + uuid.UUID(int=1).bytes_le + struct.pack('<QQQ', first, last, 0)).ljust(4 * 128, b'\0')
+    body = struct.pack('<8sIIIIQQQQ16sQIII', b'EFI PART', 0x10000, 92, 0, 0, 1, last + 34, 34, last if usable is None else usable, uuid.UUID(int=2).bytes_le,
+                       2, 4, 128, zlib.crc32(entries))
     head = bytearray(first * 512)
-    head[512:520] = b'EFI PART'
-    struct.pack_into('<Q', head, 512 + 72, 2)
-    head[1024:1040] = APFS.bytes_le
-    struct.pack_into('<QQ', head, 1024 + 32, first, first + len(content) // 512 - 1)
+    head[512:604] = body[:16] + struct.pack('<I', zlib.crc32(body)) + body[20:]
+    head[1024:1024 + len(entries)] = entries
+    if damage is not None:
+        head[damage] ^= 1
     return bytes(head) + content
+
+
+def windows(*parts):
+    """描述文件的内容：名称和各段的位置、摘要。"""
+    at, out = 0, []
+    for name, data in parts:
+        out.append({'name': name, 'offset': at, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
+        at += len(data)
+    return out
 
 
 def partitions(path):
@@ -55,9 +72,11 @@ class MakeDisk(unittest.TestCase):
         self.d = Path(folder.name)
         self.os, self.system = container(300, 1), container(280, 2)
         first, second = wrapped(self.os), wrapped(self.system)
+        self.source(first, second)
+
+    def source(self, first, second, report=None):
         (self.d / 'root.img').write_bytes(first + second)
-        (self.d / 'root.json').write_text(json.dumps({'windows': [
-            {'name': 'OS', 'offset': 0, 'size': len(first)}, {'name': 'SystemOS', 'offset': len(first), 'size': len(second)}]}))
+        (self.d / 'root.json').write_text(json.dumps({'windows': report or windows(('OS', first), ('SystemOS', second))}))
 
     def run_tool(self, *arguments):
         return subprocess.run([sys.executable, '-B', TOOL, *(self.d / a if not a.startswith('--') else a for a in arguments)], capture_output=True, text=True)
@@ -94,6 +113,44 @@ class MakeDisk(unittest.TestCase):
             with self.subTest(len(damaged)):
                 (self.d / 'root.img').write_bytes(damaged)
                 self.refused('root.img', 'root.json', 'disk.img')
+
+    def test_temporary_file_of_somebody_else(self):
+        self.make()
+        (self.d / 'disk.img.part77').write_bytes(b'mine')
+        before = {p.name: p.read_bytes() for p in self.d.iterdir()}
+        code = 'import os, runpy, sys; os.getpid = lambda: 77; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")'
+        result = subprocess.run([sys.executable, '-B', '-c', code, TOOL, *(self.d / n for n in ('root.img', 'root.json', 'disk.img'))], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual({p.name: p.read_bytes() for p in self.d.iterdir()}, before)
+
+    def test_outer_table(self):
+        """外层的 GPT 要自己完整，分区要在镜像里，容器要在分区里。"""
+        cases = {'分区只有一个块，容器有很多块': wrapped(self.os, sectors=8), '分区少一个扇区': wrapped(self.os, sectors=300 * 8 - 1),
+                 '分区超出镜像': wrapped(self.os, sectors=300 * 8 + 1), '分区超出可用范围': wrapped(self.os, usable=40 + 300 * 8 - 2),
+                 '起点在可用范围之前': wrapped(self.os, first=33), '没有扇区': wrapped(self.os, sectors=0),
+                 '表头错一位': wrapped(self.os, damage=512 + 72), '分区表错一位': wrapped(self.os, damage=1024 + 40)}
+        for label, first in cases.items():
+            with self.subTest(label):
+                self.source(first, self.system)
+                self.refused('root.img', 'root.json', 'disk.img')
+        self.source(wrapped(self.os), self.system)
+        self.make()
+        for label, data in cases.items():
+            if label != '分区超出镜像':
+                data += bytes(BLOCK)      # 文件足够长，只有分区表说明得了问题
+            with self.subTest(f'数据卷：{label}'):
+                (self.d / 'data.img').write_bytes(data)
+                self.refused('--data', 'disk.img', 'data.img')
+
+    def test_source_digest(self):
+        first, second = wrapped(self.os), wrapped(self.system)
+        good = windows(('OS', first), ('SystemOS', second))
+        damaged = bytearray(second)
+        damaged[200 * BLOCK] ^= 1
+        self.source(first, bytes(damaged), good)
+        self.refused('root.img', 'root.json', 'disk.img')
+        self.source(first, second, [good[0], {k: v for k, v in good[1].items() if k != 'sha256'}])
+        self.refused('root.img', 'root.json', 'disk.img')
 
     def test_data(self):
         self.make()

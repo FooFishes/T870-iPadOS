@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """build.py 的测试，由 run.sh 运行。两个 boot 镜像和字体都是现做的，选择程序真的编译一次。用法：build_test.py [另一份 build.py]"""
 import gzip
+import importlib.util
 import os
 import random
 import struct
@@ -103,6 +104,60 @@ class Build(unittest.TestCase):
         for font in self.d.rglob('LaffStd.c'):       # 编译选择程序这一步失败
             font.write_text('')
         self.refused()
+
+    def test_files_of_somebody_else(self):
+        """名称正好相同的临时文件不是我们建的：不能覆盖，也不能删除。"""
+        spec = importlib.util.spec_from_file_location('build', TOOL)
+        build = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(build)
+        self.addCleanup(setattr, os, 'getpid', os.getpid)
+        os.getpid = lambda: 77
+        (self.d / 'dual.img').write_bytes(b'old image')
+        (self.d / 'stage.elf').write_bytes(b'old elf')
+        for name in ('dual.img.part77', 'stage.elf.part77', 'dual.img.old77', 'stage.elf.old77'):
+            with self.subTest(name):
+                (self.d / name).write_bytes(b'mine')
+                state = {p.name: p.read_bytes() for p in self.d.iterdir() if p.is_file()}
+                try:
+                    build.publish([(self.d / 'dual.img', b'new image'), (self.d / 'stage.elf', b'new elf')])
+                except OSError:
+                    self.assertEqual({p.name: p.read_bytes() for p in self.d.iterdir() if p.is_file()}, state)
+                self.assertEqual((self.d / name).read_bytes(), b'mine')
+                (self.d / name).unlink()
+
+    def test_image_and_elf_belong_together(self):
+        """第 n 次改名失败，或者在那里断电（kill）：镜像和 ELF 不能来自不同的构建。"""
+        code = ('import importlib.util, os, sys\n'
+                'from pathlib import Path\n'
+                'spec = importlib.util.spec_from_file_location("build", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n'
+                'left, real = int(sys.argv[3]), os.replace\n'
+                'def broken(*a):\n'
+                '    global left\n'
+                '    left -= 1\n'
+                '    if not left:\n'
+                '        if sys.argv[4] == "kill": os._exit(9)\n'
+                '        raise OSError(5, "I/O error")\n'
+                '    real(*a)\n'
+                'os.replace = broken\n'
+                'd = Path(sys.argv[2])\n'
+                'm.publish([(d / "dual.img", b"new image"), (d / "stage.elf", b"new elf")])\n')
+        for had_old in (True, False):
+            for how in ('error', 'kill'):
+                for n in (1, 2, 3):
+                    with self.subTest(old=had_old, how=how, n=n), tempfile.TemporaryDirectory() as folder:
+                        d = Path(folder)
+                        old = {'dual.img': b'old image', 'stage.elf': b'old elf'} if had_old else {}
+                        for name, data in old.items():
+                            (d / name).write_bytes(data)
+                        result = subprocess.run([sys.executable, '-B', '-c', code, TOOL, d, str(n), how], capture_output=True, text=True)
+                        now = {p.name: p.read_bytes() for p in d.iterdir()}
+                        if result.returncode == 0:
+                            self.assertEqual(now, {'dual.img': b'new image', 'stage.elf': b'new elf'})
+                        elif how == 'error':
+                            self.assertEqual(now, old)
+                        else:
+                            self.assertIn((now.get('dual.img', b'')[:3], now.get('stage.elf', b'')[:3]),
+                                          {(b'old', b'old'), (b'old', b''), (b'new', b''), (b'new', b'new'), (b'', b'')})
 
 
 if __name__ == '__main__':
