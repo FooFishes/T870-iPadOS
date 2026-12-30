@@ -6,6 +6,7 @@
 //   gts7l-syscfg=1      发布空的出厂信息
 //   ps-hold=<物理地址>  PS_HOLD 寄存器，写 0 使电源芯片复位；不给时只用 PSCI
 //   autoreset=<秒>      启动后经过这段时间就重启，用于无按键的测试
+//   gts7l-watchdog=<秒> 整机卡死这么久就复位，见 Watchdog.cpp
 //   gts7l-last=1        重启前把控制台日志写进闪存，见 LastLog.cpp
 //
 // 重启后进入哪个系统由 UEFI 写好的重启原因决定，见 src/uefi 的 ResetMark.c
@@ -216,6 +217,7 @@ extern "C" void gts7l_pcie_start (void);  // package/Gts7lPcie
 extern "C" void gts7l_network_start (void);  // package/Gts7lWifi
 extern "C" void gts7l_wifi_start (void);
 extern "C" void gts7l_bluetooth_start (void);  // package/Gts7lBluetooth
+extern "C" void gts7l_watchdog_start (void);  // Watchdog.cpp
 extern "C" void gts7l_dsp_start (void);  // package/Gts7lDsp
 
 // 几个驱动各自在系统的 SMMU 里登记一项，同时进行会选中同一个空位
@@ -256,6 +258,8 @@ extern "C" void gts7l_platform_start (void)
     if (kernel_thread_start (saveLog, (void *)(uintptr_t)seconds, &saver) == KERN_SUCCESS) { thread_deallocate (saver); }
   }
   IOLog ("Gts7lPlatform: ps-hold 0x%x, autoreset %u s\n", psHold ? value : 0, seconds);
+
+  gts7l_watchdog_start ();   // 在任何驱动之前
 
   unsigned pmgr = 0;
   if (PE_parse_boot_argn ("gts7l-pmgr", &pmgr, sizeof (pmgr)) && pmgr) {
