@@ -7,6 +7,12 @@ constexpr unsigned firstSet = 0xd00, setStride = 0x2a0;
 enum SetRegister : unsigned { interruptClear = 0x08, waitForCompletion = 0x10, control = 0x14, status = 0x18, enable = 0x1c, commands = 0x30 };
 enum CommandRegister : unsigned { message = 0x00, address = 0x04, data = 0x08, state = 0x0c, response = 0x10, commandStride = 0x14 };
 constexpr uint32_t modeEnable = 1u << 16, trigger = 1u << 24, needResponse = 1u << 8, isWrite = 1u << 16, completed = 1u << 16;
+
+bool busy;
+struct Turn {
+  Turn() { while (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) IOSleep(1); }
+  ~Turn() { __atomic_clear(&busy, __ATOMIC_RELEASE); }
+};
 }  // namespace
 
 bool Rpmh::start() {
@@ -53,7 +59,13 @@ bool Rpmh::send(const RpmhCommand *list, unsigned count, bool writing) {
   return stop(), done == all;
 }
 
+bool Rpmh::write(const RpmhCommand *list, unsigned count) {
+  Turn turn;
+  return send(list, count, true);
+}
+
 bool Rpmh::read(uint32_t address, uint32_t *value) {
+  Turn turn;
   const RpmhCommand command = {address, 0};
   if (!send(&command, 1, false)) return false;
   *value = sets.read(firstSet + setStride * group + commands + response);
