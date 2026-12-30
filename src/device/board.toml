@@ -88,7 +88,7 @@ include_dirs = ["soc:dts"]
 # 不能加 -v：屏幕会停在文字模式，backboardd 不显示画面。日志照样写进 ramoops
 # armcpu-edge=1：核心全部启动后按大小核分配线程，否则界面线程也留在小核上
 # armcpu-spi-ipi=0：核心之间用 GIC 的 SGI 发信号。上游默认的 SPI 1004 起是 SM8550 的做法，这里的核心收不到
-kernel_args = ["serial=3", "debug=0x10014e", "ramoops=0x9fa40000", "armcpu-spi-ipi=0", "armcpu-edge=1", "gts7l-display=1", "gts7l-backlight=3", "gts7l-syscfg=1", "aks=1", "aks-sls=3", "ps-hold=0xc264000", "autoreset=60", "gts7l-pmgr=1", "gts7l-ufs=1"]
+kernel_args = ["serial=3", "window-auto=0", "debug=0x10014e", "ramoops=0x9fa40000", "armcpu-spi-ipi=0", "armcpu-edge=1", "gts7l-display=1", "gts7l-backlight=3", "gts7l-syscfg=1", "aks=1", "aks-sls=3", "ps-hold=0xc264000", "autoreset=60", "gts7l-pmgr=1", "gts7l-ufs=1"]
 # 系统文件在内存里的小改动，文件本身不变：<文件>,<偏移>,<原字节>,<新字节>，原字节不符时不改。
 # 数组会整体替换继承值：前四项与上游 profiles/os/ipados-17.7.11-21H461 相同。
 # 第五项是 CoreImage 的 CIGLIsUsable，改为返回 0。没有 Metal 时 CoreImage 以为可以用 OpenGL，一用就崩溃；
@@ -112,9 +112,12 @@ chip_id = "8011" # iPad7,1 的 A10X，与系统镜像一致
 unique_chip_id = "required"
 # OS 镜像里系统卷的 UUID，取自 Apple 的 IPSW。内核按它选择根文件系统
 root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
-# 5.5 GiB。引导程序选第一段放得下的连续空闲内存，即 UEFI 内存表里 0x110000000 起的一段，那里没有任何保留区。
+# 7 GiB：0xc0000000 到内存顶端。中间的三星转储区（0x100000000 起 173 MiB）和 UEFI 用过的部分由引导程序列成空洞，
+# 内核跳过它们（patches/xnu/memory-holes.patch），能用的约 6.8 GiB。启动参数 window-auto=0 不能少，否则引导程序只在 4 GiB 以上取窗口。
 # 太小时系统文件的内存页反复被丢弃又读回：896 MiB 时空闲只剩 6 MiB，每次进程间调用都要几秒
-owned_memory_size = "0x160000000"
+owned_memory_size = "0x1c0000000"
+owned_memory_excluded_ranges = 64
+owned_memory_floor = "0xc0000000"
 
 [adt.chosen.bytes]
 # iPadOS 两个系统分区的校验记录，由 src/system/make-disk.py 从 Apple 的 IPSW 算出。格式见 package/Gts7lUfs/RootPolicy.h

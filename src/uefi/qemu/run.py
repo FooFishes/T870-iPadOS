@@ -25,7 +25,7 @@ from pathlib import Path
 KERNEL, RAM_TOP = 0xA0080000, 0xB0000000
 SCREEN, WIDTH, HEIGHT = 0x9C000000, 1600, 2560
 CONSOLE, CONSOLE_SIZE = 0x9FA40000, 0x40000
-XNU, XNU_SIZE = 0x110000000, 0x38000000   # 内核窗口的开头，内核和日志缓冲区在这里
+XNU, XNU_SIZE = 0xC0000000, 0x38000000   # 内核窗口的开头，内核和日志缓冲区在这里
 
 
 def split(image):

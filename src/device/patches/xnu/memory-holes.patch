@@ -1,0 +1,263 @@
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -348,6 +348,19 @@
+  * First physical address freely available to xnu.
+  */
+ SECURITY_READ_ONLY_LATE(addr64_t) first_avail_phys = 0;
++
++/*
++ * Holes in the memory the kernel manages: the vendor's dump area between the two halves of the DRAM and what the
++ * firmware still uses. DarwinBoot lists them in /chosen/darwinboot-memory-excluded as pairs of a base and a size;
++ * a size of 0 is an unused entry. This is a sorted copy, rounded outward to whole pages.
++ */
++#define MEMORY_HOLES 64
++typedef struct {
++	pmap_paddr_t base, end;
++} memory_hole_t;
++SECURITY_READ_ONLY_LATE(static memory_hole_t) memory_holes[MEMORY_HOLES];
++SECURITY_READ_ONLY_LATE(static unsigned int)  memory_hole_count = 0;
++SECURITY_READ_ONLY_LATE(static uint64_t)      memory_hole_bytes = 0;
+ 
+ /*
+  * Bounds of the kernelcache; used for accounting.
+@@ -1483,6 +1496,83 @@
+ 
+ SECURITY_READ_ONLY_LATE(static unsigned int) ptov_index = 0;
+ 
++/* The first hole that ends above pa. It may begin above pa too. */
++bool
++arm_vm_memory_hole(pmap_paddr_t pa, pmap_paddr_t *base, pmap_paddr_t *end)
++{
++	for (unsigned int i = 0; i < memory_hole_count; i++) {
++		if (pa < memory_holes[i].end) {
++			*base = memory_holes[i].base;
++			*end = memory_holes[i].end;
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Bytes of holes at or above pa. */
++uint64_t
++arm_vm_memory_hole_bytes(pmap_paddr_t pa)
++{
++	uint64_t bytes = 0;
++
++	for (unsigned int i = 0; i < memory_hole_count; i++) {
++		if (pa < memory_holes[i].end) {
++			bytes += memory_holes[i].end - MAX(pa, memory_holes[i].base);
++		}
++	}
++	return bytes;
++}
++
++static void
++arm_vm_find_memory_holes(boot_args *args)
++{
++	const pmap_paddr_t last = gPhysBase + mem_size;
++	DTEntry chosen;
++	const uint8_t *list;
++	unsigned int list_size;
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "darwinboot-memory-excluded", (void const **)&list, &list_size) != kSuccess) {
++		return;
++	}
++	for (unsigned int at = 0; at + 16 <= list_size; at += 16) {
++		uint64_t base, size;
++		unsigned int i;
++
++		memcpy(&base, list + at, sizeof(base));         /* only aligned to 4 bytes */
++		memcpy(&size, list + at + 8, sizeof(size));
++		if (size == 0 || base >= last || base + size <= gPhysBase) {
++			continue;
++		}
++		if (memory_hole_count == MEMORY_HOLES) {
++			panic("too many holes in the memory");
++		}
++		for (i = memory_hole_count++; i > 0 && memory_holes[i - 1].base > base; i--) {
++			memory_holes[i] = memory_holes[i - 1];
++		}
++		memory_holes[i].base = MAX(base & ~((uint64_t)PAGE_MASK), (uint64_t)gPhysBase);
++		memory_holes[i].end = MIN((base + size + PAGE_MASK) & ~((uint64_t)PAGE_MASK), (uint64_t)last);
++	}
++	/* Rounding can make neighbours touch or overlap. */
++	unsigned int kept = 0;
++	for (unsigned int i = 0; i < memory_hole_count; i++) {
++		if (kept > 0 && memory_holes[i].base <= memory_holes[kept - 1].end) {
++			memory_holes[kept - 1].end = MAX(memory_holes[kept - 1].end, memory_holes[i].end);
++		} else {
++			memory_holes[kept++] = memory_holes[i];
++		}
++	}
++	memory_hole_count = kept;
++	memory_hole_bytes = arm_vm_memory_hole_bytes(gPhysBase);
++
++	/* The page tables are built right behind the kernel, in one piece. */
++	if (kept > 0 && memory_holes[0].base < args->topOfKernelData + mem_size / 64) {
++		panic("no room behind the kernel at 0x%llx, hole at 0x%llx", (unsigned long long)args->topOfKernelData,
++		    (unsigned long long)memory_holes[0].base);
++	}
++}
++
+ #define ROUND_L1(addr) (((addr) + ARM_TT_L1_OFFMASK) & ~(ARM_TT_L1_OFFMASK))
+ #define ROUND_TWIG(addr) (((addr) + ARM_TT_TWIG_OFFMASK) & ~(ARM_TT_TWIG_OFFMASK))
+ 
+@@ -1514,7 +1604,22 @@
+ 	assert((temp_ptov_table[ptov_index].va & ARM_PGMASK) == 0);
+ 	temp_ptov_table[ptov_index].len = round_page(len);
+ 	pa_offset = temp_ptov_table[ptov_index].va - orig_va;
+-	arm_vm_page_granular_prot(temp_ptov_table[ptov_index].va, temp_ptov_table[ptov_index].len, pa_offset, 1, pte_prot_APX, 1, granule);
++
++	/* Holes stay unmapped, so that nothing reaches them through the physical aperture, not even speculatively. */
++	const pmap_paddr_t segment_pa = temp_ptov_table[ptov_index].pa;
++	const vm_map_address_t segment_va = temp_ptov_table[ptov_index].va;
++	const pmap_paddr_t segment_end = segment_pa + temp_ptov_table[ptov_index].len;
++	pmap_paddr_t from = segment_pa, base, end;
++
++	while (from < segment_end) {
++		if (!arm_vm_memory_hole(from, &base, &end) || base >= segment_end) {
++			base = end = segment_end;
++		}
++		if (base > from) {
++			arm_vm_page_granular_prot(segment_va + (from - segment_pa), base - from, pa_offset, 1, pte_prot_APX, 1, granule);
++		}
++		from = end;
++	}
+ 	++ptov_index;
+ }
+ 
+@@ -1945,6 +2050,7 @@
+ 	 * to trampoline to KVA. this requires only 3 pages to stay resident.
+ 	 */
+ 	first_avail_phys = avail_start = args->topOfKernelData;
++	arm_vm_find_memory_holes(args);
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
+ 	arm_replace_identity_map();
+@@ -2207,8 +2313,8 @@
+ 		flush_mmu_tlb();
+ 	}
+ 
+-	sane_size = mem_size - (avail_start - gPhysBase);
+-	max_mem = mem_size;
++	sane_size = mem_size - (avail_start - gPhysBase) - memory_hole_bytes;
++	max_mem = mem_size - memory_hole_bytes;
+ 	vm_kernel_slid_base = segLOWESTTEXT;
+ 	// vm_kernel_slide is set by arm_init()->arm_slide_rebase_and_sign_image()
+ 	vm_kernel_stext = segTEXTB;
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -610,6 +610,9 @@
+ #endif /* XNU_MONITOR */
+ 
+ extern boolean_t pmap_valid_page(ppnum_t pn);
++extern bool pmap_page_in_hole(ppnum_t pn);      /* inside the managed range, but not memory the kernel may use */
++extern bool arm_vm_memory_hole(pmap_paddr_t pa, pmap_paddr_t *base, pmap_paddr_t *end);
++extern uint64_t arm_vm_memory_hole_bytes(pmap_paddr_t pa);
+ extern boolean_t pmap_bootloader_page(ppnum_t pn);
+ 
+ extern boolean_t pmap_is_empty(pmap_t pmap, vm_map_offset_t start, vm_map_offset_t end);
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2684,9 +2684,23 @@
+ 	assert(first <= end);
+ 	assert(first == (first & ~PAGE_MASK));
+ 	assert(end == (end & ~PAGE_MASK));
+-	avail_page_count = atop(end - first);
++	avail_page_count = (unsigned int)atop(end - first - arm_vm_memory_hole_bytes(first));
+ 
+ 	need_ram_ranges_init = false;
++
++	pmap_paddr_t base, hole_end;
++	for (pmap_paddr_t pa = first; arm_vm_memory_hole(pa, &base, &hole_end); pa = hole_end) {
++		printf("memory hole %llx to %llx, %llu KiB\n", (unsigned long long)base, (unsigned long long)hole_end,
++		    (unsigned long long)(hole_end - base) >> 10);
++	}
++}
++
++bool
++pmap_page_in_hole(ppnum_t pn)
++{
++	pmap_paddr_t base, end;
++
++	return arm_vm_memory_hole(ptoa(pn), &base, &end) && base <= ptoa(pn);
+ }
+ 
+ unsigned int
+@@ -2715,6 +2729,13 @@
+ 	ppnum_t            * pnum,
+ 	__unused boolean_t might_free)
+ {
++	if (need_ram_ranges_init) {
++		initialize_ram_ranges();
++	}
++	/* Memory for the kernel itself: go on behind the hole. */
++	while (first_avail != avail_end && pmap_page_in_hole((ppnum_t)atop(first_avail))) {
++		first_avail += PAGE_SIZE;
++	}
+ 	return pmap_next_page(pnum);
+ }
+ 
+@@ -2731,8 +2752,14 @@
+ 	if (first_avail != avail_end) {
+ 		*pnum = (ppnum_t)atop(first_avail);
+ 		first_avail += PAGE_SIZE;
+-		assert(avail_page_count > 0);
+-		--avail_page_count;
++		/*
++		 * The array of pages is indexed by the page number, so pages in a hole are reported as well.
++		 * pmap_startup() keeps them from being used.
++		 */
++		if (!pmap_page_in_hole(*pnum)) {
++			assert(avail_page_count > 0);
++			--avail_page_count;
++		}
+ 		return TRUE;
+ 	}
+ 	assert(avail_page_count == 0);
+@@ -11596,7 +11623,7 @@
+ pmap_valid_page(
+ 	ppnum_t pn)
+ {
+-	return pa_valid(ptoa(pn));
++	return pa_valid(ptoa(pn)) && !pmap_page_in_hole(pn);
+ }
+ 
+ boolean_t
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -1548,6 +1548,7 @@
+ #endif
+ 
+ 	vm_delayed_count = 0;
++	unsigned int vm_pages_in_holes = 0;
+ 
+ 	absolutetime_to_nanoseconds(mach_absolute_time(), &start_ns);
+ 	vm_pages_count = 0;
+@@ -1583,6 +1584,14 @@
+ #endif
+ 		++vm_pages_count;
+ 		vm_page_init(&vm_pages[i], phys_page, FALSE);
++#if defined(__arm64__)
++		if (pmap_page_in_hole(phys_page)) {
++			/* Never released: it stays busy and on no queue, like a page retired for memory errors. */
++			vm_pages[i].vmp_error = TRUE;
++			++vm_pages_in_holes;
++			continue;
++		}
++#endif /* defined(__arm64__) */
+ 		if (fill) {
+ 			fillPage(phys_page, fillval);
+ 		}
+@@ -1590,7 +1599,8 @@
+ 			vm_page_release_startup(&vm_pages[i]);
+ 		}
+ 	}
+-	vm_page_pages = vm_pages_count; /* used to report to user space */
++	vm_page_pages = vm_pages_count - vm_pages_in_holes; /* used to report to user space */
++	printf("%u pages of memory, %u in holes\n", vm_page_pages, vm_pages_in_holes);
+ 
+ 	if (!vm_himemory_mode) {
+ 		do {
