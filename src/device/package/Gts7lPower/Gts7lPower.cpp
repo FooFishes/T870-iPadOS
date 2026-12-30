@@ -319,7 +319,7 @@ void watchBattery(void *, wait_result_t) {
     }
     failures = 0;
     const bool charging = tracker.charging;
-    battery_track(&tracker, &state, connected);
+    battery_track(&tracker, &state, connected, uptime());
     if (tracker.charging != charging) LOG("%s, %d mA", tracker.charging ? "charging" : connected ? "powered but not charging" : "on battery", state.milliamps);
     if (!state.percent) LOG("the battery is empty at %d mV, the system should shut down", state.millivolts);
     locked([&] { latest.battery = state; latest.powered = connected; batteryRead = uptime(); });

@@ -60,6 +60,10 @@ static void *borrow(void *unused) {
   return unused;
 }
 
+// 每 10 秒一次有效的读数
+static uint32_t second;
+static void track(struct battery_tracker *t, struct battery_state *s, bool connected) { battery_track(t, s, connected, second += 10); }
+
 int main(void) {
   struct battery_state s;
   CHECK(battery_decode(0x5380, 0x1C80, 0xC800, 0x0100, 12345, &s));
@@ -74,18 +78,33 @@ int main(void) {
   {
     struct battery_tracker t = {0};
     s = (struct battery_state){.percent = 60, .raw = 60 << 8, .millivolts = 3900, .milliamps = -400};
-    battery_track(&t, &s, true); CHECK(t.charging);
-    battery_track(&t, &s, true); CHECK(t.charging);
-    battery_track(&t, &s, true); CHECK(!t.charging && s.percent == 60);
+    track(&t, &s, true); CHECK(t.charging);
+    track(&t, &s, true); CHECK(t.charging);
+    track(&t, &s, true); CHECK(!t.charging && s.percent == 60);
     s.milliamps = 40;
-    for (int i = 0; i < 10; i++) { battery_track(&t, &s, true); CHECK(!t.charging); }
+    for (int i = 0; i < 10; i++) { track(&t, &s, true); CHECK(!t.charging); }
     s.milliamps = 900;
-    battery_track(&t, &s, true); battery_track(&t, &s, true); CHECK(!t.charging);
-    battery_track(&t, &s, true); CHECK(t.charging);
-    for (int i = 0; i < 12; i++) { s.milliamps = i % 3 ? -400 : 0; battery_track(&t, &s, true); CHECK(t.charging); }
-    battery_track(&t, &s, false); CHECK(!t.charging && !t.connected);
+    track(&t, &s, true); track(&t, &s, true); CHECK(!t.charging);
+    track(&t, &s, true); CHECK(t.charging);
+    for (int i = 0; i < 12; i++) { s.milliamps = i % 3 ? -400 : 0; track(&t, &s, true); CHECK(t.charging); }
+    track(&t, &s, false); CHECK(!t.charging && !t.connected);
     s.milliamps = 900;
-    for (int i = 0; i < 5; i++) { battery_track(&t, &s, false); CHECK(!t.charging); }  // 没有接电时无论电流多少都不算
+    for (int i = 0; i < 5; i++) { track(&t, &s, false); CHECK(!t.charging); }  // 没有接电时无论电流多少都不算
+  }
+  // 中间很久没有读到：隔开的读数不算连续
+  {
+    struct battery_tracker t = {0};
+    s = (struct battery_state){.percent = 60, .raw = 60 << 8, .millivolts = 3900, .milliamps = -400};
+    for (int i = 0; i < 6; i++) { track(&t, &s, true); second += 600; CHECK(t.charging); }
+    second -= 600;
+    track(&t, &s, true); track(&t, &s, true); CHECK(!t.charging);
+    t = (struct battery_tracker){0};
+    for (int i = 0; i < 6; i++) {
+      s = (struct battery_state){.percent = 1, .raw = 100, .millivolts = 3400, .milliamps = -500};
+      track(&t, &s, false); second += 60; CHECK(s.percent == 1);
+    }
+    for (int i = 0; i < 3; i++) { second += 20; track(&t, &s, false); }   // 漏掉一两次不要紧
+    CHECK(s.percent == 0);
   }
   // 电量耗尽：读数接近 0 并且电压低，连续三次，正在放电。取整后的 1% 不能当作依据
   {
@@ -95,11 +114,11 @@ int main(void) {
       struct battery_tracker t = {0};
       for (int n = 1; n <= 5; n++) {
         s = (struct battery_state){.percent = cases[i].raw < 384 ? 1 : 20, .raw = cases[i].raw, .millivolts = cases[i].millivolts, .milliamps = cases[i].milliamps};
-        battery_track(&t, &s, false);
+        track(&t, &s, false);
         CHECK((s.percent == 0) == (cases[i].empty && n >= 3));
       }
       s = (struct battery_state){.percent = 1, .raw = 100, .millivolts = 3600, .milliamps = 1500};
-      battery_track(&t, &s, true); CHECK(s.percent == 1);
+      track(&t, &s, true); CHECK(s.percent == 1);
     }
   }
 

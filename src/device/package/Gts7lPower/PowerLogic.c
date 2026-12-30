@@ -13,7 +13,9 @@ bool battery_decode(uint16_t soc, uint16_t temperature, uint16_t voltage, uint16
   return soc <= 110 << 8 && state->millivolts >= 2800 && state->millivolts <= 4600 && state->tenths > -300 && state->tenths < 900;
 }
 
-void battery_track(struct battery_tracker *t, struct battery_state *state, bool connected) {
+void battery_track(struct battery_tracker *t, struct battery_state *state, bool connected, uint32_t second) {
+  if (second - t->last > BATTERY_STALE) t->against = t->empty = 0;
+  t->last = second;
   // 刚插上时充电器还在协商，电流可能仍是负的，先当作在充电
   if (connected != t->connected) { t->connected = t->charging = connected; t->against = 0; }
   const bool opposite = connected && (t->charging ? state->milliamps < -BATTERY_NOISE : state->milliamps > BATTERY_NOISE);
