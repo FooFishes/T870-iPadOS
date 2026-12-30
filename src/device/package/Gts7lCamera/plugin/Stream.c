@@ -27,6 +27,7 @@ struct stream {
   struct output outputs[OUTPUTS];
   pthread_t thread;
   bool running, started;
+  uint32_t photos;                    // 系统已经要、还没有交出去的照片数
 };
 
 static const uint32_t formats[] = {'420f', '420v', 'BGRA'};
@@ -112,6 +113,7 @@ static void declare(struct stream *s, const struct camera_stream *camera) {
   add_collection(v, CFSTR("VideoOutputConfigurations"), true, NULL);
   add_collection(v, CFSTR("VideoOutputHandlers"), true, NULL);
   add_collection(v, CFSTR("VideoOutputsEnabled"), true, dictionary());
+  add_collection(v, CFSTR("StillImageCaptureNow"), true, NULL);
 }
 
 // ---- 属性 ----
@@ -196,6 +198,8 @@ static OSStatus stream_set(CMBaseObjectRef object, CFStringRef key, CFTypeRef va
       if (one) replace(&s->outputs[i].handlers, CFGetTypeID(one) == CFDictionaryGetTypeID() ? one : NULL);
     }
   } else {
+    // 按下快门：系统写这一项，然后等 StillImage 输出给出一帧。值里是降噪之类的选项，这里都没有
+    if (key && CFEqual(key, CFSTR("StillImageCaptureNow"))) __atomic_add_fetch(&s->photos, 1, __ATOMIC_RELEASE);
     const bool configurations = key && CFEqual(key, CFSTR("VideoOutputConfigurations"));
     CFMutableDictionaryRef all = configurations && map ? merged(&s->values, key, value) : NULL;
     status = values_set(&s->values, key, all ? all : value);
@@ -281,11 +285,12 @@ static bool fill(CVPixelBufferRef buffer, const struct picture *from, struct reg
   return usable;
 }
 
-static void deliver(struct stream *s, int i, const struct camera_stream *c, const struct picture *from, CMTime when, CFDictionaryRef metadata) {
+// 返回画面是否交了出去
+static bool deliver(struct stream *s, int i, const struct camera_stream *c, const struct picture *from, CMTime when, CFDictionaryRef metadata) {
   struct output *o = &s->outputs[i];
   pthread_mutex_lock(&s->lock);
   PixelBufferHandler handler = o->handlers ? (PixelBufferHandler)CFDictionaryGetValue(o->handlers, CFSTR("PixelBufferHandler")) : NULL;
-  if (!o->enabled || !o->pool || !o->width || !handler || (CFTypeRef)handler == kCFNull) { pthread_mutex_unlock(&s->lock); return; }
+  if ((!o->enabled && i != STILL) || !o->pool || !o->width || !handler || (CFTypeRef)handler == kCFNull) { pthread_mutex_unlock(&s->lock); return false; }
   CFTypeRef keep = CFRetain(o->handlers);
   CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)CFRetain(o->pool);
   const struct region crop = o->crop;
@@ -305,6 +310,7 @@ static void deliver(struct stream *s, int i, const struct camera_stream *c, cons
   if (buffer) CFRelease(buffer);
   CFRelease(pool);
   CFRelease(keep);
+  return good;
 }
 
 static void *run(void *context) {
@@ -339,6 +345,11 @@ static void *run(void *context) {
       if (exposure_update(&e, &stats)) link_exposure(e.lines, e.gain);
       const CMTime when = CMClockMakeHostTimeFromSystemUnits(f.host_time);
       for (int i = 0; i < STILL; i++) deliver(s, i, &c, &picture, when, metadata);
+      if (__atomic_load_n(&s->photos, __ATOMIC_ACQUIRE)) {
+        const bool given = deliver(s, STILL, &c, &picture, when, metadata);
+        __atomic_sub_fetch(&s->photos, 1, __ATOMIC_RELEASE);
+        link_log("photo %s", given ? "delivered" : "NOT delivered, the output is not ready");
+      }
       CFRelease(metadata);
       if (++frames == 1 || frames == 30 || !(frames % 300)) {
         link_log("frame %u (sequence %u, %u dropped): %llu us to develop, luma %u, bright %u, exposure %u lines gain %u, balance %u %u, sent %u %u %u, failed %u",
@@ -359,6 +370,7 @@ static OSStatus stream_start(CMBaseObjectRef object) {
     error = link_start(s->index);
     if (!error) {
       __atomic_store_n(&s->running, true, __ATOMIC_RELEASE);
+      __atomic_store_n(&s->photos, 0, __ATOMIC_RELEASE);
       error = pthread_create(&s->thread, NULL, run, s);
       s->started = !error;
       if (error) link_stop();
