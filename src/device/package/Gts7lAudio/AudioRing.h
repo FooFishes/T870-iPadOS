@@ -26,11 +26,32 @@ uint64_t audio_frames(const struct audio_clock *clock, uint64_t now);
 void audio_fill_tone(int16_t *ring, int16_t amplitude);
 // 把一路麦克风的 count 帧写到从 frame 开始的位置，会绕回开头。source 指向收到的双声道里要用的那一路的第一个采样，为空时写静音
 void audio_ring_write(int16_t *ring, uint64_t frame, const int16_t *source, uint32_t count);
-// 收到的一段数据应当放在哪里。ADSP 和系统计时器用同一个晶振，速度一致，所以平时一段接一段；
-// 开始时，或者与现在相差太多时，重新对准：这一段的末尾就是现在
+// ---- 收到的声音放在哪里，没有声音的地方怎样变成静音 ----
+//
+// 时间轴从引擎启动时算起，第 f 帧放在环里 f % 8192 的位置。系统按时钟读，不管这里有没有写，所以断流时必须在它读到之前
+// 就把下一圈的位置清零，否则它会再读一遍上一圈的声音。做法：环里只保留 [cleared - 8192, cleared) 这些帧，cleared 总比
+// 现在早走 AUDIO_AHEAD 帧，每往前推一段就先清零一段。收到声音时推一次；没有声音时由定时器推（audio_feed_idle），断流多久都一样。
+//
+// ADSP 和系统计时器用同一个晶振，速度一致，所以声音一段接一段地放，早晚不超过 AUDIO_FEED_SLACK 都算正常。
+// 落后更多时分两种情况：
+//   只是送晚了，几段会一口气送来：仍放在各自原来的位置，已经离开环的丢掉
+//   ADSP 那边断了，后面的声音按正常的间隔到来：从现在重新对准，中间留着静音
+// 第一段晚到的分不清是哪一种，按送晚了处理，所以断流恢复时会多静音 10 毫秒，但绝不会把旧声音当成现在的
 #define AUDIO_FEED_SLACK 720u       // 15 毫秒。加上一段的长度，要小于系统读取时留的余量（Gts7lAudio.cpp 的 offset）
-struct audio_feed { uint64_t next; bool running; uint32_t jumps; };
-uint64_t audio_feed_place(struct audio_feed *feed, uint64_t now, uint32_t count);
+#define AUDIO_AHEAD 1920u           // 40 毫秒。定时器最多可以晚这么久再加上 offset；越大，留给系统晚读的时间越少
+struct audio_feed {
+  uint64_t next;                    // 下一段接在哪一帧
+  uint64_t cleared, arrived;        // 环里保留到哪一帧；上一段到达的时间
+  bool running, behind;             // behind：上一段落后太多
+  uint32_t jumps;                   // 重新对准的次数
+  uint64_t placed, silent, late, surplus;   // 帧数：放进环里的、断流时补的静音、晚到而丢掉的、比时钟多出来而丢掉的
+};
+// 引擎启动时调用，整圈清零
+void audio_feed_start(struct audio_feed *feed, int16_t *ring);
+// now 是现在走到的帧。没有收到声音时也要不断调用，间隔加上误差要小于 AUDIO_AHEAD
+void audio_feed_idle(struct audio_feed *feed, int16_t *ring, uint64_t now);
+// 收到一段声音。source 的含义同 audio_ring_write
+void audio_feed_write(struct audio_feed *feed, int16_t *ring, uint64_t now, const int16_t *source, uint32_t count);
 
 // 绝对值的最大值
 uint32_t audio_peak(const int16_t *samples, uint32_t count);

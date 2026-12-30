@@ -48,17 +48,53 @@ void audio_ring_write(int16_t *ring, uint64_t frame, const int16_t *source, uint
   }
 }
 
-uint64_t audio_feed_place(struct audio_feed *feed, uint64_t now, uint32_t count)
+_Static_assert(AUDIO_AHEAD > AUDIO_FEED_SLACK, "放进来的声音不能越过已经清零的地方");
+
+void audio_feed_start(struct audio_feed *feed, int16_t *ring)
 {
-  uint64_t end = feed->next + count;
-  if (!feed->running || end + AUDIO_FEED_SLACK < now || end > now + AUDIO_FEED_SLACK) {
-    if (feed->running) feed->jumps++;
+  audio_ring_write(ring, 0, 0, AUDIO_RING_FRAMES);
+  *feed = (struct audio_feed){.cleared = AUDIO_RING_FRAMES};
+}
+
+void audio_feed_idle(struct audio_feed *feed, int16_t *ring, uint64_t now)
+{
+  uint64_t target = now + AUDIO_AHEAD;
+  if (target <= feed->cleared) return;
+  // 隔了一圈以上才来时，整圈都是旧的
+  uint32_t count = target - feed->cleared < AUDIO_RING_FRAMES ? (uint32_t)(target - feed->cleared) : AUDIO_RING_FRAMES;
+  audio_ring_write(ring, target - count, 0, count);
+  feed->cleared = target;
+}
+
+void audio_feed_write(struct audio_feed *feed, int16_t *ring, uint64_t now, const int16_t *source, uint32_t count)
+{
+  audio_feed_idle(feed, ring, now);
+  if (!count) return;
+  uint64_t waited = now - feed->arrived;
+  feed->arrived = now;
+  if (!feed->running) {                                 // 第一段的末尾就是现在
     feed->running = true;
     feed->next = now > count ? now - count : 0;
+  } else if (feed->next + count > now + AUDIO_FEED_SLACK) {
+    feed->surplus += count;                             // 不能往回写，前面的可能已经读走
+    return;
+  } else {
+    bool behind = feed->next + count + AUDIO_FEED_SLACK < now;
+    if (behind && feed->behind && waited >= count / 2) {
+      feed->jumps++;
+      feed->silent += now - count - feed->next;
+      feed->next = now - count;
+      behind = false;
+    }
+    feed->behind = behind;
   }
-  uint64_t start = feed->next;
+  // 更早的位置已经属于下一圈
+  uint64_t start = feed->next, oldest = feed->cleared > AUDIO_RING_FRAMES ? feed->cleared - AUDIO_RING_FRAMES : 0;
+  uint32_t lost = start >= oldest ? 0 : oldest - start < count ? (uint32_t)(oldest - start) : count;
+  audio_ring_write(ring, start + lost, source ? source + lost * AUDIO_CHANNELS : 0, count - lost);
   feed->next += count;
-  return start;
+  feed->late += lost;
+  feed->placed += count - lost;
 }
 
 uint32_t audio_peak(const int16_t *samples, uint32_t count)
