@@ -37,6 +37,7 @@ extern "C" void gts7l_buttons_start(void);          // Gts7lTouch
 extern "C" void gts7l_buttons(uint8_t pressed);     // 同上，各位与 TouchReport.h 的 BUTTON_* 相同
 extern "C" int gts7l_cpufreq_reduce(int rows);      // Gts7lPlatform，返回最多能降几档
 extern "C" int gts7l_gpu_reduce(int levels);        // Gts7lGpu，同上，降不了时返回 0
+extern "C" bool gts7l_gpu_follows(void);            // Gts7lGpu，降档有没有生效
 extern "C" void clock_set_calendar_microtime(clock_sec_t seconds, clock_usec_t microseconds);
 
 class Gts7lBattery : public IOPMPowerSource {
@@ -278,13 +279,13 @@ void watchHeat(void *, wait_result_t) {
     struct health_sample s = {};
     s.cpu = s.gpu = s.other = INT32_MIN;
     if (sensing) sensors.read(&s.cpu, &s.gpu, &s.other);
-    // 图形核心热时先降它自己。它降不了，或者降到底仍然热，再连处理器一起降。能不能降要等它启动完才知道，所以每次都问
+    // 图形核心热时先降它自己。它降不了、暂时没有降下来，或者降到底仍然热，再连处理器一起降。能不能降要等它启动完才知道，所以每次都问
     const int rows = throttle.rows, levels = throttle.gpu, most = gts7l_gpu_reduce(levels);
     if (throttle_gpu(&throttle, s.gpu, most) != levels) {
       gts7l_gpu_reduce(throttle.gpu);
       if (!levels || !throttle.gpu) LOG("gpu %d, its speed reduced by %d levels", s.gpu, throttle.gpu);
     }
-    s.reduced = throttle_step(&throttle, s.cpu, throttle.gpu < most ? INT32_MIN : s.gpu, s.other, limit);
+    s.reduced = throttle_step(&throttle, s.cpu, throttle.gpu < most && gts7l_gpu_follows() ? INT32_MIN : s.gpu, s.other, limit);
     if (s.reduced != rows) {
       gts7l_cpufreq_reduce(s.reduced);
       if (!rows || !s.reduced) LOG("cpu %d gpu %d other %d, reduced by %d rows%s", s.cpu, s.gpu, s.other, s.reduced, throttle.blind ? ", the cpu temperature is unknown" : "");

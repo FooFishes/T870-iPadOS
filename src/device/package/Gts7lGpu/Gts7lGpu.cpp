@@ -29,6 +29,7 @@
 #include "ArmSmmu4KProgram.h"
 #include "GpuCore.h"
 #include "GpuService.h"
+#include "GpuSpeed.h"
 #include "GpuStreams.h"
 #include "SecureFirmware.h"
 
@@ -397,34 +398,34 @@ unsigned level;
 // 温度过高时降低频率。请求和启动时的一样，由 GMU 按正确的顺序改变频率和电压，GPU 不用停下来。
 // GMU 的消息队列在启动以后只有 watch 所在的线程使用，所以别的线程只记下要降几档，由它发送
 volatile int wantedReduction, testReduction;   // 温控要求的；启动参数要求的，只在测试时有，一分钟后恢复
-unsigned currentSpeed;                         // 0 表示图形核心没有启动
-volatile bool speedFixed;                      // 图形核心没有启动，或者 GMU 没有答应过一次请求：以后不再问，保持当时的频率
+gpu_speed speed;                               // 只由 watch 所在的线程使用
+volatile bool speedFixed;                      // 图形核心没有启动，或者 GMU 停了：频率不能再改变
+volatile bool speedFollows;                    // 降档有没有生效
+volatile unsigned unwatched;                   // 温控问了几次，watch 一次也没有看过
 
 // 档位 1 到 7 对应 305、400、441.6、490、525、587、670 MHz。本机芯片（Adreno650v3）的原厂驱动也用到 670
 unsigned fullSpeed() {
-  unsigned speed = 7;
-  PE_parse_boot_argn("gts7l-gpu-speed", &speed, sizeof(speed));
-  return speed < 1 || speed > 7 ? 1 : speed;
+  unsigned most = 7;
+  PE_parse_boot_argn("gts7l-gpu-speed", &most, sizeof(most));
+  return most < 1 || most > 7 ? 1 : most;
 }
 
 int waitForAnswer(void *) { IOSleep(1); return 0; }
+unsigned measureClock() { return coreRunning ? gpu_service_clock() : 0; }
 // 每秒调用一次
 void followReduction() {
   static unsigned seconds;
   if (testReduction && ++seconds > 60) testReduction = 0;
   const int fewer = max(wantedReduction, testReduction);
-  const unsigned wanted = gpu_reduced_speed(fullSpeed(), fewer);
+  const unsigned wanted = gpu_reduced_speed(fullSpeed(), fewer), before = speed.current;
   // GMU 睡着时不问，下一秒再看。启动时已经要求它保持清醒，正常情况下一直是 0
-  if (!currentSpeed || speedFixed || wanted == currentSpeed || windows[A650GpuWinGmu].read(GmuPowerState)) return;
-  constexpr unsigned speedRequest = 30;   // GX_BW_PERF_VOTE：等执行完再回答，档位，内存带宽档
-  const uint32_t vote[3] = {1, wanted, A650GmuDdrVote ? 1u : 0u};
-  uint32_t answer[16], error = 0;
-  size_t count = 0;
-  const AdrenoHfiStatus status = AdrenoHfiExchange(&gmu.hfi, speedRequest, vote, 3, 200, waitForAnswer, answer, 16, &count, &error);
-  speedFixed = status != AdrenoHfiSuccess;
-  LOG("speed %u -> %u, reduced by %d: status %d error %x%s, core clock %u kHz", currentSpeed, wanted, fewer, status, error,
-      speedFixed ? ", no more requests" : "", coreRunning ? gpu_service_clock() : 0);
-  if (!speedFixed) currentSpeed = wanted;
+  const char *what = gpu_speed_step(&speed, wanted, !windows[A650GpuWinGmu].read(GmuPowerState));
+  const bool follows = gpu_speed_follows(&speed);
+  if (what) LOG("speed %u -> %u, reduced by %d: %s, now %u, core clock %u kHz, error %x, failed %u times", before, wanted, fewer, what, speed.current, speed.khz,
+                speed.error, speed.tries);
+  if (follows != speedFollows) LOG("speed %u, wanted %u: %s", speed.current, wanted, follows ? "follows the temperature" : "too fast, the processor has to make up for it");
+  speedFollows = follows;
+  unwatched = 0;
 }
 
 // 每隔几秒记录一次，用来判断 GMU 和图形核心是否一直正常，以及停在什么时候
@@ -449,12 +450,16 @@ void watch(uint32_t id1) {
 void startGraphics(uint32_t id0, uint32_t id1) {
   LOG("step 5: GX power");
   A650GmuGxResult gx;
-  const unsigned speed = fullSpeed();
-  A650GmuStatus status = A650GmuPowerGx(&gmu, speed, &gx);
-  LOG("GX: speed %u status %d, vote %u error %x, %u polls info %08x, power %08x -> %08x, %s", speed, status, gx.vote_status, gx.vote_error, gx.oob_polls, gx.oob_info,
+  const unsigned full = fullSpeed();
+  A650GmuStatus status = A650GmuPowerGx(&gmu, full, &gx);
+  LOG("GX: speed %u status %d, vote %u error %x, %u polls info %08x, power %08x -> %08x, %s", full, status, gx.vote_status, gx.vote_error, gx.oob_polls, gx.oob_info,
       gx.gx_before, gx.gx_after, gx.gx_on ? "on" : "OFF");
   if (!gx.gx_on) { logFault(gmuSpace, id1); return; }
-  currentSpeed = speed;
+  speed.hfi = &gmu.hfi;
+  speed.wait = waitForAnswer;
+  speed.clock = measureClock;
+  speed.bandwidth = A650GmuDdrVote ? 1 : 0;
+  speed.current = full;
   const Registers &gpu = windows[A650GpuWinGpu];
   LOG("GPU status %08x status3 %08x interrupts %08x, GX gdsc %08x", gpu.read(4 * 0x210), gpu.read(4 * 0x213), gpu.read(4 * 0x201),
       windows[A650GpuWinGpucc].read(A650_CC_GX_GDSCR));
@@ -523,7 +528,7 @@ void bringUp() {
   gmuRunning = startGmu(id1);
   if (gmuRunning && level >= 6) startGraphics(id0, id1);
   LOG("done");
-  if (!currentSpeed) speedFixed = true;
+  if (!speed.current) speedFixed = true;
   watch(id1);
 }
 
@@ -544,13 +549,19 @@ extern "C" void gts7l_gpu_start(void) {
   if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
 
-// 比平时的档位低几档，0 表示恢复，超过最多能降的就降到最低一档。返回最多能降几档，0 表示降不了：没有启用 GPU、启动失败或者 GMU 不答应。
-// 只记下来，不等硬件，一秒左右生效。图形核心还没有启动时也记住，启动以后照用。任何线程都可以调用
+// 比平时的档位低几档，0 表示恢复，超过最多能降的就降到最低一档。返回最多能降几档，0 表示降不了：没有启用 GPU、启动失败或者 GMU 停了。
+// 只记下来，不等硬件，一秒左右生效；有没有生效由下面的函数回答。图形核心还没有启动时也记住，启动以后照用。任何线程都可以调用
 extern "C" int gts7l_gpu_reduce(int levels) {
   unsigned used = 0;
   wantedReduction = levels;
   if (speedFixed || !PE_parse_boot_argn("gts7l-gpu", &used, sizeof(used)) || used < 6) return 0;
   return static_cast<int>(fullSpeed()) - 1;
+}
+
+// 要求的降档有没有生效。GMU 一直不答应，或者 watch 停住了，返回 false。由温控每秒问一次
+extern "C" bool gts7l_gpu_follows(void) {
+  unwatched = unwatched + 1;
+  return speedFollows && unwatched <= 5;
 }
 
 // 重启之前调用
