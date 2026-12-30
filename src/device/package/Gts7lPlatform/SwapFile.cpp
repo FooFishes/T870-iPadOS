@@ -5,17 +5,21 @@
 //
 // 启动参数
 //   gts7l-swap=1            启用。要同时有 kern.swap_all_apps=1 和 vm_compressor=4，内核才会使用交换文件
-//   gts7l-swap-test=<MiB>   只用于测试：占住这么多可以换出的内存，写满压缩不了的内容，再反复读回核对。
+//   gts7l-swap-test=<MiB>   只用于测试：占住这么多可以换出的内存，写满压缩不了的内容，反复读回核对 20 轮，然后释放。
+//                           每一轮写出这期间换出、换入了多少页；一直是 0 就说明内存还够，什么也没有验证
 //                           内存不够时系统会先结束后台程序，所以不要和别的测试一起做
 //   gts7l-swap-test-at=<秒> 开机多久以后开始测试，默认 90
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
 extern "C" {
+#include <mach/host_info.h>
+#include <mach/vm_statistics.h>
 #include <sys/vnode.h>
 extern int       vm_swapfile_create_needed;   // 只用它的地址，建文件的线程在上面等待
 extern int       vm_num_swap_files;
 extern vm_map_t  kernel_map;
 kern_return_t    kmem_alloc_pageable_external (vm_map_t map, vm_offset_t *address, vm_size_t size);
+void             kmem_free_external (vm_map_t map, vm_offset_t address, vm_size_t size);
 void             gts7l_swap_start (void);
 }
 
@@ -59,8 +63,9 @@ static void TestSwap (void *, wait_result_t)
     }
     if (count % 4 == 3) { IOLog ("Gts7lPlatform: swap test: %u of %u MiB written\n", (count + 1) * chunk, wanted); }
   }
-  IOLog ("Gts7lPlatform: swap test: holding %u MiB\n", count * chunk);
-  for (unsigned round = 1;; round++) {
+  if (count == 0) { IOLog ("Gts7lPlatform: swap test: NOT run, no memory to hold\n"); return; }
+  IOLog ("Gts7lPlatform: swap test: holding %u of %u MiB\n", count * chunk, wanted);
+  for (unsigned round = 1; round <= 20; round++) {
     uint64_t  pages = 0, wrong = 0, before, after;
     absolutetime_to_nanoseconds (mach_absolute_time (), &before);
     for (unsigned n = 0; n < count; n++) {
@@ -71,9 +76,15 @@ static void TestSwap (void *, wait_result_t)
       }
     }
     absolutetime_to_nanoseconds (mach_absolute_time (), &after);
-    IOLog ("Gts7lPlatform: swap test: round %u, %llu pages read back, %llu WRONG, %llu ms\n", round, pages, wrong, (after - before) / NSEC_PER_MSEC);
+    vm_statistics64_data_t  swapped = {};
+    mach_msg_type_number_t  size = HOST_VM_INFO64_COUNT;
+    const bool              counted = vm_stats (&swapped, &size) == KERN_SUCCESS;
+    IOLog ("Gts7lPlatform: swap test: round %u, %llu pages read back, %llu WRONG, %llu ms, %lld pages swapped out and %lld in since the start\n", round, pages, wrong,
+           (after - before) / NSEC_PER_MSEC, counted ? static_cast<int64_t> (swapped.swapouts) : -1, counted ? static_cast<int64_t> (swapped.swapins) : -1);
     IOSleep (5000);
   }
+  while (count > 0) { kmem_free_external (kernel_map, reinterpret_cast<vm_offset_t> (blocks[--count]), chunk << 20); }
+  IOLog ("Gts7lPlatform: swap test: finished, the memory is free again\n");
 }
 
 static void PrepareSwap (void *, wait_result_t)

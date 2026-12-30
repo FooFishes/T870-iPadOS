@@ -418,7 +418,7 @@ static void ReportUsage (void *, wait_result_t)
     auto  mib = [] (uint64_t count) { return static_cast<unsigned>(count * PAGE_SIZE >> 20); };
     struct xsw_usage  swap = {};
     size_t            size = sizeof (swap);
-    kernel_sysctlbyname ("vm.swapusage", &swap, &size, nullptr, 0);
+    if (kernel_sysctlbyname ("vm.swapusage", &swap, &size, nullptr, 0) != 0) { IOLog ("vm.swapusage cannot be read, the swap space in use is not known\n"); }
     IOLog ("MEMORY free %u, active %u, inactive %u, speculative %u, wired %u, files %u, compressed %llu/%llu, %d swap files, %llu used\n", mib (vm_page_free_count),
            mib (vm_page_active_count), mib (vm_page_inactive_count), mib (vm_page_speculative_count), mib (vm_page_wire_count),
            mib (vm_page_pageable_external_count), c_segment_input_bytes >> 20, static_cast<uint64_t>(compressor_bytes_used) >> 20, vm_num_swap_files, swap.xsu_used >> 20);
