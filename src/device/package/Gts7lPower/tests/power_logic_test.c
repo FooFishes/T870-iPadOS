@@ -6,6 +6,16 @@
 static int checks, failures;
 #define CHECK(x) do { checks++; if (!(x)) { failures++; printf("%d: %s\n", __LINE__, #x); } } while (0)
 
+// ---- 时钟：前 broken 次读失败，之后每次的读数依次取自 values ----
+struct fake_clock { int broken; const uint32_t *values; int reads; };
+static bool read_clock(void *context, uint32_t *counter) {
+  struct fake_clock *c = context;
+  const int i = c->reads++;
+  if (i < c->broken) return false;
+  *counter = c->values[i - c->broken];
+  return true;
+}
+
 // ---- 收回 ----
 static struct lease shared;
 static int owner, clashes;
@@ -28,6 +38,39 @@ int main(void) {
   CHECK(!battery_decode(0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, &s));
   CHECK(!battery_decode(0x3200, 0x7000, 0xC800, 0, 0, &s));                        // 112 度
 
+  // 接电但净放电 400 mA：开始时当作在充电，连续三次才改口。零附近的波动不算
+  {
+    struct battery_tracker t = {0};
+    s = (struct battery_state){.percent = 60, .raw = 60 << 8, .millivolts = 3900, .milliamps = -400};
+    battery_track(&t, &s, true); CHECK(t.charging);
+    battery_track(&t, &s, true); CHECK(t.charging);
+    battery_track(&t, &s, true); CHECK(!t.charging && s.percent == 60);
+    s.milliamps = 40;
+    for (int i = 0; i < 10; i++) { battery_track(&t, &s, true); CHECK(!t.charging); }
+    s.milliamps = 900;
+    battery_track(&t, &s, true); battery_track(&t, &s, true); CHECK(!t.charging);
+    battery_track(&t, &s, true); CHECK(t.charging);
+    for (int i = 0; i < 12; i++) { s.milliamps = i % 3 ? -400 : 0; battery_track(&t, &s, true); CHECK(t.charging); }
+    battery_track(&t, &s, false); CHECK(!t.charging && !t.connected);
+    s.milliamps = 900;
+    for (int i = 0; i < 5; i++) { battery_track(&t, &s, false); CHECK(!t.charging); }  // 没有接电时无论电流多少都不算
+  }
+  // 电量耗尽：读数接近 0 并且电压低，连续三次，正在放电。取整后的 1% 不能当作依据
+  {
+    static const struct { int raw, millivolts, milliamps; bool empty; } cases[] = {
+        {100, 3400, -500, true}, {100, 3600, -500, false}, {300, 3400, -500, false}, {5000, 3150, -500, true}, {100, 3400, 300, false}, {0, 3479, -1, true}, {0, 3480, -1, false}};
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+      struct battery_tracker t = {0};
+      for (int n = 1; n <= 5; n++) {
+        s = (struct battery_state){.percent = cases[i].raw < 384 ? 1 : 20, .raw = cases[i].raw, .millivolts = cases[i].millivolts, .milliamps = cases[i].milliamps};
+        battery_track(&t, &s, false);
+        CHECK((s.percent == 0) == (cases[i].empty && n >= 3));
+      }
+      s = (struct battery_state){.percent = 1, .raw = 100, .millivolts = 3600, .milliamps = 1500};
+      battery_track(&t, &s, true); CHECK(s.percent == 1);
+    }
+  }
+
   struct button_filter f = {0};
   uint8_t stable = 9;
   CHECK(!buttons_changed(&f, 0, &stable) && stable == 0);
@@ -38,6 +81,19 @@ int main(void) {
   CHECK(!buttons_changed(&f, 2, &stable) && stable == 2);                          // 抖动
   CHECK(!buttons_changed(&f, 6, &stable) && buttons_changed(&f, 6, &stable) && stable == 6);
 
+  // 时钟：一次都没有读到时不能拿初始值当读数
+  {
+    static const uint32_t steady[] = {700, 700}, moving[] = {700, 701, 701, 702, 703, 703}, never[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    uint32_t counter = 12345;
+    struct fake_clock c = {.broken = 100};
+    CHECK(!clock_counter(read_clock, &c, &counter) && counter == 12345 && c.reads == 5);
+    c = (struct fake_clock){.broken = 1, .values = steady};
+    CHECK(clock_counter(read_clock, &c, &counter) && counter == 700 && c.reads == 3);
+    c = (struct fake_clock){.values = moving};
+    CHECK(clock_counter(read_clock, &c, &counter) && counter == 703);
+    c = (struct fake_clock){.values = never};
+    CHECK(!clock_counter(read_clock, &c, &counter) && c.reads == 10);
+  }
   CHECK(clock_seconds(1000, 1798000000u) == 1798001000ull);
   CHECK(clock_seconds(5000, 0) == 0);
   CHECK(clock_seconds(0xFFFFFFFFu, 0xFFFFFFFFu) == 0);

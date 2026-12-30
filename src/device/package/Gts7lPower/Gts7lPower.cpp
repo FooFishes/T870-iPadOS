@@ -40,11 +40,11 @@ extern "C" void clock_set_calendar_microtime(clock_sec_t seconds, clock_usec_t m
 class Gts7lBattery : public IOPMPowerSource {
   OSDeclareDefaultStructors(Gts7lBattery)
 public:
-  void publish(const struct battery_state &state, bool connected) {
+  void publish(const struct battery_state &state, bool connected, bool charging) {
     setBatteryInstalled(true);
     setExternalConnected(connected);
     setExternalChargeCapable(connected);
-    setIsCharging(connected && state.percent < 100);
+    setIsCharging(charging && state.percent < 100);
     setMaxCapacity(100);
     setCurrentCapacity(static_cast<unsigned>(state.percent));
     setVoltage(static_cast<unsigned>(state.millivolts));
@@ -137,10 +137,10 @@ public:
   uint32_t error() const { return bus.lastError; }
 };
 
-Gts7lBattery *publishBattery(const struct battery_state &state, bool connected) {
+Gts7lBattery *publishBattery(const struct battery_state &state, bool connected, bool charging) {
   auto *source = OSTypeAlloc(Gts7lBattery);
   if (!source || !source->init() || !source->attach(IOService::getPlatform())) { OSSafeReleaseNULL(source); return nullptr; }
-  source->publish(state, connected);
+  source->publish(state, connected, charging);
   source->registerService();
   return source;
 }
@@ -291,7 +291,7 @@ void watchHeat(void *, wait_result_t) {
 
 void watchBattery(void *, wait_result_t) {
   static FuelGauge gauge;
-  bool connected = false;
+  struct battery_tracker tracker = {};
   Gts7lBattery *source = nullptr;
   uint32_t failures = 0;
   const bool measuring = gauge.start();
@@ -299,27 +299,36 @@ void watchBattery(void *, wait_result_t) {
   if (!measuring) return;
   for (;; IOSleep(10000)) {
     struct battery_state state;
+    bool connected = tracker.connected;
     if (!gauge.read(&state, &connected)) {
       // 系统继续显示上一次的数值，记录里会注明是多久以前的
       if (worthLogging(++failures)) LOG("cannot read the fuel gauge, %u times in a row, bus status %08x", failures, gauge.error());
       continue;
     }
     failures = 0;
+    const bool charging = tracker.charging;
+    battery_track(&tracker, &state, connected);
+    if (tracker.charging != charging) LOG("%s, %d mA", tracker.charging ? "charging" : connected ? "powered but not charging" : "on battery", state.milliamps);
+    if (!state.percent) LOG("the battery is empty at %d mV, the system should shut down", state.millivolts);
     locked([&] { latest.battery = state; latest.powered = connected; batteryRead = uptime(); });
-    if (source) source->publish(state, connected);
-    else source = publishBattery(state, connected);
+    if (source) source->publish(state, connected, tracker.charging);
+    else source = publishBattery(state, connected, tracker.charging);
   }
 }
 
+struct ClockSource { Spmi spmi; int channel; };
+bool readClock(void *source, uint32_t *counter) {
+  auto *clock = static_cast<ClockSource *>(source);
+  return clock->spmi.read(clock->channel, 0x48, 4, counter);
+}
+
 void setClock(uint32_t offset) {
-  Spmi spmi;
-  uint32_t counter = 0, again = 0;
-  if (!spmi.start()) return LOG("no access to the clock");
-  const int channel = spmi.channel(0, 0x60);
-  // 四个字节不是同时读出的，两次相同才算数
-  for (int i = 0; i < 5; i++)
-    if (spmi.read(channel, 0x48, 4, &counter) && spmi.read(channel, 0x48, 4, &again) && counter == again) break;
-  const uint64_t seconds = counter == again ? clock_seconds(counter, offset) : 0;
+  ClockSource clock;
+  uint32_t counter = 0;
+  if (!clock.spmi.start()) return LOG("no access to the clock");
+  clock.channel = clock.spmi.channel(0, 0x60);
+  if (!clock_counter(readClock, &clock, &counter)) return LOG("cannot read the clock, the time is not set");
+  const uint64_t seconds = clock_seconds(counter, offset);
   LOG("clock counter %u, offset %u: %s", counter, offset, seconds ? "set" : "not used");
   if (seconds) clock_set_calendar_microtime(static_cast<clock_sec_t>(seconds), 0);
 }
@@ -329,7 +338,7 @@ void run(void *parameter, wait_result_t) {
   if (!parameter) {
     battery_decode(0x5000, 0x1900, 0xC800, 0, 0, &latest.battery);
     latest.powered = true;
-    LOG("test battery %s", publishBattery(latest.battery, true) ? "published" : "FAILED");
+    LOG("test battery %s", publishBattery(latest.battery, true, true) ? "published" : "FAILED");
     startHealth();
     for (; batch; IOSleep(2000)) recordHealth();
     return;

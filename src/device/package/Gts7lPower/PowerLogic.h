@@ -16,7 +16,8 @@ enum { FUEL_ADDRESS = 0x36, FUEL_SOC = 0x06, FUEL_TEMPERATURE = 0x08, FUEL_VOLTA
 enum { CHARGER_ADDRESS = 0x69, CHARGER_INPUT_OK = 0xB2, CHARGER_CONNECTED = 1 << 6 };   // 读 0xB2 没有副作用，不要读 0xB0（会清除中断）
 
 struct battery_state {
-  int percent;          // 1 到 100
+  int percent;          // 1 到 100；battery_track 确认耗尽时改成 0
+  int raw;              // 没有取整的电量，每格 1/256 %
   int millivolts;
   int milliamps;        // 充电为正
   int tenths;           // 温度，0.1 摄氏度
@@ -26,6 +27,16 @@ struct battery_state {
 // 把寄存器换算成状态。数值不合理时返回 false，不能交给系统：电量报成 0 会让系统关机
 bool battery_decode(uint16_t soc, uint16_t temperature, uint16_t voltage, uint16_t current, uint16_t cycles, struct battery_state *state);
 
+// 要连着看几次读数才能下的结论。每读到一次有效的数据调用一次，只有一次异常时不改变
+//   - 接着电源不等于在充电：用电比充电器给的多时，电量仍在减少；
+//   - 电量耗尽：看电量计的原始读数和电压，不看取整后的百分比。阈值是三星设备树里的 sw_v_empty_voltage 和 sw_v_empty_recover_voltage
+enum { BATTERY_READINGS = 3, BATTERY_NOISE = 50, BATTERY_EMPTY = 3200, BATTERY_NOT_EMPTY = 3480 };   // 次、毫安、毫伏、毫伏
+struct battery_tracker {
+  bool connected, charging;
+  unsigned against, empty;   // 与现在的结论相反、已经耗尽的读数连续有几次
+};
+void battery_track(struct battery_tracker *tracker, struct battery_state *state, bool connected);
+
 // ---- 按键 ----
 
 // 按键去抖：连续两次读到相同的值才算数。有变化时返回 true，*stable 是新的状态
@@ -34,6 +45,9 @@ bool buttons_changed(struct button_filter *filter, uint8_t sample, uint8_t *stab
 
 // ---- 时钟 ----
 
+// 计数器的四个字节不是同时读出的，连续两次读成功并且相同才算数。试几次都不行时返回 false，这时不能设置时间
+typedef bool (*clock_reader)(void *context, uint32_t *counter);
+bool clock_counter(clock_reader read, void *context, uint32_t *counter);
 // 时钟计数加上偏移得到 UTC 秒数。结果不在 2026 到 2099 年之间时返回 0
 uint64_t clock_seconds(uint32_t counter, uint32_t offset);
 

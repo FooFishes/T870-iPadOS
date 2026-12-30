@@ -5,11 +5,25 @@
 bool battery_decode(uint16_t soc, uint16_t temperature, uint16_t voltage, uint16_t current, uint16_t cycles, struct battery_state *state) {
   int percent = (soc + 128) >> 8;                       // 每格 1/256 %
   state->percent = percent < 1 ? 1 : percent > 100 ? 100 : percent;
+  state->raw = soc;
   state->millivolts = voltage * 5 / 64;                 // 每格 78.125 µV
   state->milliamps = (int16_t)current * 25 / 32;
   state->tenths = (int16_t)temperature * 10 / 256;      // 每格 1/256 度
   state->cycles = cycles / 100;                         // 每格 1 %
   return soc <= 110 << 8 && state->millivolts >= 2800 && state->millivolts <= 4600 && state->tenths > -300 && state->tenths < 900;
+}
+
+void battery_track(struct battery_tracker *t, struct battery_state *state, bool connected) {
+  // 刚插上时充电器还在协商，电流可能仍是负的，先当作在充电
+  if (connected != t->connected) { t->connected = t->charging = connected; t->against = 0; }
+  const bool opposite = connected && (t->charging ? state->milliamps < -BATTERY_NOISE : state->milliamps > BATTERY_NOISE);
+  t->against = opposite ? t->against + 1 : 0;
+  if (t->against >= BATTERY_READINGS) { t->charging = !t->charging; t->against = 0; }
+
+  const bool low = state->millivolts < BATTERY_EMPTY || (state->raw < 128 && state->millivolts < BATTERY_NOT_EMPTY);
+  if (!low || state->milliamps >= 0) t->empty = 0;
+  else if (t->empty < BATTERY_READINGS) t->empty++;
+  if (t->empty == BATTERY_READINGS) state->percent = 0;
 }
 
 // ---- 按键 ----
@@ -23,6 +37,14 @@ bool buttons_changed(struct button_filter *filter, uint8_t sample, uint8_t *stab
 }
 
 // ---- 时钟 ----
+
+bool clock_counter(clock_reader read, void *context, uint32_t *counter) {
+  for (int i = 0; i < 5; i++) {
+    uint32_t first, second;
+    if (read(context, &first) && read(context, &second) && first == second) { *counter = first; return true; }
+  }
+  return false;
+}
 
 uint64_t clock_seconds(uint32_t counter, uint32_t offset) {
   uint64_t seconds = (uint64_t)counter + offset;
