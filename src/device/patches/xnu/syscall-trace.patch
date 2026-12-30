@@ -1,35 +1,51 @@
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
-@@ -177,5 +177,14 @@
+@@ -177,5 +177,24 @@
  	AUDIT_SYSCALL_ENTER(code, proc, uthread);
-+	/* package/Gts7lPlatform/SyscallTrace.cpp，由启动参数 gts7l-trace 和 gts7l-stuck 打开 */
++	/* package/Gts7lPlatform/SyscallTrace.cpp，由启动参数 gts7l-trace、gts7l-paths 和 gts7l-stuck 打开，平时只多一次判断。
++	 * 328 是 __pthread_kill，程序中止时用它记下原因，始终打开 */
++	extern unsigned int gts7l_tracing;
 +	extern void gts7l_trace_syscall(int, int, const void *, long long, const uint64_t *);
 +	extern void gts7l_stuck_enter(int, const void *, const uint64_t *);
 +	extern void gts7l_stuck_exit(void);
-+	const uint64_t caller[] = {get_saved_state_pc(state), get_saved_state_lr(state), get_saved_state_fp(state)};
-+	gts7l_trace_syscall(0, code, &uthread->uu_arg[0], 0, caller);
-+	gts7l_stuck_enter(code, &uthread->uu_arg[0], caller);
++	const bool traced = __improbable(gts7l_tracing != 0 || code == 328);
++	uint64_t caller[3];
++	if (traced) {
++		caller[0] = get_saved_state_pc(state);
++		caller[1] = get_saved_state_lr(state);
++		caller[2] = get_saved_state_fp(state);
++		gts7l_trace_syscall(0, code, &uthread->uu_arg[0], 0, caller);
++		gts7l_stuck_enter(code, &uthread->uu_arg[0], caller);
++	}
  	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
-+	gts7l_stuck_exit();
-+	gts7l_trace_syscall(1, code, &uthread->uu_arg[0], error ? -(long long)error : *(long long *)&uthread->uu_rval[0], caller);
++	if (traced) {
++		gts7l_stuck_exit();
++		gts7l_trace_syscall(1, code, &uthread->uu_arg[0], error ? -(long long)error : *(long long *)&uthread->uu_rval[0], caller);
++	}
  	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
  
  #if CONFIG_MACF
 diff --git a/osfmk/arm64/bsd_arm64.c b/osfmk/arm64/bsd_arm64.c
 --- a/osfmk/arm64/bsd_arm64.c
 +++ b/osfmk/arm64/bsd_arm64.c
-@@ -278,7 +278,13 @@
+@@ -278,7 +278,19 @@
  #endif /* CONFIG_DEBUG_SYSCALL_REJECTION */
  
  
 +	/* package/Gts7lPlatform/SyscallTrace.cpp，由启动参数 gts7l-stuck 打开 */
++	extern unsigned int gts7l_tracing;
 +	extern void gts7l_stuck_enter(int, const void *, const uint64_t *);
 +	extern void gts7l_stuck_exit(void);
-+	const uint64_t caller[] = {get_saved_state_pc(state), get_saved_state_lr(state), get_saved_state_fp(state)};
-+	gts7l_stuck_enter(-call_number, &args, caller);
++	const bool traced = __improbable(gts7l_tracing != 0);
++	if (traced) {
++		const uint64_t caller[] = {get_saved_state_pc(state), get_saved_state_lr(state), get_saved_state_fp(state)};
++		gts7l_stuck_enter(-call_number, &args, caller);
++	}
  	retval = mach_call(&args);
-+	gts7l_stuck_exit();
++	if (traced) {
++		gts7l_stuck_exit();
++	}
  
  skip_machcall:
  

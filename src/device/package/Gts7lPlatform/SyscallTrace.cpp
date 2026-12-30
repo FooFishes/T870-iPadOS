@@ -16,6 +16,7 @@ extern "C" {
 #include <sys/systm.h>
 
 void gts7l_trace_syscall (int done, int code, const void *arguments, long long result, const uint64_t *caller);
+unsigned int  gts7l_tracing;   // 有一项跟踪打开。系统调用的入口先看它，见 patches/xnu/syscall-trace.patch
 }
 
 static const int  mFrameCount = 28;
@@ -156,6 +157,7 @@ extern "C" void gts7l_trace_start (void)
     *colon = 0;
     mPathText = (size_t)(colon + 1 - mPathWatch);
   }
+  if ((mLastPid != 0) || (mPathText != 0)) { gts7l_tracing = 1; }
 }
 
 // ---- 停住的线程 ----
@@ -278,6 +280,7 @@ extern "C" void gts7l_stuck_start (void)
   mWaiting = static_cast<Waiting *> (IOMallocZero (sizeof (Waiting) * mWaitingCount));
   if ((mWaiting != nullptr) && (kernel_thread_start (ReportWaiting, nullptr, &thread) == KERN_SUCCESS)) {
     thread_deallocate (thread);
+    gts7l_tracing = 1;
     IOLog ("Gts7lPlatform: watching %s\n", mNames);
   }
 }
