@@ -87,20 +87,34 @@ void keepSyncing (void *, wait_result_t)
   }
 }
 
-// 还挂着的可写卷。vfs_iterate 会跳过正在卸载的，所以只有走完了 reboot 才能用它下结论
-int countWritable (mount_t mount, void *count)
+// 挂着的卷。除了 devfs，可写的都算，不靠来源的名字判断。正在卸载的会被 vfs_iterate 跳过，所以只有走完了 reboot 才能用它下结论
+struct Volumes { unsigned total, writable; bool name; };
+int countVolume (mount_t mount, void *result)
 {
-  if (!vfs_isrdonly (mount) && strncmp (vfs_statfs (mount)->f_mntfromname, "/dev/disk", 9) == 0) {
-    LOG ("%s is still mounted", vfs_statfs (mount)->f_mntonname);
-    ++*static_cast<unsigned *> (count);
-  }
+  auto        *volumes = static_cast<Volumes *> (result);
+  const auto  *about = vfs_statfs (mount);
+  volumes->total++;
+  if (vfs_isrdonly (mount) || strcmp (about->f_fstypename, "devfs") == 0) { return VFS_RETURNED; }
+  volumes->writable++;
+  if (volumes->name) { LOG ("%s (%s) is still mounted", about->f_mntonname, about->f_fstypename); }
   return VFS_RETURNED;
 }
+Volumes countVolumes (bool name)
+{
+  Volumes  volumes = {0, 0, name};
+  vfs_iterate (VFS_ITERATE_NOSKIP_UNMOUNT, countVolume, &volumes);
+  return volumes;
+}
+unsigned  writableBefore;                    // 开始卸载之前有几个可写的卷
 
 // 最后一步自己也停住时的紧急退路，不是正常的关机：数据没有确认写完，标记也没有清。正常情况下早就断电了
 void overdue (thread_call_param_t restart, thread_call_param_t)
 {
-  LOG ("EMERGENCY: the last step is stuck at: %s; cutting the power although nothing is confirmed", step);
+  uint64_t  commands;
+  uint32_t  accepted;
+  const bool  storage = gts7l_ufs_progress (&commands, &accepted);
+  LOG ("EMERGENCY: the last step is stuck at: %s; storage %s, %u requests waiting; cutting the power although nothing is confirmed",
+       step, storage ? "working" : "NOT working", accepted);
   gts7l_last_write (restart ? kPERestartCPU : kPEHaltCPU, "NOT confirmed, the last step was stuck", stage ? stage : "not unmounted", false);
   gts7l_cut_power (restart != nullptr);
 }
@@ -173,7 +187,10 @@ extern "C" void gts7l_shutdown_stage (int howto, const char *name)
   stages = stages + 1;
   LOG ("shutdown: %s, howto 0x%x, %llu ms after it began", name, howto, began ? milliseconds () - began : 0);
   // 之后就没有地方可写了：把攒着的状态记录写完
-  if (strcmp (name, "unmounting volumes") == 0) { gts7l_health_stop (1000); }
+  if (strcmp (name, "unmounting volumes") == 0) {
+    gts7l_health_stop (1000);
+    writableBefore = countVolumes (false).writable;
+  }
 }
 
 extern "C" int gts7l_finish (unsigned type, enum finish_by by)
@@ -195,12 +212,15 @@ extern "C" int gts7l_finish (unsigned type, enum finish_by by)
   step = "the health log";
   if (!gts7l_health_stop (3000)) { LOG ("the health log is still being written"); }
   const char  *volumes = stage && by != FINISH_TEST ? stage : "in use";
+  bool  unmounted = false;
   if (by == FINISH_SYSTEM) {
-    unsigned  writable = 0;
-    vfs_iterate (VFS_ITERATE_NOSKIP_UNMOUNT, countWritable, &writable);
-    volumes = writable ? "STILL MOUNTED" : "unmounted";
+    static const char *const     words[] = {"unknown", "STILL MOUNTED", "unmounted"};
+    const Volumes                now = countVolumes (true);
+    const enum shutdown_volumes  state = shutdown_volumes (writableBefore, now.total, now.writable);
+    LOG ("%u writable volumes before unmounting, now %u of %u", writableBefore, now.writable, now.total);
+    volumes = words[state];
+    unmounted = state == SHUTDOWN_UNMOUNTED;
   }
-  const bool  unmounted = by == FINISH_SYSTEM && strcmp (volumes, "unmounted") == 0;
   step = "closing the storage";
   const char  *problem = gts7l_ufs_close (6000);
   if (!problem) { problem = unsettled; }

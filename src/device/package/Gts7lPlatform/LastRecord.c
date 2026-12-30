@@ -1,6 +1,5 @@
 // 见 LastRecord.h
 #include "LastRecord.h"
-#include <stdbool.h>
 
 #define LENGTH(text) (sizeof(text) - 1)
 static const char cut[] = "[older lines left out]\n";
@@ -38,4 +37,18 @@ void last_keep(uint8_t *area, size_t size) {
     }
   }
   __builtin_memset(area + length, '\n', size - length);
+}
+
+static bool change(struct last_gate *g, uint32_t from, uint32_t to) {
+  return __atomic_compare_exchange_n(&g->state, &from, to, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+void last_ready(struct last_gate *g) { change(g, LAST_OFF, LAST_READY); }
+bool last_clear_begin(struct last_gate *g) { return change(g, LAST_READY, LAST_CLEARING); }
+void last_clear_end(struct last_gate *g) { change(g, LAST_CLEARING, LAST_READY); }
+
+enum last_state last_take(struct last_gate *g, bool force) {
+  if (change(g, LAST_READY, LAST_TAKEN) || (force && change(g, LAST_CLEARING, LAST_TAKEN))) return LAST_TAKEN;
+  // 刚才还在清空、现在已经做完时，也请调用者再来一次
+  const uint32_t state = __atomic_load_n(&g->state, __ATOMIC_SEQ_CST);
+  return state == LAST_CLEARING || state == LAST_READY ? LAST_CLEARING : LAST_OFF;
 }

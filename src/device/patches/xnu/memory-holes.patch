@@ -20,7 +20,7 @@
  
  /*
   * Bounds of the kernelcache; used for accounting.
-@@ -1483,6 +1496,126 @@
+@@ -1483,6 +1496,129 @@
  
  SECURITY_READ_ONLY_LATE(static unsigned int) ptov_index = 0;
  
@@ -75,7 +75,6 @@
 +	DTEntry chosen;
 +	const uint8_t *list = NULL;
 +	unsigned int list_size;
-+	uint64_t listed = 0;
 +
 +	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
 +	    SecureDTGetProperty(chosen, "darwinboot-memory-excluded", (void const **)&list, &list_size) != kSuccess) {
@@ -90,7 +89,6 @@
 +
 +		memcpy(&base, list + at, sizeof(base));         /* only aligned to 4 bytes */
 +		memcpy(&size, list + at + 8, sizeof(size));
-+		listed += size;
 +		if (size == 0 || base >= last || base + size <= gPhysBase) {
 +			continue;
 +		}
@@ -116,24 +114,29 @@
 +	memory_hole_bytes = arm_vm_memory_hole_bytes(gPhysBase);
 +
 +	/*
-+	 * With an entry missing the kernel would hand out memory that the firmware still uses, or that does not exist,
-+	 * and corrupt something much later. Two independent checks: DarwinBoot also passes the number of usable bytes in
-+	 * the boot arguments, and board.toml names the ranges of this board that must never be used.
++	 * With an entry missing, misplaced or counted twice the kernel would hand out memory that the firmware still uses,
++	 * or that does not exist, and corrupt something much later. Two independent checks: what is left after clipping and
++	 * merging must not be more than DarwinBoot counted as usable in the boot arguments, and it must not touch the ranges
++	 * that board.toml names. A window of more than 4 GiB is only used with that list.
 +	 */
-+	if (mem_size > 0x100000000ULL && args->memSizeActual != args->memSize - listed) {
-+		panic("the list of reserved memory is incomplete: 0x%llx of 0x%llx bytes are usable, it leaves 0x%llx",
-+		    (unsigned long long)args->memSizeActual, (unsigned long long)args->memSize, (unsigned long long)(args->memSize - listed));
++	if (mem_size > 0x100000000ULL && mem_size - memory_hole_bytes > args->memSizeActual) {
++		panic("the list of reserved memory is incomplete: it leaves 0x%llx bytes, but only 0x%llx are usable",
++		    (unsigned long long)(mem_size - memory_hole_bytes), (unsigned long long)args->memSizeActual);
 +	}
-+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
-+	    SecureDTGetProperty(chosen, "gts7l-memory-reserved", (void const **)&list, &list_size) == kSuccess) {
-+		for (unsigned int at = 0; at + 16 <= list_size; at += 16) {
-+			uint64_t base, end;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "gts7l-memory-reserved", (void const **)&list, &list_size) != kSuccess) {
++		list_size = 0;
++	}
++	if (list_size % 16 != 0 || (list_size == 0 && mem_size > 0x100000000ULL)) {
++		panic("the ranges of this board that must not be used are %s", list_size ? "damaged" : "missing");
++	}
++	for (unsigned int at = 0; at + 16 <= list_size; at += 16) {
++		uint64_t base, end;
 +
-+			memcpy(&base, list + at, sizeof(base));
-+			memcpy(&end, list + at + 8, sizeof(end));
-+			if (!arm_vm_memory_covered(base, end)) {
-+				panic("memory 0x%llx to 0x%llx must not be used, but is not on the list", (unsigned long long)base, (unsigned long long)end);
-+			}
++		memcpy(&base, list + at, sizeof(base));
++		memcpy(&end, list + at + 8, sizeof(end));
++		if (base >= end || !arm_vm_memory_covered(base, end)) {
++			panic("memory 0x%llx to 0x%llx must not be used, but is not on the list", (unsigned long long)base, (unsigned long long)end);
 +		}
 +	}
 +
@@ -147,7 +150,7 @@
  #define ROUND_L1(addr) (((addr) + ARM_TT_L1_OFFMASK) & ~(ARM_TT_L1_OFFMASK))
  #define ROUND_TWIG(addr) (((addr) + ARM_TT_TWIG_OFFMASK) & ~(ARM_TT_TWIG_OFFMASK))
  
-@@ -1514,7 +1647,22 @@
+@@ -1514,7 +1650,22 @@
  	assert((temp_ptov_table[ptov_index].va & ARM_PGMASK) == 0);
  	temp_ptov_table[ptov_index].len = round_page(len);
  	pa_offset = temp_ptov_table[ptov_index].va - orig_va;
@@ -171,7 +174,7 @@
  	++ptov_index;
  }
  
-@@ -1945,6 +2093,7 @@
+@@ -1945,6 +2096,7 @@
  	 * to trampoline to KVA. this requires only 3 pages to stay resident.
  	 */
  	first_avail_phys = avail_start = args->topOfKernelData;
@@ -179,7 +182,7 @@
  
  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
  	arm_replace_identity_map();
-@@ -2207,8 +2356,8 @@
+@@ -2207,8 +2359,8 @@
  		flush_mmu_tlb();
  	}
  

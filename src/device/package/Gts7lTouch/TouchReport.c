@@ -148,4 +148,9 @@ bool buttons_report(const struct button_mixer *m, uint8_t *report) {
   return *report != m->reported;
 }
 
-void buttons_delivered(struct button_mixer *m, uint8_t report) { m->reported = report; }
+void buttons_delivered(struct button_mixer *m, uint8_t report) { m->reported = report; m->failures = 0; }
+
+unsigned buttons_refused(struct button_mixer *m) {
+  if (m->failures < 5) m->failures++;
+  return 25u << m->failures;                      // 50 毫秒开始，最长 800 毫秒
+}

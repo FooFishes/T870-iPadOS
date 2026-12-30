@@ -74,11 +74,13 @@ bool touch_double_tap(struct double_tap *t, const struct nvt_contact *contacts, 
 
 // 按键有几个来源，各自记着自己按住的键，合起来才是交给系统的状态。这样双击唤醒松开主屏幕键时，不会把正按着的实体按键也松开
 enum button_source { BUTTONS_KEYS, BUTTONS_DOUBLE_TAP, BUTTONS_SCRIPT, BUTTON_SOURCES };
-struct button_mixer { uint8_t held[BUTTON_SOURCES], reported; };
+struct button_mixer { uint8_t held[BUTTON_SOURCES], reported, failures; };
 uint8_t buttons_held(const struct button_mixer *m);
-// 与上次交付的不同时返回 true，*report 是要发送的内容。系统收下以后再调用 buttons_delivered，否则下次还会给出
+// 与上次交付的不同时返回 true，*report 是要发送的内容。系统收下以后调用 buttons_delivered。没有收下时调用 buttons_refused，
+// 它返回多少毫秒以后再试：按键不再变化时没有别的机会，丢掉的如果是松开，系统会以为一直按着
 bool buttons_report(const struct button_mixer *m, uint8_t *report);
 void buttons_delivered(struct button_mixer *m, uint8_t report);
+unsigned buttons_refused(struct button_mixer *m);
 
 #ifdef __cplusplus
 }
