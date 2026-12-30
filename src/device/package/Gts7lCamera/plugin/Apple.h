@@ -1,4 +1,4 @@
-// 插件用到的系统接口。没有苹果的开发包，所以只把需要的几十个函数在这里声明一遍，链接时由 stubs.py 生成对应的符号表。
+// 插件用到的系统接口。没有苹果的开发包，所以只把需要的几十个函数在这里声明一遍，链接时由 build.py 生成对应的符号表。
 // 结构和编号来自苹果公开的头文件（CMBaseObject.h、CMTime.h、CVPixelBuffer.h）；
 // FigCapture 开头的几个没有公开，来自对 CMCapture 的反汇编
 #pragma once

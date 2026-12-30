@@ -43,7 +43,7 @@ def embed(files, target):
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     platform, ufs = device('build-gts7l-platform.py'), device('build-gts7l-ufs.py')
-    plugin, profile = load(SOURCE / 'plugin/build.py').build(OUT / 'plugin')
+    files = load(SOURCE / 'plugin/build.py').build(OUT / 'plugin')
     objects = [OUT / f'{name}.o' for name in (*CORE, *DRIVER)]
     for target in objects:
         if target.stem in CORE:
@@ -51,7 +51,7 @@ def main():
         else:
             ufs.compile_object(platform, SOURCE / f'{target.stem}.cpp', target)
     objects.append(OUT / 'files.o')
-    embed({'plugin': plugin, 'profile': profile}, objects[-1])
+    embed(files, objects[-1])
     archive = OUT / 'libGts7lCamera.a'
     archive.unlink(missing_ok=True)
     subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects], check=True)

@@ -7,7 +7,8 @@ extern "C" {
 #include <sys/fcntl.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
-extern const uint8_t gts7l_camera_plugin_start[], gts7l_camera_plugin_end[], gts7l_camera_profile_start[], gts7l_camera_profile_end[];
+extern const uint8_t gts7l_camera_plugin_start[], gts7l_camera_plugin_end[], gts7l_camera_profile_start[], gts7l_camera_profile_end[],
+    gts7l_camera_check_start[], gts7l_camera_check_end[];
 const char *gts7l_camera_folder(unsigned number, const char **point);
 void gts7l_camera_write(void);
 }
@@ -17,15 +18,19 @@ struct File { const char *path; const uint8_t *start, *end; };
 const File files[] = {
   {"/private/var/ngpu/camera/plugin/H13ISP.mediacapture", gts7l_camera_plugin_start, gts7l_camera_plugin_end},
   {"/private/var/ngpu/camera/profile/AVCaptureSession.plist", gts7l_camera_profile_start, gts7l_camera_profile_end},
+  {"/private/var/ngpu/camera/check/familynotificationd", gts7l_camera_check_start, gts7l_camera_check_end},
 };
 // CMCapture 把相机列表存在这里，只要系统版本不变就一直用旧的，里面没有我们的相机。换成空表，它会重新生成
 const char cache[] = "/private/var/mobile/Library/Preferences/com.apple.cameracapture.volatile.plist";
 const char empty[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict/></plist>\n";
 
-bool enabled() {
+bool enabled(const char *name) {
   unsigned level = 0;
-  return PE_parse_boot_argn("gts7l-camera", &level, sizeof(level)) && level;
+  return PE_parse_boot_argn(name, &level, sizeof(level)) && level;
 }
+
+// 测试程序（check/Check.c）排在最后，只在 gts7l-camera-check=1 时使用
+constexpr char checkArgument[] = "gts7l-camera-check";
 
 bool same(vnode_t node, const File &f, vfs_context_t context) {
   vnode_attr attributes;
@@ -78,8 +83,10 @@ extern "C" const char *gts7l_camera_folder(unsigned number, const char **point) 
     {"/private/var/ngpu/camera", nullptr},
     {"/private/var/ngpu/camera/plugin", "/System/Library/MediaCapture"},
     {"/private/var/ngpu/camera/profile", "/System/Library/PrivateFrameworks/CMCapture.framework/J120"},
+    {"/private/var/ngpu/camera/check", "/System/Library/PrivateFrameworks/FamilyNotification.framework"},
   };
-  if (number >= sizeof(folders) / sizeof(*folders) || !enabled()) return nullptr;
+  constexpr unsigned count = sizeof(folders) / sizeof(*folders);
+  if (number >= count || !enabled("gts7l-camera") || (number == count - 1 && !enabled(checkArgument))) return nullptr;
   *point = folders[number][1];
   return folders[number][0];
 }
@@ -87,6 +94,7 @@ extern "C" const char *gts7l_camera_folder(unsigned number, const char **point) 
 extern "C" void gts7l_camera_write(void) {
   vfs_context_t context = vfs_context_kernel();
   for (const File &f : files) {
+    if (f.start == gts7l_camera_check_start && !enabled(checkArgument)) continue;
     const int error = f.start == f.end ? ENOENT : write(f, 0755, 0, context);
     LOG("%s: %s (%d)", f.path, error < 0 ? "written" : error ? "failed" : "unchanged", error);
   }
