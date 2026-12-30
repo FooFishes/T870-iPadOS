@@ -5,6 +5,7 @@
 
 由 build.sh 在每次编译内核时调用，每次用一个新目录。三样一起编译进内核（build-gts7l-ufs.py），打包时再从内核里取信任列表
 （src/uefi/build.sh），所以镜像和信任列表总是出自同一个 IPSW。"""
+from hashlib import sha384
 from pathlib import Path
 import plistlib
 import sys
@@ -19,12 +20,12 @@ PROGRAM = '/usr/libexec/webbookmarksd'      # 取它来确认镜像里真的是�
 
 
 def members(ipsw):
-    """清单里这个镜像和它的信任列表在 IPSW 中的路径。各机型的条目相同，不同时不猜。"""
+    """清单里这个镜像和它的信任列表，各是（在 IPSW 中的路径，SHA-384）。各机型的条目相同，不同时不猜。"""
     found = set()
     for identity in plistlib.loads(ipsw.read('BuildManifest.plist'))['BuildIdentities']:
         have = [part for part in PARTS if part in identity['Manifest']]
         if have:
-            found.add(tuple(identity['Manifest'][part]['Info']['Path'] if part in have else None for part in PARTS))
+            found.add(tuple((entry['Info']['Path'], entry['Digest']) if (entry := identity['Manifest'].get(part)) else None for part in PARTS))
     if len(found) != 1 or None in next(iter(found)):
         sys.exit(f'IPSW 的清单里，App Cryptex 和信任列表应当正好是一组：{sorted(map(str, found))}')
     return found.pop()
@@ -44,8 +45,11 @@ def extract(source, folder):
     if any(folder.iterdir()):
         sys.exit(f'{folder} 不是空目录')
     with zipfile.ZipFile(source) as ipsw:
-        names = members(ipsw)
-        image, trust = map(ipsw.read, names)       # 长度或 CRC 不对时这里就会出错
+        names, digests = zip(*members(ipsw))
+        image, trust = parts = [ipsw.read(name) for name in names]
+    for name, data, digest in zip(names, parts, digests):
+        if sha384(data).digest() != digest:
+            sys.exit(f'{name} 与清单里的摘要不符')
     (folder / 'image').write_bytes(image)
     volume = apfs.Volume(folder / 'image')
     if len(image) % apfs.BLOCK or volume.name != 'AppCryptex' or not has(volume, PROGRAM):

@@ -1066,3 +1066,13 @@ extern "C" int gts7l_app_image_device(dev_t *device, char *path, size_t size) {
   if (imageSize()) root_uuid_text(gts7l_app_uuid_start, uuid);
   return volumeDevice(&imageState, [](const Gts7lUfsDisk *disk) { return disk->isImage(); }, uuid, device, path, size);
 }
+
+// 供补丁 verified-volume.patch 使用：设备是不是在自带的镜像上。它的内容在编译时与苹果清单里的摘要核对过，之后和内核在一起，只读，与内核一样可信
+extern "C" int gts7l_app_image_trusted(dev_t device) {
+  IOService *media = onlyMedia([&](IOService *m) { dev_t d; return deviceOfMedia(m, &d) && d == device; });
+  bool own = false;
+  for (IOService *p = media; p && !own; p = p->getProvider())
+    if (auto *disk = OSDynamicCast(Gts7lUfsDisk, p)) own = disk->isImage();
+  OSSafeReleaseNULL(media);
+  return own;
+}
