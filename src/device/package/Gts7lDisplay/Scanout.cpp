@@ -51,8 +51,8 @@ void gts7l_scanout_show_first(void);
 void gts7l_scanout_report(void);
 uint64_t gts7l_scanout_offset(void);
 bool gts7l_scanout_claim(unsigned slot);
-void gts7l_scanout_ready(unsigned slot);
 bool gts7l_scanout_vacate(unsigned slot);
+void gts7l_scanout_finish(unsigned slot, bool ok);
 }
 
 namespace {
@@ -169,7 +169,7 @@ void show(uint64_t frame, uint64_t row) {
 }
 
 void showCopy(uint32_t which) {
-  if (const uint64_t frame = firstFrame + which * frameBytes; frame != screen.newest()) show(frame, firstRow);
+  if (const uint64_t frame = firstFrame + which * frameBytes; frame != screen.newest().at) show(frame, firstRow);
 }
 
 uint64_t untilRefresh() { return framePeriod * (totalLines - min(dpu.read(panel + kPanelLines), totalLines)) / totalLines; }
@@ -231,7 +231,7 @@ bool backendPresent(void *, const native_dpu::LayerDesc *layer, uint32_t count, 
   // 因此不能停在原来的画面上，要换到引导程序留下的内存，它一直有效
   IOLockLock(lock);
   turn.cancel();
-  usable = usable && windows.usable(layer->iova);
+  usable = usable && windows.usable(layer->iova, layer->stride * screen.lines);
   show(usable ? layer->iova : firstFrame, usable ? layer->stride : firstRow);
   IOLockUnlock(lock);
   if (!usable) {
@@ -375,8 +375,10 @@ void gts7l_scanout_start(uint64_t base, uint64_t rowBytes, uint64_t rows) {
   uint32_t mode = 0;
   if (!PE_parse_boot_argn("gts7l-flip", &mode, sizeof(mode)) || !mode || !isThisChip()) return;
   if (!dpu.adopt(mapPhysical(controller, controllerBytes, 0))) { LOG("cannot map"); return; }
-  firstFrame = screen.scanning = base;
+  firstFrame = base;
   firstRow = rowBytes;
+  screen.scanning = {base, rowBytes};
+  screen.lines = rows;
   frameBytes = round_page_64(rowBytes * rows);
   logState();
   lock = IOLockAlloc();
@@ -403,42 +405,44 @@ void gts7l_scanout_show_first(void) {
   IOLockUnlock(lock);
 }
 
-// 准备改这个窗口的映射。返回 false 表示屏幕还在用它，或者已经排在后面要用；返回 true 以后它不能显示，直到映射改好
+// 占有这个窗口，准备改它的映射。返回 false 表示屏幕还在用它、已经排在后面要用，或者别人正在改。
+// 返回 true 以后它不能显示，直到 gts7l_scanout_finish
 bool gts7l_scanout_claim(unsigned slot) {
   if (!active) return true;
   IOLockLock(lock);
   settle();
-  const bool free = !screen.used(handoff::Windows::address(slot));
-  if (free) windows.close(slot);
+  const bool free = !(windows.changing >> slot & 1) && !screen.used(handoff::Windows::address(slot), handoff::Windows::bytes);
+  if (free) windows.change(slot);
   IOLockUnlock(lock);
   return free;
 }
 
-void gts7l_scanout_ready(unsigned slot) {
-  if (!active) return;
-  IOLockLock(lock);
-  windows.open(slot);
-  IOLockUnlock(lock);
-}
-
-// 这个窗口里的内存马上要还给系统：等到屏幕不再读它。返回 false 表示等不到，屏幕还会接着读
+// 占有这个窗口，并等到屏幕不再读它，因为里面的内存马上要还给系统。返回 false 表示等不到，屏幕还会接着读。用完也要 gts7l_scanout_finish
 bool gts7l_scanout_vacate(unsigned slot) {
   if (!active) return true;
   const uint64_t at = handoff::Windows::address(slot);
   IOLockLock(lock);
-  windows.close(slot);
+  windows.change(slot);
   settle();
-  if (screen.newest() == at) show(firstFrame, firstRow);
-  const bool left = waitFor([at] { return !screen.used(at); });
+  if (screen.covers(screen.newest(), at, handoff::Windows::bytes)) show(firstFrame, firstRow);
+  const bool left = waitFor([at] { return !screen.used(at, handoff::Windows::bytes); });
   IOLockUnlock(lock);
   return left;
+}
+
+// 不再占有。ok 表示映射已经改好，可以显示
+void gts7l_scanout_finish(unsigned slot, bool ok) {
+  if (!active) return;
+  IOLockLock(lock);
+  windows.finish(slot, ok);
+  IOLockUnlock(lock);
 }
 
 // 截图用：正在显示的画面离第一块多远
 uint64_t gts7l_scanout_offset(void) {
   if (!active) return 0;
   IOLockLock(lock);
-  const uint64_t shown = screen.newest();
+  const uint64_t shown = screen.newest().at;
   IOLockUnlock(lock);
   if (shown >= firstFrame && shown < firstFrame + 2 * frameBytes) return shown - firstFrame;
   native_legacy_direct_snapshot();

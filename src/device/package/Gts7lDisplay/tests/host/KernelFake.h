@@ -28,7 +28,14 @@ struct OSObject { void release() {} void retain() {} };
 struct OSData : OSObject { const void *getBytesNoCopy() { return "qcom,sm8250-ufshc"; } size_t getLength() { return 18; } };
 struct OSDictionary : OSObject {};
 struct IOMemoryMap : OSObject { uint64_t getVirtualAddress(); };
-struct IOMemoryDescriptor : OSObject {};
+// 只计数：wired 是固定了几次，为 0 时内存就可能还给系统
+struct IOMemoryDescriptor : OSObject {
+  int wired = 0, held = 0;
+  IOReturn prepare() { wired++; return kIOReturnSuccess; }
+  IOReturn complete() { wired--; return kIOReturnSuccess; }
+  void retain() { held++; }
+  void release() { held--; }
+};
 struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
   static IOBufferMemoryDescriptor *inTaskWithOptions(task_t, IOOptionBits, uint64_t, uint64_t);
   uint64_t getPhysicalSegment(uint64_t, IOByteCount *, uint32_t);

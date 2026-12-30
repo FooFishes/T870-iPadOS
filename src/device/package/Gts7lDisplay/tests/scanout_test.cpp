@@ -2,8 +2,8 @@
 // 也不能还给系统；组件没有收下的画面不能显示。
 // 时间只在驱动等待和测试推进时前进。编译方法见 run.sh
 #include <cstdlib>
+#include <initializer_list>
 #include <map>
-#include <set>
 #include <vector>
 #include "KernelFake.h"
 // 电脑上没有这条屏障指令，去掉
@@ -11,7 +11,7 @@
 #include "../Scanout.cpp"
 #undef __asm__
 
-extern "C" uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
+extern "C" uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count, IOMemoryDescriptor *memory);
 extern "C" void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) __attribute__((weak));
 
 namespace {
@@ -38,10 +38,15 @@ struct Smmu {
   uint64_t translate(uint64_t at) { return used.empty() ? at : (*leaf(used.data(), at) & 0xfffffffff000) + (at & 4095); }
 } smmu;
 
+// 系统的画面，每块固定在自己的位置。没有人固定住时就算还给了系统
+constexpr uint64_t surfaceBase = 0x880000000, surfaceStep = 0x2000000;
+IOMemoryDescriptor surfaces[64];
+uint64_t place(const IOMemoryDescriptor *s) { return surfaceBase + static_cast<uint64_t>(s - surfaces) * surfaceStep; }
+bool released(uint64_t page) { return page >= surfaceBase && !surfaces[(page - surfaceBase) / surfaceStep].wired; }
+
 // 模拟的面板和控制器：每次刷新时，如果提交过，就换到寄存器里的地址
 struct Panel {
   uint64_t now, spun, scanning, writing, refreshes, overwritten, dangling;
-  std::set<uint64_t> released;                   // 已经还给系统的内存
   std::map<uint64_t, uint64_t> content;          // 每块内存里是第几帧
   uint64_t onScreen;                             // 屏幕上是第几帧
   uint32_t changes;                              // 换过几次画面
@@ -63,7 +68,7 @@ struct Panel {
     gap = now / period - changedAt;
     changedAt = now / period;
   }
-  void look() { overwritten += writing && writing == scanning; dangling += released.count(smmu.translate(scanning)); }
+  void look() { overwritten += writing && writing == scanning; dangling += released(smmu.translate(scanning)); }
   void advance(uint64_t ns) {
     for (const uint64_t end = now + ns; now < end;) {
       const uint64_t next = (now / period + 1) * period;
@@ -85,25 +90,37 @@ struct Component {
 int display;
 const NativeDpuBackendOps *ops;
 uint64_t newest;                                 // 最近画好的一帧
-uint64_t surface[4], nextSurface;                // 每个窗口里的画面在哪里
+IOMemoryDescriptor *surface[4];                  // 每个窗口里的画面
+unsigned nextSurface;
 
 // 组件把另一块画面放进这个窗口：先放开原来的，再映射新的。返回窗口能不能用
+void letGo(unsigned slot) {
+  if (!surface[slot]) return;
+  surface[slot]->complete();
+  surface[slot]->release();
+  surface[slot] = nullptr;
+}
 bool replace(unsigned slot) {
-  const uint64_t old = surface[slot];
-  if (old) {
+  if (surface[slot]) {
     if (native_dpu_set_scanout_slot) native_dpu_set_scanout_slot(slot, 0);
-    lcd.released.insert(old);
+    letGo(slot);
     lcd.look();
   }
-  surface[slot] = 0;
+  while (surfaces[nextSurface % 64].wired) nextSurface++;
+  IOMemoryDescriptor *to = surfaces + nextSurface++ % 64;
   uint64_t pages[4000];
-  const uint64_t to = 0x880000000 + nextSurface++ % 64 * 0x2000000;
-  lcd.released.erase(to);
-  for (unsigned i = 0; i < 4000; i++) pages[i] = to + i * 4096;
-  if (native_ufs_dpu_map(slot, pages, 4000) != window[slot]) { lcd.released.insert(to); return false; }
+  for (unsigned i = 0; i < 4000; i++) pages[i] = place(to) + i * 4096;
+  to->prepare();
+  to->retain();
   surface[slot] = to;
-  return true;
+  if (native_ufs_dpu_map(slot, pages, 4000, to) == window[slot]) return true;
+  letGo(slot);
+  return false;
 }
+// 屏幕是不是在读，或者随时会读这一帧
+bool inUse(uint64_t at) { return screen.used(at, frameLength); }
+// 有人看了一眼上一次切换生效没有
+void glance() { IOLockLock(lock); settle(); IOLockUnlock(lock); }
 
 void boot(uint32_t mode) {
   lcd = {};
@@ -127,7 +144,8 @@ void boot(uint32_t mode) {
   lcd.scanning = base;
   bootMode = mode;
   smmu = {};
-  memset(surface, 0, sizeof surface);
+  for (unsigned i = 0; i < 4; i++) letGo(i);
+  windows = {};
   gts7l_scanout_start(base, 6400, 2560);
   check(active && (mode < 3 || (direct && ops)), "启动");
   for (unsigned i = 0; i < 4 && mode == 3; i++) check(replace(i), "映射窗口");
@@ -235,13 +253,13 @@ void replaced() {
   settleAll();
   lcd.advance(ms);
   for (unsigned i = 1; i < 4; i++) present(window[i]);
-  check(screen.used(window[0]), "屏幕还在读原来的画面");
-  check(screen.used(window[1]), "第一次提交随时可能生效，不能忘记");
-  check(screen.used(window[3]), "最新的画面在等着显示");
+  check(inUse(window[0]), "屏幕还在读原来的画面");
+  check(inUse(window[1]), "第一次提交随时可能生效，不能忘记");
+  check(inUse(window[3]), "最新的画面在等着显示");
   check(!latched(), "没有显示出来之前不能说已经生效");
   settleAll();
-  check(lcd.onScreen == 13 && screen.used(window[3]), "最后显示最新的画面");
-  check(!screen.used(window[0]) && !screen.used(window[1]) && !screen.used(window[2]), "旧的画面都不再使用");
+  check(lcd.onScreen == 13 && inUse(window[3]), "最后显示最新的画面");
+  check(!inUse(window[0]) && !inUse(window[1]) && !inUse(window[2]), "旧的画面都不再使用");
 }
 
 // 面板停住：不能把屏幕上的内存交给插件；继续以后恢复正常
@@ -254,7 +272,7 @@ void frozen() {
   check(lcd.now - began < 70 * ms && stuck == 1, "等待有上限");
   drawFrame(5);
   lcd.frozen = false;
-  for (unsigned i = 0; i < 4; i++) { lcd.advance(period); gts7l_scanout_claim(0); }
+  for (unsigned i = 0; i < 4; i++) { lcd.advance(period); glance(); }
   check(lcd.onScreen == 5, "继续以后显示最新的画面");
   for (unsigned i = 6; i <= 9; i++) check(copyFrame(i, 3 * ms), "继续以后照常");
   lcd.advance(2 * period);
@@ -338,6 +356,64 @@ void unsynced() {
     lcd.advance(1100 * ms);
     check(replace(2) && replace(3), "修好以后恢复");
   }
+}
+
+// 复核里的情况：面板停住，同步也失败。硬件还会读旧画面，而组件照样释放。驱动自己留着引用，确认以后才放开
+void cornered() {
+  for (unsigned slot = 0; slot < 4; slot++)
+    for (const bool panelFirst : {false, true}) {
+      boot(3);
+      lcd.content[window[slot]] = 5;
+      present(window[slot]);
+      settleAll();
+      lcd.frozen = smmu.broken = true;
+      present(base);
+      IOMemoryDescriptor *const old = surface[slot];
+      const unsigned other = (slot + 1) % 4;
+      const uint64_t began = lcd.now;
+      check(!replace(slot) && lcd.now - began < 130 * ms, "等待有上限");
+      check(old->wired == 1 && old->held == 1, "组件释放以后，驱动还留着旧画面");
+      for (unsigned i = 0; i < 5; i++) { lcd.advance(1100 * ms); check(!replace(other), "确认之前不再直接显示"); }
+      check(!lcd.dangling && old->wired == 1, "确认之前一直留着");
+      if (panelFirst) { lcd.frozen = false; lcd.advance(2 * period); check(!replace(slot), "同步没有恢复时仍然不能用"); }
+      else { smmu.broken = false; lcd.advance(1100 * ms); check(replace(other), "同步恢复以后，别的窗口可以用"); }
+      check(!old->wired && !old->held, "屏幕离开或者同步成功以后放开");
+      lcd.frozen = smmu.broken = false;
+      lcd.advance(1100 * ms);
+      check(replace(slot), "都恢复以后照常使用");
+      lcd.content[window[slot]] = 6;
+      present(window[slot]);
+      settleAll();
+      check(lcd.onScreen == 6 && !lcd.dangling, "都恢复以后照常显示");
+    }
+  // 平时不多留：换过很多次以后，只有四个窗口里的画面还固定着，组件和驱动各一次
+  boot(3);
+  for (unsigned i = 0; i < 200; i++) check(replace(i % 4), "换画面");
+  int wired = 0;
+  for (const IOMemoryDescriptor &s : surfaces) wired += s.wired;
+  check(wired == 8, "引用不会越积越多");
+}
+
+// 复核里的情况：显示窗口里靠后的地址；同一个窗口连续申请两次。组件现在不会这样做
+void overlaps() {
+  boot(3);
+  for (unsigned slot = 0; slot < 4; slot++) {
+    present(window[slot] + 4096);
+    settleAll();
+    check(screen.newest().at == window[slot] + 4096 && !gts7l_scanout_claim(slot), "只要有一部分在屏幕上，窗口就在用");
+    present(base);
+    settleAll();
+    check(gts7l_scanout_claim(slot) && !gts7l_scanout_claim(slot), "正在改的窗口不能再申请");
+    present(window[slot]);
+    settleAll();
+    check(screen.newest().at == base, "正在改的窗口不显示");
+    gts7l_scanout_finish(slot, true);
+    check(gts7l_scanout_claim(slot), "改完以后又可以申请");
+    gts7l_scanout_finish(slot, true);
+  }
+  present(window[1] + (20u << 20));
+  settleAll();
+  check(screen.newest().at == base, "不显示跨过两个窗口的画面");
 }
 
 // 随机混合：复制成功、失败、被拒收，CPU 画，直接显示
@@ -462,6 +538,8 @@ int main() {
   statistics();
   vacating();
   unsynced();
+  cornered();
+  overlaps();
   mixed();
   printf("%u 项检查，%u 项失败\n", checks, failures);
   return failures != 0;

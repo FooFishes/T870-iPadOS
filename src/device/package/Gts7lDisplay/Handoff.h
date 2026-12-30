@@ -10,14 +10,17 @@ struct Frame { uint64_t at, row; };                 // 画面的地址和一行�
 
 // 硬件确认上一次切换之前不提交下一次。直接改写还没生效的提交时，不知道哪一份先上屏幕，两份都不能当作空闲
 struct Screen {
-  uint64_t scanning;                                // 硬件确认过的、屏幕正在读的画面
+  uint64_t lines;                                   // 一帧有多少行
+  Frame scanning;                                   // 硬件确认过的、屏幕正在读的画面
   Frame submitted;                                  // 已经写进寄存器，还没有生效
   Frame queued;                                     // 等 submitted 生效以后再提交，只留最新的一帧
   uint32_t waited, replaced;                        // 排过队的帧数；其中被更新的画面替换、没有上过屏幕的帧数
 
-  uint64_t newest() const { return queued.at ? queued.at : submitted.at ? submitted.at : scanning; }
-  // 屏幕正在读，或者随时会开始读
-  bool used(uint64_t at) const { return at && (at == scanning || at == submitted.at || at == queued.at); }
+  const Frame &newest() const { return queued.at ? queued : submitted.at ? submitted : scanning; }
+  // 这一帧有没有一部分在从 at 开始的 bytes 字节里
+  bool covers(const Frame &frame, uint64_t at, uint64_t bytes) const { return frame.at && frame.at < at + bytes && at < frame.at + frame.row * lines; }
+  // 这段内存里有没有屏幕正在读，或者随时会开始读的
+  bool used(uint64_t at, uint64_t bytes) const { return covers(scanning, at, bytes) || covers(submitted, at, bytes) || covers(queued, at, bytes); }
 
   // 要求显示一帧。返回 true 时由调用者写寄存器，false 表示排队
   bool show(Frame frame) {
@@ -32,27 +35,33 @@ struct Screen {
   }
   // 硬件确认 submitted 已经生效。返回接着要写进寄存器的一帧，没有时 at 为 0
   Frame latched() {
-    scanning = submitted.at;
+    scanning = submitted;
     submitted = queued;
     queued = {};
     return submitted;
   }
 
-  // 两块里哪一块可以交给 GPU 写，-1 表示都可能在屏幕上。都空着时用第二块，第一块留给 CPU
-  int spare(uint64_t first, uint64_t second) const { return !used(second) ? 1 : !used(first) ? 0 : -1; }
+  // 相邻的两块里哪一块可以交给 GPU 写，-1 表示都可能在屏幕上。都空着时用第二块，第一块留给 CPU
+  int spare(uint64_t first, uint64_t second) const { return !used(second, second - first) ? 1 : !used(first, second - first) ? 0 : -1; }
 };
 
-// 直接显示用的四个窗口，数量和大小由显示组件规定。从开始改映射，到硬件确认同步，中间的窗口不能显示：
-// 里面可能一半是新画面一半是旧画面，也可能指着已经还给系统的内存
+// 直接显示用的四个窗口，数量和大小由显示组件规定。从开始改映射，到硬件确认同步，中间的窗口不能显示，也不能再给别人改：
+// 里面可能一半是新画面一半是旧画面，也可能指着已经还给系统的内存。
+// UniXNU 的 NativeLegacyDisplay.cpp 现在只提交窗口的起点（flip 的参数是 directSlots[].iova），而且换画面、改映射和释放都在它的
+// 工作线程上依次进行（kickOnce，停止时经过 runAction）。这里仍然按整块内存判断，并且登记正在改的窗口，不依赖这两点
 struct Windows {
   static constexpr uint32_t first = 0x40000000, bytes = 32u << 20, count = 4;
-  uint32_t ready;                                   // 每个窗口一位
+  uint32_t ready, changing;                         // 每个窗口一位：可以显示；正在改映射，或者正在等屏幕离开
 
   static constexpr uint32_t address(unsigned slot) { return first + slot * bytes; }
-  void open(unsigned slot) { ready |= 1u << slot; }
-  void close(unsigned slot) { ready &= ~(1u << slot); }
-  // 能不能显示。窗口以外是引导程序留下的内存，一直可以
-  bool usable(uint64_t at) const { return at < first || at >= address(count) || ready >> (at - first) / bytes & 1; }
+  void change(unsigned slot) { changing |= 1u << slot; ready &= ~(1u << slot); }
+  void finish(unsigned slot, bool ok) { changing &= ~(1u << slot); if (ok) ready |= 1u << slot; }
+  // 从 at 开始的 size 字节能不能显示，要整个在一个窗口里。窗口以外是引导程序留下的内存，一直可以
+  bool usable(uint64_t at, uint64_t size) const {
+    if (at + size <= first || at >= address(count)) return true;
+    const uint64_t slot = (at - first) / bytes;
+    return at >= first && at + size <= first + (slot + 1) * bytes && ready >> slot & 1;
+  }
 };
 
 // 插件手里的那一帧，同一时刻最多一帧。插件按序号的奇偶决定写哪一块（奇数是第二块），组件的序号却每次交付都加一，

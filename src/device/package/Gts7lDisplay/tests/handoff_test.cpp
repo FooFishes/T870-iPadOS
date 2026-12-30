@@ -72,26 +72,52 @@ void waiting() {
   expect(elapsed >= handoff::Wait::limitUs && elapsed < 60000 && stuck.looks <= 501, "面板停住时也有上限");
 }
 
+// 从 at 开始的一帧
+bool used(const handoff::Screen &s, uint64_t at) { return s.used(at, second - first); }
+
 // 一次只有一个没有确认的切换，后来的只留最新的
 void flips() {
   handoff::Screen s = {};
-  s.scanning = first;
-  expect(s.spare(first, second) == 1 && s.newest() == first, "开始时第一块在屏幕上");
-  expect(s.show({second, 6400}) && s.used(first) && s.used(second) && s.spare(first, second) < 0, "生效之前两块都在用");
+  s.scanning = {first, 6400};
+  s.lines = 2560;
+  expect(s.spare(first, second) == 1 && s.newest().at == first, "开始时第一块在屏幕上");
+  expect(s.show({second, 6400}) && used(s, first) && used(s, second) && s.spare(first, second) < 0, "生效之前两块都在用");
   expect(!s.show({0x40000000, 6400}) && !s.show({0x42000000, 6400}) && s.waited == 2 && s.replaced == 1, "没有生效就排队，只留最新的");
-  expect(s.used(first) && s.used(second) && s.used(0x42000000) && !s.used(0x40000000) && s.newest() == 0x42000000, "可能在屏幕上的都记着");
+  expect(used(s, first) && used(s, second) && used(s, 0x42000000) && !used(s, 0x40000000) && s.newest().at == 0x42000000, "可能在屏幕上的都记着");
   handoff::Frame next = s.latched();
-  expect(next.at == 0x42000000 && next.row == 6400 && s.scanning == second && !s.used(first) && s.spare(first, second) == 0, "生效以后接着提交排队的");
+  expect(next.at == 0x42000000 && next.row == 6400 && s.scanning.at == second && !used(s, first) && s.spare(first, second) == 0, "生效以后接着提交排队的");
   next = s.latched();
-  expect(!next.at && s.scanning == 0x42000000 && !s.used(second) && s.spare(first, second) == 1, "都不在屏幕上时用第二块");
-  expect(!s.used(0), "0 不是画面");
+  expect(!next.at && s.scanning.at == 0x42000000 && !used(s, second) && s.spare(first, second) == 1, "都不在屏幕上时用第二块");
+  expect(!used(s, 0), "0 不是画面");
+  // 只要有一部分重叠就算在用
+  s.show({0x42000000 + 4096, 6400});
+  s.latched();
+  expect(s.used(0x42000000, 32u << 20) && used(s, 0x42000000) && !s.used(0x40000000, 32u << 20) && !s.used(0x44000000, 32u << 20), "窗口里靠后的地址");
+  s.show({0x43f00000, 6400});
+  s.latched();
+  expect(s.used(0x42000000, 32u << 20) && s.used(0x44000000, 32u << 20), "跨过两个窗口");
+}
+
+void windows() {
+  handoff::Windows w = {};
+  constexpr uint64_t size = 6400 * 2560;
+  expect(!w.usable(0x40000000, size) && w.usable(first, size) && w.usable(0x48000000, size) && w.usable(0x40000000 - size, size), "窗口要先准备好，其他内存不管");
+  w.change(1);
+  expect(w.changing == 2 && !w.usable(0x42000000, size), "正在改");
+  w.finish(1, true);
+  expect(!w.changing && w.usable(0x42000000, size) && w.usable(0x42000000 + 4096, size), "改好以后可以显示");
+  expect(!w.usable(0x42000000 + (20u << 20), size) && !w.usable(0x42000000 - 4096, size) && !w.usable(0x40000000 - 4096, size), "要整个在一个窗口里");
+  w.change(1);
+  w.finish(1, false);
+  expect(!w.changing && !w.ready, "没有改好就不能显示");
 }
 
 // 驱动、组件和插件一起走很多帧。组件的序号有时跳过一个；插件把序号写进它选的那一块；屏幕不能显示正在写的一块，也不能退回旧画面
 void swaps() {
   handoff::Turn turn = {};
   handoff::Screen s = {};
-  s.scanning = first;
+  s.scanning = {first, 6400};
+  s.lines = 2560;
   uint64_t memory[2] = {}, sequence = 0, newest = 0;
   unsigned late = 0, turnedDown = 0;
   auto index = [](uint64_t at) { return at == second; };
@@ -102,7 +128,7 @@ void swaps() {
     const int which = s.spare(first, second);
     const uint64_t ticket = turn.deliver(sequence, static_cast<unsigned>(which));
     const unsigned chosen = ticket & 1;            // 插件的选法
-    expect(which >= 0 && static_cast<int>(chosen) == which && !s.used(chosen ? second : first), "插件写的正是空闲的那块");
+    expect(which >= 0 && static_cast<int>(chosen) == which && !used(s, chosen ? second : first), "插件写的正是空闲的那块");
     expect(handoff::Turn::sequence(ticket) == sequence, "交还组件时序号不变");
     memory[chosen] = sequence;
     const int what = rand() % 20;
@@ -110,7 +136,7 @@ void swaps() {
       // 组件等不及，由 CPU 画了一帧，插件后来才说画完
       turn.cancel();
       memory[0] = newest = ++sequence;
-      if (s.newest() != first) s.show({first, 6400});
+      if (s.newest().at != first) s.show({first, 6400});
       late++;
       expect(!turn.finish(ticket) && turn.accepted(true) < 0 && !turn.refused(ticket), "迟到的完成不算");
     } else if (what == 1) {
@@ -125,7 +151,7 @@ void swaps() {
       s.show({which ? second : first, 6400});
       newest = sequence;
     }
-    expect(memory[index(s.newest())] == newest, "屏幕上是最新的一帧");
+    expect(memory[index(s.newest().at)] == newest, "屏幕上是最新的一帧");
   }
   expect(late > 500 && turnedDown > 500, "测到了迟到和拒收的情况");
 }
@@ -160,6 +186,7 @@ void blanking() {
 int main() {
   waiting();
   flips();
+  windows();
   swaps();
   blanking();
   printf("%u 项检查，%u 项失败\n", checks, failures);

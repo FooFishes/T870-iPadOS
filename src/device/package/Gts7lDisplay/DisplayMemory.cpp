@@ -15,13 +15,13 @@
 extern "C" {
 // 组件按这两个名字查找。最高位表示可以使用
 volatile uint32_t native_ufs_dpu_state;
-uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
+uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count, IOMemoryDescriptor *memory);   // 最后一个参数由编译脚本加上
 void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical);
 bool gts7l_display_memory_start(uint64_t base, uint64_t end);
 void gts7l_display_memory_report(void);
 bool gts7l_scanout_claim(unsigned slot);                                 // Scanout.cpp，含义见那里
-void gts7l_scanout_ready(unsigned slot);
 bool gts7l_scanout_vacate(unsigned slot);
+void gts7l_scanout_finish(unsigned slot, bool ok);
 }
 
 namespace {
@@ -39,6 +39,23 @@ uint64_t bootFrames;                                     // 引导程序留给�
 slots::SyncGuard guard;
 uint32_t doubtful;                                       // 每个窗口一位：改过，但是没有同步成功，也还没有指回 bootFrames
 uint32_t inUse, invalid, forced;                         // 次数：窗口还在屏幕上，拒绝；页的地址不对，拒绝；屏幕一直不离开，强行指走
+// 每个窗口里的画面，驱动自己也固定一份。组件释放时不听我们的结果：面板停住，同步又失败时，硬件还会读那些页，
+// 靠这一份引用，它们才不会还给系统。确认屏幕离开，或者同步成功以后才放开；一直确认不了就一直留着，也不再直接显示
+IOMemoryDescriptor *frames[windowCount];
+uint32_t orphaned;                                       // 每个窗口一位：组件已经释放，这里还不能放开
+
+bool keep(unsigned slot, IOMemoryDescriptor *memory) {
+  if (memory->prepare() != kIOReturnSuccess) return false;
+  memory->retain();
+  frames[slot] = memory;
+  return true;
+}
+void letGo(unsigned slot) {
+  orphaned &= ~(1u << slot);
+  if (!frames[slot]) return;
+  frames[slot]->complete();
+  OSSafeReleaseNULL(frames[slot]);
+}
 
 // 少数几次失败会自己恢复，所以只记录第 1、2、4、8…次
 bool worthLogging(uint32_t n) { return (n & (n - 1)) == 0; }
@@ -117,37 +134,56 @@ extern "C" bool gts7l_display_memory_start(uint64_t base, uint64_t end) {
   return ok;
 }
 
-// 让第 slot 个窗口指向这些内存页，返回窗口的地址。返回 0 时组件改用复制的办法显示这一帧，并释放这些内存页
-extern "C" uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
-  if (!native_ufs_dpu_state || slot >= windowCount || !count || count > windowBytes / slots::pageBytes) return 0;
-  const uint32_t at = windows + slot * windowBytes;
+// 改一个已经占有的窗口
+static bool change(unsigned slot, const uint64_t *pages, unsigned count, IOMemoryDescriptor *memory) {
+  letGo(slot);   // 屏幕已经离开，以前没能放开的现在可以了
+  const bool broken = guard.broken;
+  if (!guard.usable(mach_absolute_time(), retryPause(), [] { return restoreDoubtful() && bank.refresh(); })) return false;
+  if (broken) {
+    LOG("translations can be refreshed again after %u failures, windows %x can be released", guard.failures, orphaned);
+    for (unsigned i = 0; i < windowCount; i++) if (orphaned >> i & 1) letGo(i);
+  }
+  if (!keep(slot, memory)) return false;
+  if (!slots::point(tables, config.table_physical, layout.table_pages, windows + slot * windowBytes, pages, count)) {
+    if (worthLogging(++invalid)) LOG("window %u: a page is not usable, nothing changed (%u times)", slot, invalid);
+    letGo(slot);
+    return false;
+  }
+  barrier();
+  if (bank.refresh()) return true;
+  giveUp(slot);
+  letGo(slot);   // 这个窗口还没有显示过，硬件不会读
+  return false;
+}
+
+// 让第 slot 个窗口指向 memory 的这些页，返回窗口的地址。返回 0 时组件改用复制的办法显示这一帧，并释放这些内存页
+extern "C" uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count, IOMemoryDescriptor *memory) {
+  if (!native_ufs_dpu_state || slot >= windowCount || !count || count > windowBytes / slots::pageBytes || !memory) return 0;
   // 正常情况下组件只会选空闲的窗口。从这里到映射改好为止，Scanout.cpp 不会显示这个窗口
   if (!gts7l_scanout_claim(slot)) {
     if (worthLogging(++inUse)) LOG("window %u is still on the screen, not changed (%u times)", slot, inUse);
     return 0;
   }
-  const bool broken = guard.broken;
-  if (!guard.usable(mach_absolute_time(), retryPause(), [] { return restoreDoubtful() && bank.refresh(); })) return 0;
-  if (broken) LOG("translations can be refreshed again after %u failures", guard.failures);
-  if (!slots::point(tables, config.table_physical, layout.table_pages, at, pages, count)) {
-    if (worthLogging(++invalid)) LOG("window %u: a page is not usable, nothing changed (%u times)", slot, invalid);
-    return 0;
-  }
-  barrier();
-  if (!bank.refresh()) { giveUp(slot); return 0; }
-  gts7l_scanout_ready(slot);
-  return at;
+  const bool ok = change(slot, pages, count, memory);
+  gts7l_scanout_finish(slot, ok);
+  return ok ? windows + slot * windowBytes : 0;
 }
 
 // 组件释放一个窗口里的画面之前调用，physical 是 0；映射好以后也会调用，那时不用做什么。
 // 组件回到引导程序的画面时不等切换生效，就把窗口当作空闲，所以在这里等屏幕离开，通常不到一次刷新
 extern "C" void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) {
-  if (physical || !native_ufs_dpu_state || slot >= windowCount || gts7l_scanout_vacate(slot)) return;
-  // 面板停住了，等不到。内存还是会被释放，所以不等屏幕离开，直接让这个窗口指向一直有效的内存
-  doubtful |= 1u << slot;
-  const bool ok = restoreDoubtful() && bank.refresh();
-  if (!ok) guard.failed(mach_absolute_time(), retryPause());
-  if (worthLogging(++forced)) LOG("window %u is still on the screen but its frame is released: %s (%u times)", slot, ok ? "shows the boot frame now" : "NOT detached", forced);
+  if (physical || !native_ufs_dpu_state || slot >= windowCount) return;
+  bool safe = gts7l_scanout_vacate(slot);
+  if (!safe) {
+    // 面板停住了，等不到。组件还是会释放，所以不等屏幕离开，直接让这个窗口指向一直有效的内存
+    doubtful |= 1u << slot;
+    safe = restoreDoubtful() && bank.refresh();
+    if (!safe) { guard.failed(mach_absolute_time(), retryPause()); orphaned |= 1u << slot; }
+    if (worthLogging(++forced))
+      LOG("window %u is still on the screen but its frame is released: %s (%u times)", slot, safe ? "shows the boot frame now" : "NOT detached, the driver keeps the frame", forced);
+  }
+  if (safe) letGo(slot);
+  gts7l_scanout_finish(slot, false);
 }
 
 extern "C" void gts7l_display_memory_report(void) {
