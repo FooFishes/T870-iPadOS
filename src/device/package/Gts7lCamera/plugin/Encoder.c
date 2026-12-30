@@ -206,7 +206,9 @@ static bool register_encoder(void) {
 
 // 编码失败时 CMCapture 只写日志，录像照样进行，最后得到一个空的文件。所以没有编码器时，在开始那一步就返回错误，应用会马上得知录像失败
 // （_captureSession_fileStartRecording 收到错误后发出 DidStopRecording，带着这个错误）
-// 只录声音的不需要它，照常进行：那时没有画面的设置
+// 只录声音的不需要它，照常进行：那时没有画面的设置。
+// 只在本来就编不了的时候才换掉这个函数：录像没有打开，或者软件编码器登记不上。这台平板没有别的视频编码器（见文件开头），所以那时经过 CMCapture 的录像，
+// 不论用内置还是外接的镜头，也不论是哪个应用，不拒绝也只会得到空的文件。编码器登记上了就不换，外接镜头照常录
 static int (*start_recording)(object, selector, object settings, object video, float rate, const CMTime *stop, const CMTime *after);
 static int refuse_recording(object self, selector name, object settings, object video, float rate, const CMTime *stop, const CMTime *after) {
   if (!video) return start_recording(self, name, settings, video, rate, stop, after);
