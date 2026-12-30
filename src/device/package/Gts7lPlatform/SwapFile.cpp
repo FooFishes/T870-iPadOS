@@ -12,9 +12,11 @@
 #include <pexpert/pexpert.h>
 extern "C" {
 #include <sys/vnode.h>
-extern int  vm_swapfile_create_needed;   // 只用它的地址，建文件的线程在上面等待
-extern int  vm_num_swap_files;
-void        gts7l_swap_start (void);
+extern int       vm_swapfile_create_needed;   // 只用它的地址，建文件的线程在上面等待
+extern int       vm_num_swap_files;
+extern vm_map_t  kernel_map;
+kern_return_t    kmem_alloc_pageable_external (vm_map_t map, vm_offset_t *address, vm_size_t size);
+void             gts7l_swap_start (void);
 }
 
 static bool HaveSwapFolder ()
@@ -37,7 +39,7 @@ static uint64_t seed (uint64_t page) { return (page + 1) * 0x9e3779b97f4a7c15ull
 
 static void TestSwap (void *, wait_result_t)
 {
-  constexpr unsigned  chunk = 64, most = 128;          // 每块 64 MiB，最多 8 GiB
+  constexpr unsigned  chunk = 256, most = 32;          // 每块 256 MiB，最多 8 GiB
   constexpr size_t    words = (chunk << 20) / sizeof (uint64_t), pageWords = PAGE_MAX_SIZE / sizeof (uint64_t);
   static uint64_t     *blocks[most];
   unsigned            wanted = 0, at = 90, count = 0;
@@ -47,13 +49,15 @@ static void TestSwap (void *, wait_result_t)
   absolutetime_to_nanoseconds (mach_absolute_time (), &uptime);
   if (uptime / NSEC_PER_SEC < at) { IOSleep ((at - static_cast<unsigned> (uptime / NSEC_PER_SEC)) * 1000); }
   for (; (count < most) && (count * chunk < wanted); count++) {
-    uint64_t  *block = blocks[count] = static_cast<uint64_t *> (IOMallocPageable (chunk << 20, PAGE_MAX_SIZE));
-    if (block == nullptr) { break; }
+    // 不用 IOMallocPageable：它和所有驱动共用 16 个 96 MiB 的区域，占满了别的驱动就申请不到
+    vm_offset_t  address = 0;
+    if (kmem_alloc_pageable_external (kernel_map, &address, chunk << 20) != KERN_SUCCESS) { break; }
+    uint64_t  *block = blocks[count] = reinterpret_cast<uint64_t *> (address);
     for (size_t i = 0; i < words; i += pageWords) {
       uint64_t  state = seed (count * (words / pageWords) + i / pageWords);
       for (size_t k = 0; k < pageWords; k++) { block[i + k] = next (&state); }
     }
-    if (count % 8 == 7) { IOLog ("Gts7lPlatform: swap test: %u of %u MiB written\n", (count + 1) * chunk, wanted); }
+    if (count % 4 == 3) { IOLog ("Gts7lPlatform: swap test: %u of %u MiB written\n", (count + 1) * chunk, wanted); }
   }
   IOLog ("Gts7lPlatform: swap test: holding %u MiB\n", count * chunk);
   for (unsigned round = 1;; round++) {
