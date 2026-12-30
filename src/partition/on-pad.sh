@@ -3,12 +3,9 @@
 #   on-pad.sh <目录> <磁盘> <userdata 分区> <挂载点> check|shrink|table
 # check   只读：确认磁盘、分区表、文件系统与方案制定时一致
 # shrink  缩小已挂载的文件系统并确认结果，然后卸载。分区表不变，这时中止也没有问题
-# table   先写备份分区表，读回一致后再写主分区表
+# table   先检查缩小后的文件系统，再写备份分区表，读回一致后再写主分区表
 # 平板的 shell 只有 32 位整数，所以这里只计算块数，字节数由 plan.py 算好
-# 平板的 4.19 内核缩小 f2fs 后，检查点的 SIT 日志里可能留下指向已删除区段的空记录，重启后挂载失败
-# （dmesg：Wrong journal entry on segno …），fsck.f2fs 只提示 build_sit_entries: segno(…) is invalid。
-# 改分区表之前要先看 fsck 输出里有没有这一行；处理经过见 PROGRESS.md
-# 任何一步不符合预期就停下，不自动重试
+# 任何一步不符合预期就停下，不自动重试。诊断留在 <目录> 的 fsck.txt、mount.txt、dmesg.txt
 set -eu
 cd "$1"
 disk=$2 user=$3 data=$4 step=$5
@@ -21,44 +18,93 @@ table() { # $1 before 或 after
   fresh
   dd if="$disk" bs=4096 count=6 2> /dev/null | cmp - "primary.$1" && dd if="$disk" bs=4096 skip="$BACKUP_AT" count=5 2> /dev/null | cmp - "backup.$1"
 }
-# F2FS 两份超级块里的块数（偏移 1024 + 36，小端 64 位，这里高 32 位必须为 0）
+# F2FS 的块数（超级块偏移 36，小端 64 位，这里高 32 位必须为 0）。两份超级块各在一块的 1024 字节处，
+# 都读满而且内容相同才输出，否则返回 1
 blocks() {
   fresh
-  for at in 1024 5120; do
-    dd if="$user" bs=4 skip=$((at / 4 + 9)) count=2 2> /dev/null | od -An -tu4 | tr -s ' '
-  done | sort -u | tr '\n' ' '
+  for n in 0 1; do
+    dd if="$user" of="super.$n" bs=4096 skip="$n" count=1 2> /dev/null || return 1
+    [ "$(wc -c < "super.$n")" -eq 4096 ] || return 1
+    dd if="super.$n" of="super.body$n" bs=1024 skip=1 2> /dev/null || return 1
+  done
+  cmp -s super.body0 super.body1 || return 1
+  set -- $(dd if=super.body0 bs=4 skip=9 count=2 2> /dev/null | od -An -tu4)
+  [ $# = 2 ] && [ "$2" = 0 ] && echo "$1"
 }
-mounted() { grep -c " $data f2fs rw," /proc/mounts || true; }
+size_is() { # $1 应有的块数 $2 不符时的说明
+  now=$(blocks) || stop "两份超级块没有都读出来，或者内容不同。$2"
+  [ "$now" = "$1" ] || stop "文件系统是 $now 块，应当是 $1 块。$2"
+}
+
+# 挂载表里写的可能是 by-name 之类的链接，换成真实的设备再比较
+node=$(readlink -f "$user")
+kernel=/sys/class/block/${node##*/}
+places() { # userdata 挂载在哪些目录
+  while read -r from at _; do
+    case $from in /*) [ "$(readlink -f "$from")" != "$node" ] || echo "$at" ;; esac
+  done < /proc/mounts
+}
+mounted() { # userdata 以可写的 F2FS 挂载在 $data 上，而且那里没有别的东西
+  [ "$(grep -c " $data " /proc/mounts)" = 1 ] && grep -q " $data f2fs rw," /proc/mounts && places | grep -qxF "$data"
+}
+unused() { [ -z "$(places)" ] && [ -z "$(ls "$kernel/holders" 2> /dev/null)" ]; }
+
+# 平板的 4.19 内核缩小 f2fs 后，检查点的 SIT 日志里可能留下指向已删除区段的空记录，重启后挂载失败
+# （dmesg：Wrong journal entry on segno …）。fsck.f2fs 对它只提示 build_sit_entries: segno(…) is invalid，仍然返回 0，
+# 所以要看输出的内容，再实际挂载一次。处理经过见 PROGRESS.md；没有核实那些记录指向什么之前不要清除
+sound() {
+  command -v fsck.f2fs > /dev/null || stop "没有 fsck.f2fs，不能检查文件系统，分区表没有改动"
+  fsck.f2fs --dry-run "$user" > fsck.txt 2>&1 || stop "fsck 报告错误，见 fsck.txt，分区表没有改动"
+  grep -q '^Done' fsck.txt || stop "fsck 没有运行完，见 fsck.txt，分区表没有改动"
+  if grep -vF -e '[Ok..]' -e 'No error was reported' fsck.txt | grep -iE 'error|invalid|fail|assert|wrong|corrupt|mismatch|\[fix\]'; then
+    stop "fsck 有上面的提示，先弄清原因，分区表没有改动"
+  fi
+  if ! mount -t f2fs -o ro "$user" "$data" > mount.txt 2>&1; then
+    dmesg 2> /dev/null | grep -i f2fs | tail -20 > dmesg.txt || true
+    stop "缩小后的文件系统不能挂载，见 mount.txt 和 dmesg.txt，分区表没有改动"
+  fi
+  umount "$data" || stop "不能卸载 $data，分区表没有改动"
+}
 
 [ "$(blockdev --getsize64 "$disk")" = "$DISK_BYTES" ] || stop "磁盘大小不对"
 [ "$(blockdev --getsize64 "$user")" = "$USER_BYTES" ] || stop "userdata 大小不对"
+# 分区要在这个磁盘上，而且从方案里的位置开始（内核以 512 字节为单位）
+parent=$(readlink -f "$kernel")
+parent=${parent%/*}
+[ "${parent##*/}" = "$(basename "$(readlink -f "$disk")")" ] || stop "$user 不在 $disk 上"
+[ "$(cat "$kernel/start")" = $((USER_AT * 8)) ] || stop "userdata 的位置不对"
 case $step in
   check)
     table before || stop "分区表与制定方案时不同"
-    [ "$(blocks)" = " $FILESYSTEM 0 " ] || stop "文件系统大小与制定方案时不同：$(blocks)"
-    [ "$(mounted)" = 1 ] || stop "$data 没有以可写的 F2FS 挂载"
+    size_is "$FILESYSTEM" "要重新制定方案"
+    mounted || stop "$user 没有以可写的 F2FS 挂载在 $data"
     [ "$(stat -f -c '%S' "$data")" = 4096 ] || stop "文件系统的块大小不对"
     [ "$(stat -f -c '%a' "$data")" -gt $((FILESYSTEM - REQUEST + 2097152)) ] || stop "可用空间不够"
     echo "检查通过，没有写入" ;;
   shrink)
     table before || stop "分区表与制定方案时不同"
-    [ "$(mounted)" = 1 ] || stop "$data 没有以可写的 F2FS 挂载"
+    mounted || stop "$user 没有以可写的 F2FS 挂载在 $data"
     ./shrink "$data" "$REQUEST" || stop "内核拒绝缩小（errno $?），分区表没有改动"
-    [ "$(blocks)" = " $EXPECTED 0 " ] || stop "缩小后的大小不对：$(blocks)，分区表没有改动"
+    size_is "$EXPECTED" "分区表没有改动"
     # 先卸载绑定在上面的目录，例如 /sdcard
-    for m in $(grep "^$(grep " $data f2fs " /proc/mounts | cut -d' ' -f1) " /proc/mounts | cut -d' ' -f2 | sort -r); do
+    for m in $(places | sort -r); do
       umount "$m" || stop "不能卸载 $m，分区表没有改动"
     done
-    [ "$(blocks)" = " $EXPECTED 0 " ] || stop "卸载后的大小不对"
+    size_is "$EXPECTED" "分区表没有改动"
     echo "文件系统已缩小到 $EXPECTED 块并卸载" ;;
   table)
     table before || stop "分区表与制定方案时不同"
-    [ "$(blocks)" = " $EXPECTED 0 " ] && [ "$EXPECTED" -le "$LIMIT" ] || stop "文件系统还没有缩小"
-    grep -q "^$user " /proc/mounts && stop "userdata 还挂载着"
-    dd if=backup.after of="$disk" bs=4096 seek="$BACKUP_AT" conv=notrunc,fsync 2> /dev/null
+    [ "$EXPECTED" -le "$LIMIT" ] || stop "方案里的大小不对"
+    size_is "$EXPECTED" "分区表没有改动"
+    unused || stop "userdata 还在使用"
+    sound
+    unused || stop "userdata 还在使用"
+    size_is "$EXPECTED" "分区表没有改动"
+    table before || stop "分区表与制定方案时不同"
+    dd if=backup.after of="$disk" bs=4096 seek="$BACKUP_AT" conv=notrunc,fsync 2> /dev/null || stop "备份分区表没有写成，主分区表没有改动"
     fresh
     dd if="$disk" bs=4096 skip="$BACKUP_AT" count=5 2> /dev/null | cmp - backup.after || stop "备份分区表读回不一致，主分区表没有改动"
-    dd if=primary.after of="$disk" bs=4096 conv=notrunc,fsync 2> /dev/null
+    dd if=primary.after of="$disk" bs=4096 conv=notrunc,fsync 2> /dev/null || stop "主分区表没有写成，不要重启"
     table after || stop "主分区表读回不一致，不要重启"
     echo "两份分区表都已写入并读回一致，重启后生效" ;;
   *) stop "没有这个步骤：$step" ;;

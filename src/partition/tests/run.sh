@@ -4,3 +4,4 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 python3 -B plan_test.py
+bash on_pad_test.sh
