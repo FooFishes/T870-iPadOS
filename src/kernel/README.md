@@ -7,7 +7,7 @@ bash src/kernel/build.sh setup   # 取上游源码，放好输入
 bash src/kernel/build.sh build   # 编译
 ```
 
-默认目录 `~/unixnu-t870`，产物在 `UniXNU/out/gts7lwifi/ipados-17.7.11-21H461/gts7lwifi/kernel/kernel.macho`。可用 `WORK`、`JOBS` 改目录和并行数。
+默认目录 `~/unixnu`，产物在 `UniXNU/out/gts7lwifi/ipados-17.7.11-21H461/gts7lwifi/kernel/kernel.macho`。可用 `WORK`、`JOBS` 改目录和并行数。
 
 上游版本固定在 `build.sh`（UniXNU `8d507ac`）和 `src/device/unixnu.lock`（其余来源）。
 

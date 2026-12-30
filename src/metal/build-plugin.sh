@@ -6,13 +6,13 @@
 #   build-plugin.sh plugin    在 MacBook 上编译 Turnip 和插件，结果存到 WSL 的 ~/unixnu/metal/out
 #   build-plugin.sh check     查看 MacBook 上有没有本脚本的临时目录
 # iPhoneOS SDK 只能在 MacBook 上使用。那里只建一个临时目录，结束或中断时删除，前后核对没有残留。
-# 环境变量：PAD_SSH 为 MacBook 的 SSH 主机名；METAL、CORE 见 prepare.sh；SYMBOLS=1 时同时传回调试符号
+# 环境变量：PAD_SSH 为 MacBook 的 SSH 主机名；WORK、METAL、CORE 见 prepare.sh；SYMBOLS=1 时同时传回调试符号
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 export MSYS_NO_PATHCONV=1
 
 MAC=${PAD_SSH:-t870-mac}
-linux() { wsl -d Ubuntu-26.04 -- env ${METAL:+"METAL=$METAL"} ${CORE:+"CORE=$CORE"} bash src/metal/prepare.sh "$1"; }
+linux() { wsl -d Ubuntu-26.04 -- env ${WORK:+"WORK=$WORK"} ${METAL:+"METAL=$METAL"} ${CORE:+"CORE=$CORE"} bash src/metal/prepare.sh "$1"; }
 mac() { ssh -o BatchMode=yes "$MAC" "$1"; }
 
 # 在 MacBook 上执行：标准输入是 prepare.sh input，标准输出是插件（tar）。

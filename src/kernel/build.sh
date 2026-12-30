@@ -5,7 +5,7 @@
 # 环境变量：WORK 工作目录，IPADOS 本仓库路径，JOBS 并行数
 set -euo pipefail
 
-WORK=${WORK:-$HOME/unixnu-t870}
+WORK=${WORK:-$HOME/unixnu}
 IPADOS=${IPADOS:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 JOBS=${JOBS:-24}
 UNIXNU_REV=8d507acef18c003e276199af3a72edecf27fa881
