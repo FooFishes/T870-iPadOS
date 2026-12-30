@@ -51,7 +51,8 @@
   - `InstallerApp.m` —— 界面与文档接收；复制在后台进行，可以取消。安装动作委托给后端
     `Gts7lInstallIPA`（待实现，见上）；没有后端时如实显示“这个版本还没有安装功能”。
   - `Info.plist` / `Installer.entitlements` —— 文档类型与受限授权（语法已校验）。
-- `build-installer.sh` —— 送到 MacBook 编译，仿 `src/metal/build-plugin.sh`，用完核对无残留。
+- `build-installer.sh` —— 把源码和 `on-mac.sh` 送到 MacBook 的临时目录里编译，用完删除并核对。`on-mac.sh` 是在那里运行的编译步骤，
+  警告当作错误。已经编译通过，还没有在平板上运行过。
 
 ## 在 QEMU 里测
 

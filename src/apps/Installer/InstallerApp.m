@@ -20,7 +20,7 @@ static UIColor *PortBlue(void) { return [UIColor colorWithRed:0.0 green:0.33 blu
 extern BOOL Gts7lInstallIPA(NSString *ipaPath, void (^progress)(float), NSError **error);
 
 // 后端还没有写。先用这个弱定义，应用可以编译，也不会谎报已安装；有了真正的后端，链接时会取代它
-__attribute__((weak)) BOOL Gts7lInstallIPA(NSString *ipaPath, void (^progress)(float), NSError **error) {
+__attribute__((weak)) BOOL Gts7lInstallIPA(__unused NSString *ipaPath, __unused void (^progress)(float), NSError **error) {
     if (error) {
         *error = [NSError errorWithDomain:@"gts7l.missing" code:1 userInfo:@{NSLocalizedDescriptionKey: @"这个版本还没有安装功能"}];
     }
