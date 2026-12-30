@@ -1,0 +1,22 @@
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -7440,6 +7440,18 @@
+ 		return KERN_SUCCESS;
+ 	}
+ 
++	/* The system's limits, 6 to 45 MB for its small services, are measured with Apple's graphics driver. The Metal plugin
++	 * compiles shaders inside the process and keeps more there, so services that draw icons and widgets would be killed
++	 * over and over. gts7l-memlimit-extra=0 brings back the original limits. */
++	static int extra_mb = -1;
++	if (extra_mb < 0) {
++		int value = 64;
++		PE_parse_boot_argn("gts7l-memlimit-extra", &value, sizeof(value));
++		extra_mb = value > 0 && value <= 1024 ? value : 0;
++	}
++	if (new_limit_mb > 0) {
++		new_limit_mb += extra_mb;
++	}
+ #ifdef CONFIG_NOMONITORS
+ 	return KERN_SUCCESS;
+ #endif /* CONFIG_NOMONITORS */
