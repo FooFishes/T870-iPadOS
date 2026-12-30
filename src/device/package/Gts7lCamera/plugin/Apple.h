@@ -57,6 +57,8 @@ void CFArrayAppendValue(CFMutableArrayRef, const void *);
 CFIndex CFArrayGetCount(CFArrayRef);
 CFTypeRef CFArrayGetValueAtIndex(CFArrayRef, CFIndex);
 CFNumberRef CFNumberCreate(CFAllocatorRef, CFIndex, const void *);
+CFIndex CFPreferencesGetAppIntegerValue(CFStringRef key, CFStringRef domain, Boolean *found);
+void _CFXPreferencesRegisterDefaultValues(CFDictionaryRef);     // 没有公开。登记只在本进程有效的默认值，每个域都会读到
 Boolean CFNumberGetValue(CFNumberRef, CFIndex, void *);
 Boolean CFBooleanGetValue(CFBooleanRef);
 unsigned long CFNumberGetTypeID(void);
@@ -105,6 +107,15 @@ void CMSetAttachment(CFTypeRef target, CFStringRef key, CFTypeRef value, uint32_
 enum { kCMAttachmentMode_ShouldNotPropagate = 0, kCMAttachmentMode_ShouldPropagate = 1 };
 OSStatus CMVideoFormatDescriptionCreate(CFAllocatorRef, uint32_t type, int32_t width, int32_t height, CFDictionaryRef, CMFormatDescriptionRef *);
 CFTypeRef CMSampleBufferGetImageBuffer(CMSampleBufferRef);
+CFTypeRef CMGetAttachment(CFTypeRef target, CFStringRef key, uint32_t *mode);      // 不增加引用
+
+typedef const struct __IOSurface *IOSurfaceRef;
+enum { kIOSurfaceLockReadOnly = 1 };
+unsigned long IOSurfaceGetTypeID(void);
+size_t IOSurfaceGetAllocSize(IOSurfaceRef);
+void *IOSurfaceGetBaseAddress(IOSurfaceRef);
+int IOSurfaceLock(IOSurfaceRef, uint32_t options, uint32_t *seed);
+int IOSurfaceUnlock(IOSurfaceRef, uint32_t options, uint32_t *seed);
 
 extern const CFStringRef kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferIOSurfacePropertiesKey;
 extern const CFStringRef kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVImageBufferColorPrimariesKey,
@@ -133,6 +144,8 @@ io_object_t IOServiceGetMatchingService(uint32_t port, CFDictionaryRef);
 int IOServiceOpen(io_object_t, uint32_t task, uint32_t type, uint32_t *connection);
 int IOServiceClose(uint32_t);
 int IOObjectRelease(io_object_t);
+io_object_t IORegistryEntryFromPath(uint32_t port, const char *);
+CFTypeRef IORegistryEntryCreateCFProperty(io_object_t, CFStringRef, CFAllocatorRef, uint32_t options);
 int IOConnectCallMethod(uint32_t, uint32_t selector, const uint64_t *in, uint32_t inCount, const void *inData, size_t inBytes,
                         uint64_t *out, uint32_t *outCount, void *outData, size_t *outBytes);
 int IOConnectMapMemory64(uint32_t, uint32_t type, uint32_t task, uint64_t *address, uint64_t *size, uint32_t options);

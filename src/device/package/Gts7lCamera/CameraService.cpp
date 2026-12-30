@@ -203,6 +203,18 @@ static void describeHardware() {
   OSSafeReleaseNULL(bus);
 }
 
+// 录像用的软件编码器（plugin/Encoder.c）先从 /arm-io 的 compatible 认芯片，没有这一项时它停在参数的中间，却照样编码。
+// 名字不必是苹果的，它把不认识的当成新芯片。系统库里另外只有 MediaAnalysis 读这一项，不认识和没有对它是一样的
+static void nameChip() {
+  static const char chip[] = "qcom,sm8250-soc";
+  IORegistryEntry *bus = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+  OSObject *old = bus ? bus->copyProperty("compatible") : nullptr;
+  const bool named = bus && !old && bus->setProperty("compatible", const_cast<char *>(chip), sizeof(chip));
+  LOG("chip name in the device tree: %s", named ? "added" : old ? "already there" : bus ? "failed" : "no /arm-io");
+  OSSafeReleaseNULL(old);
+  OSSafeReleaseNULL(bus);
+}
+
 bool camera_publish(const CameraSource *wanted) {
   if (source) return false;
   frameLock = IOLockAlloc();
@@ -213,6 +225,7 @@ bool camera_publish(const CameraSource *wanted) {
   source->describe(&info);
   PE_parse_boot_argn("gts7l-camera-video", &info.video, sizeof(info.video));
   if (info.streams) describeHardware();
+  if (info.video) nameChip();
   // 沙盒只允许 mediaserverd 打开苹果的相机服务，这个名字的服务在它的名单之外（IOUserClient.cpp 的 native_sandbox_grant）
   // 测试程序（check/Check.c）也要打开它，用来写日志
   unsigned check = 0;
