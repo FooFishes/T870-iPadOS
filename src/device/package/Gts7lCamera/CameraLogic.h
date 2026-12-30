@@ -24,19 +24,19 @@ int level_index(const uint8_t *table, uint32_t length, uint32_t least);
 uint32_t bus_vote_add(uint32_t before, uint32_t ours);
 bool bus_vote_same(uint32_t a, uint32_t b);                 // 只比较内容，不看第 30 位
 // 相机借用的一份：总线带宽或供电档位。写入可能得不到确认，那时不知道硬件有没有收到。猜「有」，再打开时可能少了带宽；
-// 猜「没有」，会在残留的值上又加一次。所以把有和没有时各是什么值都记下，下次先读回来对照。两个都对不上，说明别人也改过，只能不动
+// 猜「没有」，会在残留的值上又加一次。所以把有和没有时各是什么值都记下，下次先读回来对照。两个都对不上，说明别人也改过，那就分不清
 enum loan_state { LOAN_NONE, LOAN_HELD, LOAN_UNKNOWN };
 struct loan { uint32_t without, with; uint8_t state; };
 void loan_try(struct loan *l, bool take, uint32_t now, uint32_t then);           // 马上要把 now 改成 then。写完之前算不知道
 void loan_tried(struct loan *l, bool take, bool confirmed);
-bool loan_settle(struct loan *l, bool read, uint32_t now);                       // read 为假：读不到。返回假：还是不知道，不能借也不能还
+bool loan_settle(struct loan *l, bool read, uint32_t now);                       // read 为假：读不到。返回假：还是不知道。供电档位这时不能借也不能还
 
-// 「借到了」是上次的结论，每次都要再读：读不到就不知道带宽够不够，不能启动，也不能做减法；读到的整张票无效，或者有一项比我们的份额还小，
-// 里面就肯定没有我们的了，当作没有借过，否则归还时会从别人的票里减
-struct bus_share { struct loan loan; uint32_t ours; };
-enum share_step { SHARE_DONE, SHARE_WRITE, SHARE_STUCK };                       // 不用写；要写 *command，写完调用 loan_tried；不知道现状，不能写
-enum share_step bus_share_add(struct bus_share *s, bool read, uint32_t now, uint32_t wanted, uint32_t *command);
-enum share_step bus_share_remove(struct bus_share *s, bool read, uint32_t now, uint32_t *command);
+// 总线上的份额。「借到了」是上次的结论，每次都要再读：读不到就不知道带宽够不够，不能启动，也不能归还。
+// 读到的正好是我们留下的那个值，才知道里面有我们的一份。总量够大说明不了什么：可能已经被重新算过，那时做减法减掉的是别人的。
+// 我们的内核里只有相机改这几票，所以平时不会变；变了也只是关闭时原样留着，打开时重新加一份，最多多占一点带宽
+enum share_step { SHARE_DONE, SHARE_WRITE, SHARE_STUCK, SHARE_LEFT };           // 不用写；要写 *command，写完调用 loan_tried；读不到，不能写；已经不是我们留下的值，不动它
+enum share_step bus_share_add(struct loan *l, bool read, uint32_t now, uint32_t wanted, uint32_t *command);
+enum share_step bus_share_remove(struct loan *l, bool read, uint32_t now, uint32_t *command);
 
 // ---- CSID ----
 enum { CSI_RAW10 = 0x2b };

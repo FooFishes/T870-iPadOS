@@ -58,34 +58,25 @@ bool loan_settle(struct loan *l, bool read, uint32_t now) {
   return l->state != LOAN_UNKNOWN;
 }
 
-// 读到的票里肯定没有我们的份额。两个值都对不上、但仍然够大时，还是分不清
-static void share_gone(struct bus_share *s, uint32_t now) {
-  if (!(now & voteValid) || (now >> 14 & VOTE_FIELD) < (s->ours >> 14 & VOTE_FIELD) || (now & VOTE_FIELD) < (s->ours & VOTE_FIELD)) s->loan.state = LOAN_NONE;
-}
-
-enum share_step bus_share_add(struct bus_share *s, bool read, uint32_t now, uint32_t wanted, uint32_t *command) {
+enum share_step bus_share_add(struct loan *l, bool read, uint32_t now, uint32_t wanted, uint32_t *command) {
   now &= ~voteNow;
   if (!read) return SHARE_STUCK;
-  share_gone(s, now);
-  if (!loan_settle(&s->loan, read, now)) return SHARE_STUCK;
-  if (s->loan.state == LOAN_HELD) return SHARE_DONE;
+  if (loan_settle(l, read, now) && l->state == LOAN_HELD && now == l->with) return SHARE_DONE;
   *command = bus_vote_add(now, wanted);
-  s->ours = (*command & (voteValid - 1)) - (now & voteValid ? now & (voteValid - 1) : 0);  // 到了上限时实际加上的比 wanted 少，按实际的记
-  loan_try(&s->loan, true, now, *command & ~voteNow);
+  loan_try(l, true, now, *command & ~voteNow);
   return SHARE_WRITE;
 }
 
-enum share_step bus_share_remove(struct bus_share *s, bool read, uint32_t now, uint32_t *command) {
+enum share_step bus_share_remove(struct loan *l, bool read, uint32_t now, uint32_t *command) {
   now &= ~voteNow;
-  if (s->loan.state == LOAN_NONE) return SHARE_DONE;
+  if (l->state == LOAN_NONE) return SHARE_DONE;
   if (!read) return SHARE_STUCK;
-  share_gone(s, now);
-  if (!loan_settle(&s->loan, read, now)) return SHARE_STUCK;
-  if (s->loan.state == LOAN_NONE) return SHARE_DONE;
-  const uint32_t average = now >> 14 & VOTE_FIELD, peak = now & VOTE_FIELD, ourAverage = s->ours >> 14 & VOTE_FIELD, ourPeak = s->ours & VOTE_FIELD;
-  const uint32_t rest = (average > ourAverage ? average - ourAverage : 0) << 14 | (peak > ourPeak ? peak - ourPeak : 0);
-  *command = rest ? voteNow | voteValid | rest : voteNow;
-  loan_try(&s->loan, false, now, *command & ~voteNow);
+  loan_settle(l, read, now);
+  if (l->state == LOAN_NONE) return SHARE_DONE;
+  if (now != l->with) return SHARE_LEFT;
+  const uint32_t before = l->without & voteValid ? voteValid | (l->without & (voteValid - 1)) : 0;                     // 原来的票无效时，它的内容不算
+  *command = voteNow | before;
+  loan_try(l, false, now, before);
   return SHARE_WRITE;
 }
 

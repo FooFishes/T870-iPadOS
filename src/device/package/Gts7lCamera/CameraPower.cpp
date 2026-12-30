@@ -197,31 +197,33 @@ bool raiseLevels() {
 }
 
 // 相机写内存经过的几段总线。MM0 和 MM1 上有屏幕的票。每段宽 32 字节，单位 KB/s，按 3264×2448、30 帧的两倍申请
-struct Path { const char *name; bus_share share; };
+struct Path { const char *name; loan share; };
 Path paths[] = {{"MM0", {}}, {"MM1", {}}, {"MM2", {}}, {"MM3", {}}};
-// 份额的记录见 CameraLogic.h：写入没有得到确认时，下次先读回来，再决定补上、保留还是不启动
+// 份额的记录见 CameraLogic.h：每次先读回来，再决定补上、保留还是归还。PCIe 和处理器用的是另外几段（Gts7lPcie.cpp），这几段只有相机会改
 bool power_memory(bool on) {
   constexpr uint32_t width = 32, average = 600000, peak = 1200000;
   bool ok = true;
   for (Path &path : paths) {
-    if (!on && path.share.loan.state == LOAN_NONE) continue;
+    if (!on && path.share.state == LOAN_NONE) continue;
     command_entry entry = {};
     uint32_t now = 0, after = 0;
     const bool found = rpmh.find(path.name, &entry), read = found && rpmh.read(entry.address, &now);
     const uint32_t wanted = on && found ? bus_vote(&entry, width, average, peak) : 0;
     if (on && read && !wanted) { LOG("bus %s: no vote for this width", path.name); ok = false; continue; }
     RpmhCommand command = {entry.address, 0};
+    const loan before = path.share;
     const share_step step = on ? bus_share_add(&path.share, read, now, wanted, &command.value) : bus_share_remove(&path.share, read, now, &command.value);
     if (step == SHARE_DONE) continue;
+    if (step == SHARE_LEFT) { LOG("bus %s: %08x is NOT the %08x the camera left, our share stays in it", path.name, now, before.with); continue; }
     if (step == SHARE_STUCK) {
-      if (read) LOG("bus %s: %08x, neither %08x nor %08x, NOT changed", path.name, now, path.share.loan.with, path.share.loan.without);
-      else LOG("bus %s: the vote cannot be read, NOT changed", path.name);
+      LOG("bus %s: the vote cannot be read, NOT changed", path.name);
       ok = false;
       if (on) break;
       continue;
     }
+    if (on && before.state != LOAN_NONE && path.share.without != before.without) LOG("bus %s: %08x is NOT the %08x the camera left, adding our share again", path.name, now, before.with);
     const bool accepted = rpmh.write(&command, 1) || (rpmh.read(entry.address, &after) && bus_vote_same(after, command.value));
-    loan_tried(&path.share.loan, on, accepted);
+    loan_tried(&path.share, on, accepted);
     if (on || !accepted) LOG("bus %s: %08x, now %08x %s", path.name, now, command.value, accepted ? "accepted" : "NOT confirmed");
     ok &= accepted;
   }
