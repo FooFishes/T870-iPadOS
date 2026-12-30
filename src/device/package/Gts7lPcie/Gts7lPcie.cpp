@@ -115,6 +115,8 @@ bool openBuses() {
   return true;
 }
 
+bool open(Registers &window, uint64_t address, uint64_t size) { return window.base || window.adopt(mapPhysical(address, size, 0)); }   // 再来一次时已经映射好了
+
 bool thisChip() {
   static int known = -1;
   if (known < 0) known = isThisChip();
@@ -265,11 +267,13 @@ bool openRpmh() {
   return rpmh.start();
 }
 
-// 走到第 steps 步为止；每一步都成功才返回 true
+bool supplied;                                                                           // 网卡的几路供电已经确认打开，以后不会关
+
+// 走到第 steps 步为止；每一步都成功才返回 true。
+// 失败后可以从头再来：各路供电和总线投的是同样的票，第 2 步先让网卡复位，第 3 步复位控制器和 PHY，然后重新设置
 bool bringUp(unsigned steps) {
-  if (!thisChip()) { LOG("not an SM8250"); return false; }
   LOG("step 1: state");
-  if (!openRpmh() || !clocks.adopt(mapPhysical(clocksBase, 0xa0000, 0))) { LOG("cannot map the registers"); return false; }
+  if (!openRpmh() || !open(clocks, clocksBase, 0xa0000)) { LOG("cannot map the registers"); return false; }
   openProcessorBuses();
   logState();
   constexpr Pin pins[] = {reset, clockRequest, wake, radioEnable};
@@ -281,15 +285,17 @@ bool bringUp(unsigned steps) {
 
   LOG("step 2: supplies");
   if (!configure(reset, pullDown | outputEnabled, 0) || !configure(clockRequest, pullUp | firstFunction, -1) || !configure(wake, pullUp, -1)) return false;
-  if (!supply(portRails) || !supply(radioRails) || !openBuses()) return false;
+  if (!supply(portRails) || !supply(radioRails)) return false;
+  supplied = true;
+  if (!openBuses()) return false;
   if (steps < 3) return true;
 
   LOG("step 3: controller and PHY");
-  if (!control.adopt(mapPhysical(controlBase, 0x3000, 0)) || !phy.adopt(mapPhysical(phyBase, 0x1000, 0)) || !startController()) return false;
+  if (!open(control, controlBase, 0x3000) || !open(phy, phyBase, 0x1000) || !startController()) return false;
   if (steps < 4) return true;
 
   LOG("step 4: link");
-  if (!port.adopt(mapPhysical(portBase, 0x2000, 0)) || !configuration.adopt(mapPhysical(configurationBase, 0x1000, 0)) || !connectRadio()) return false;
+  if (!open(port, portBase, 0x2000) || !open(configuration, configurationBase, 0x1000) || !connectRadio()) return false;
   LOG("device %08x class %08x subsystem %08x", configuration.read(identity), configuration.read(classCode), configuration.read(0x2c));
   if (configuration.read(identity) == ~0u) return false;
   if (steps < 5) return true;
@@ -300,12 +306,24 @@ bool bringUp(unsigned steps) {
   configuration.write(firstWindow, static_cast<uint32_t>(memoryBase)); configuration.write(firstWindow + 4, 0);
   change(configuration, command, 0, 2);
   LOG("window %08x, size %x, command %08x", configuration.read(firstWindow), size, configuration.read(command));
-  if (size != deviceSize || !device.adopt(mapPhysical(memoryBase, size, 0))) return false;
+  if (size != deviceSize || !open(device, memoryBase, size)) return false;
   LOG("host interface: length %x version %08x, chip %08x", device.read(0), device.read(8), device.read(0x224));
   return true;
 }
 
-void run(void *parameter, wait_result_t) { bringUp(static_cast<unsigned>(reinterpret_cast<uintptr_t>(parameter))); }
+enum pcie_result attempt(unsigned number) {
+  if (!thisChip()) { LOG("not an SM8250"); return PCIE_IMPOSSIBLE; }
+  if (number > 1) LOG("attempt %u of %u", number, static_cast<unsigned>(PCIE_TRIES));
+  return bringUp(5) ? PCIE_READY : PCIE_FAILED;
+}
+void rest(unsigned milliseconds) { IOSleep(milliseconds); }
+
+void run(void *parameter, wait_result_t) {
+  const auto steps = static_cast<unsigned>(reinterpret_cast<uintptr_t>(parameter));
+  if (steps >= 5) pcie::connect();                                                       // Wi-Fi 和蓝牙也会来，只能有一个线程在做
+  else if (thisChip()) bringUp(steps);
+  else LOG("not an SM8250");
+}
 
 // 控制器用设备编号的校验值查表，得到 SMMU 的编号
 uint8_t checksum(uint16_t number) {
@@ -320,13 +338,15 @@ uint8_t checksum(uint16_t number) {
 }  // namespace
 
 bool pcie::connect() {
-  // Wi-Fi 和蓝牙的线程都会来，后到的等先到的做完
+  // Wi-Fi 和蓝牙的线程都会来，后到的等先到的做完，包括失败以后的几次重试。全部失败以后不再动硬件，蓝牙可能已经在用同一颗芯片
   enum : UInt32 { untouched, working, failed, ready };
-  static volatile UInt32 state = untouched;
-  if (OSCompareAndSwap(untouched, working, &state)) state = bringUp(5) ? ready : failed;
-  while (state == working) IOSleep(5);
-  return state == ready;
+  static UInt32 state = untouched;
+  if (OSCompareAndSwap(untouched, working, &state)) __atomic_store_n(&state, pcie_persist(attempt, rest) ? ready : failed, __ATOMIC_RELEASE);
+  while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == working) IOSleep(5);
+  return __atomic_load_n(&state, __ATOMIC_ACQUIRE) == ready;
 }
+
+bool pcie::powered() { return supplied; }
 
 volatile uint8_t *pcie::window(uint32_t *size) {
   *size = deviceSize;

@@ -45,6 +45,17 @@ uint32_t bus_vote(const struct command_entry *entry, uint32_t bytes, uint32_t av
   return 1u << 30 | 1u << 29 | bus_units(average, width, bytes, unit) << 14 | bus_units(peak, width, bytes, unit);
 }
 
+// 间隔逐次变长：很快恢复的问题不多等，供电管理还忙时多给它一些时间
+int pcie_persist(enum pcie_result (*attempt)(unsigned number), void (*rest)(unsigned milliseconds)) {
+  static const unsigned pauses[PCIE_TRIES] = {0, 2000, 8000};
+  for (unsigned i = 0; i < PCIE_TRIES; i++) {
+    if (pauses[i]) rest(pauses[i]);
+    const enum pcie_result result = attempt(i + 1);
+    if (result != PCIE_FAILED) return result == PCIE_READY;
+  }
+  return 0;
+}
+
 uint32_t config_target(unsigned bus, unsigned device, unsigned function) { return bus << 24 | device << 19 | function << 16; }
 
 // 本机设备树 qcom,pcie@1c00000 的 qcom,phy-sequence：先上电，最后解除复位并启动

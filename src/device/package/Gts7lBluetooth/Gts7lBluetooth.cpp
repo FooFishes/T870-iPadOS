@@ -140,7 +140,11 @@ bool startChip() {
   bool silent = false;
   if (!qca_patch_valid(gts7l_bluetooth_patch_start, patchLength, &silent) ||
       !qca_settings_prepare(gts7l_bluetooth_settings_start, settingsLength, address, QCA_SPEED_3200000)) { LOG("the firmware is missing or damaged"); return false; }
-  if (!pcie::connect()) { LOG("the supplies shared with Wi-Fi are off"); return false; }
+  // 芯片的供电和 Wi-Fi 共用，由 PCIe 的第 2 步打开；蓝牙自己只另外需要开关引脚和串口（本机设备树的 bt_qca6390，Linux 的 pwrseq-qcom-wcn 也是这样分的）。
+  // 所以链路没有建立时照样启动，但要等 PCIe 的几次重试都结束：重试会再次操作 Wi-Fi 的开关，它和蓝牙的开关要相隔 100 毫秒以上
+  const bool link = pcie::connect();
+  if (!link && !pcie::powered()) { LOG("the supplies shared with Wi-Fi are off"); return false; }
+  if (!link) LOG("the link to Wi-Fi is down, continuing with the shared supplies");
   if (!port.start() || !port.setSpeed(115200) || !power()) return false;
 
   struct qca_version version = {};

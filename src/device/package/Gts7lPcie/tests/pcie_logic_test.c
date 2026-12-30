@@ -15,8 +15,28 @@ static void entry(unsigned at, const char *name, uint32_t address, unsigned leng
   word(at + 16, address); half(at + 20, length); half(at + 22, offset);
 }
 
+// 建立链路的尝试。good 是第几次成功，0 表示一直失败
+static unsigned good, tries, rested, rests, impossible;
+static enum pcie_result attempt(unsigned number) {
+  CHECK(number == ++tries && rests == tries - 1);                                  // 每次失败以后都要等一段时间
+  return impossible ? PCIE_IMPOSSIBLE : tries == good ? PCIE_READY : PCIE_FAILED;
+}
+static void rest(unsigned milliseconds) { CHECK(milliseconds >= 1000); rested += milliseconds; rests++; }
+static int persist(unsigned succeeds) { good = succeeds; tries = rested = rests = 0; return pcie_persist(attempt, rest); }
+
+static void retries(void) {
+  CHECK(persist(1) && tries == 1 && !rested);                                      // 正常情况不多等
+  CHECK(persist(2) && tries == 2);                                                 // 第一次失败后能恢复
+  CHECK(persist(PCIE_TRIES) && tries == PCIE_TRIES);
+  CHECK(!persist(0) && tries == PCIE_TRIES && rested <= 10000);                    // 次数和时间都有限，最后一次失败后不再等
+  impossible = 1;
+  CHECK(!persist(0) && tries == 1 && !rested);
+  impossible = 0;
+}
+
 int main(void) {
   struct command_entry e;
+  retries();
   CHECK(!command_db_find(db, sizeof(db), "SN6", &e));                              // 没有标记
   word(4, 0x0c0330db);
   CHECK(!command_db_find(db, sizeof(db), "SN6", &e));                              // 空的

@@ -3,7 +3,8 @@
 #include <stdint.h>
 
 namespace pcie {
-bool connect();                                                  // 走完全部步骤，可以重复调用，也可以来自不同线程
+bool connect();                                                  // 走完全部步骤，失败时隔几秒再试，最多约 15 秒后返回。可以重复调用，也可以来自不同线程
+bool powered();                                                  // connect 返回以后：芯片的供电是否已经打开。链路没有建立时也可能是 true
 volatile uint8_t *window(uint32_t *size);                        // 设备的寄存器
 uint32_t read(unsigned offset, unsigned size);                   // 配置空间
 void write(unsigned offset, unsigned size, uint32_t value);
