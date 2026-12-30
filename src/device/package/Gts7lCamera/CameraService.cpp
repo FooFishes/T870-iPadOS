@@ -112,10 +112,15 @@ IOReturn setExposure(OSObject *client, uint32_t number, uint32_t exposureLines, 
 }  // namespace
 
 bool camera_allocate(IOBufferMemoryDescriptor *list[CAMERA_BUFFERS], uint32_t bytes) {
+  bool added[CAMERA_BUFFERS] = {};
   for (int i = 0; i < CAMERA_BUFFERS; i++) {
     if (list[i]) continue;
     list[i] = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | kIOMemoryKernelUserShared, round_page(bytes), PAGE_SIZE);
-    if (!list[i]) return false;
+    if (!list[i]) {
+      while (i--) if (added[i]) OSSafeReleaseNULL(list[i]);                // 一套不完整的缓冲区用不上，却占着几十兆
+      return false;
+    }
+    added[i] = true;
     bzero(list[i]->getBytesNoCopy(), list[i]->getLength());
   }
   return true;
@@ -268,27 +273,42 @@ static void nameChip() {
   OSSafeReleaseNULL(bus);
 }
 
+// 服务和锁都准备好之后才公布 source 和设备树里的记录，那以后不会再失败
 bool camera_publish(const CameraSource *wanted) {
   if (source) return false;
-  info.abi = CAMERA_ABI;
-  wanted->describe(&info);
+  camera_info found = {};
+  found.abi = CAMERA_ABI;
+  wanted->describe(&found);
   // 没有镜头时不能登记：系统会以为有相机，应用打开后却什么也得不到
-  if (!info.streams) { LOG("%s: no usable camera, nothing published", wanted->name); return false; }
-  frameLock = IOLockAlloc();
+  if (!found.streams) { LOG("%s: no usable camera, nothing published", wanted->name); return false; }
+  PE_parse_boot_argn("gts7l-camera-video", &found.video, sizeof(found.video));
+  PE_parse_boot_argn("gts7l-camera-log", &found.log, sizeof(found.log));
+  IOService *parent = IOService::getResourceService();
+  IOLock *made = IOLockAlloc();
   auto *service = OSTypeAlloc(AppleH13CamIn);
-  if (!frameLock || !service || !service->init()) return false;
+  bool attached = false, ok = made && service && service->init();
+  if (ok) {
+    // 沙盒只允许 mediaserverd 打开苹果的相机服务，这个名字的服务在它的名单之外（IOUserClient.cpp 的 native_sandbox_grant）
+    // 测试程序（check/Check.c）也要打开它，用来写日志
+    unsigned check = 0;
+    PE_parse_boot_argn("gts7l-camera-check", &check, sizeof(check));
+    service->setProperty("NativeSandboxGrantProcess", check ? "mediaserverd,sleepd" : "mediaserverd");
+    service->setProperty("FirmwareLoaded", kOSBooleanTrue);
+    attached = service->attach(parent);
+    ok = attached && service->start(parent);
+  }
+  if (!ok) {
+    LOG("%s: the camera service does NOT start (%d, %d, %d), nothing published", wanted->name, made != nullptr, service != nullptr, attached);
+    if (attached) service->detach(parent);
+    OSSafeReleaseNULL(service);
+    if (made) IOLockFree(made);
+    return false;
+  }
+  info = found;
+  frameLock = made;
   source = wanted;
-  PE_parse_boot_argn("gts7l-camera-video", &info.video, sizeof(info.video));
-  PE_parse_boot_argn("gts7l-camera-log", &info.log, sizeof(info.log));
   describeHardware();
   if (info.video) nameChip();
-  // 沙盒只允许 mediaserverd 打开苹果的相机服务，这个名字的服务在它的名单之外（IOUserClient.cpp 的 native_sandbox_grant）
-  // 测试程序（check/Check.c）也要打开它，用来写日志
-  unsigned check = 0;
-  PE_parse_boot_argn("gts7l-camera-check", &check, sizeof(check));
-  service->setProperty("NativeSandboxGrantProcess", check ? "mediaserverd,sleepd" : "mediaserverd");
-  service->setProperty("FirmwareLoaded", kOSBooleanTrue);
-  if (!service->attach(IOService::getResourceService()) || !service->start(IOService::getResourceService())) return false;
   service->registerService();
   LOG("%s published, %u cameras", source->name, info.streams);
   for (uint32_t i = 0; i < info.streams; i++)

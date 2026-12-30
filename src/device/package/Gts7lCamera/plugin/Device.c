@@ -66,6 +66,7 @@ __attribute__((visibility("default"))) OSStatus H13ISPCaptureDeviceCreate(CFAllo
   pthread_mutex_init(&d->lock, NULL);
   values_init(&d->values, "device");
   CFMutableArrayRef streams = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+  if (!streams) { link_error("no memory for the list of cameras"); CFRelease(object); return kCMBaseObjectError_AllocationFailed; }
   for (uint32_t i = 0; i < info->streams; i++) {
     CMBaseObjectRef stream = NULL;
     const OSStatus made = stream_create(i, &stream);
