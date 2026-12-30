@@ -39,6 +39,14 @@ constexpr const char *classNames[classes] = {"", "idle", "kernel", "realtime", "
 
 unsigned domainOf(unsigned cpu) { return cpu < 4 ? 0 : cpu < 7 ? 1 : 2; }
 
+// 在运行的核心，每个一位。启动参数 cpus=4 或者大核没有启动时，不能假设八个都在
+uint32_t runningCores;
+void markRunning(void *) {
+  const int cpu = cpu_number();
+  if (cpu >= 0 && cpu < static_cast<int>(cores)) __atomic_or_fetch(&runningCores, 1u << cpu, __ATOMIC_RELAXED);
+}
+bool isRunning(unsigned cpu) { return runningCores >> cpu & 1; }
+
 enum governor_load loadOf(unsigned kind) {
   switch (kind) {
     case PERFCONTROL_CLASS_IDLE: return GOVERNOR_IDLE;
@@ -334,6 +342,7 @@ void logIdleCost() {
   cpu_broadcast_xcall_simple(TRUE, measureFlush, nullptr);
   for (unsigned d = 0; d < domains; d++) {
     const unsigned cpu = firstCore[d];
+    if (!isRunning(cpu)) continue;
     LOG("cpu %u empties its cache before every idle: %llu ns, CLIDR %llx, LoUIS %llu", cpu, cacheTicks[cpu] * 1000000 / millisecond, cacheLevels[cpu], cacheLevels[cpu] >> 21 & 7);
   }
 }
@@ -389,6 +398,9 @@ void shareCores() {
   uint32_t level = 0, rounds = 0;
   PE_parse_boot_argn("gts7l-sched", &level, sizeof(level));
   PE_parse_boot_argn("gts7l-sched-test", &rounds, sizeof(rounds));
+  if (!level && !rounds) return;   // 不改设置就不碰内核的调度数据
+  // 内核只为启动过核心的集群建立调度数据，读另一个集群的会访问空指针
+  if (!(runningCores & 0x0f) || !(runningCores & 0xf0)) return LOG("one core type is not running, sharing stays as it is");
   const bool ready = schedulerReady();
   logEdges();
   if (!ready) return LOG("the scheduler does not separate the core types, nothing changed");
@@ -396,8 +408,8 @@ void shareCores() {
     allowSharing(i & 1);
     schedulerTest(i & 1 ? "small cores may share" : "small cores keep their work");
   }
-  if (rounds || level) allowSharing(level != 0);
-  if (rounds || level) logEdges();
+  allowSharing(level != 0);
+  logEdges();
 }
 }  // namespace
 
@@ -424,13 +436,16 @@ extern "C" void gts7l_performance_touch(void) {
 // 所有核心都运行之后，在单独的线程里调用
 extern "C" void gts7l_performance_start(void) {
   clock_interval_to_absolutetime_interval(1, kMillisecondScale, &millisecond);
+  cpu_broadcast_xcall_simple(TRUE, markRunning, nullptr);
+  LOG("running cores %02x", runningCores);
   logTopology();
   PE_parse_boot_argn("gts7l-placement", &period, sizeof(period));
   if (period) logIdleCost();
   const bool govern = startGovernor();
   if (!govern && !period) return shareCores();
   // 一直空闲的核心没有回调，先当作空闲
-  for (Usage &u : usage) { u.running = PERFCONTROL_CLASS_IDLE; u.since = mach_absolute_time(); }
+  for (unsigned c = 0; c < cores; c++)
+    if (isRunning(c)) { usage[c].running = PERFCONTROL_CLASS_IDLE; usage[c].since = mach_absolute_time(); }
   static struct sched_perfcontrol_callbacks callbacks = {.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_CURRENT, .csw = onSwitch, .state_update = onUpdate};
   sched_perfcontrol_register_callbacks(&callbacks, 0);
   __atomic_store_n(&governing, govern, __ATOMIC_RELEASE);
