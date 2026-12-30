@@ -38,7 +38,7 @@ const char answers[] = "/private/var/containers/Shared/SystemGroup/systemgroup.c
 const char seen[] = "/private/var/ngpu/camera/seen", seenText[] = "front and rear\n";
 // 相机应用拍照时不看镜头提供哪些格式：「设置 > 相机 > 格式」是「高效」时直接要 HEIC，平板上没有它的编码器。
 // 所以第一次开机时把这个选项改成「兼容性最佳」（1），照片是 JPEG，录像是 H.264，其他设置不动。
-// 只改一次：chosen 记下原来的值，之后用户自己选的不再改回去（settings_decide），那时照片会失败，其他功能不受影响，见 plugin/Codecs.c。
+// 只改一次：chosen 记下原来的值，之后用户自己选的不再改回去（settings_apply），那时照片会失败，其他功能不受影响，见 plugin/Codecs.c。
 // 应用由此决定格式的地方：CameraUI 的 -[CAMUserPreferences photoEncodingBehavior]。
 // 第二项表示「已经为空间视频改成过高效」：没有它时，应用在支持空间视频的机型上会改回去一次
 const char settings[] = "/private/var/mobile/Library/Preferences/com.apple.camera.plist";
@@ -118,76 +118,60 @@ int replace(Steps *steps, const char *path, const uint8_t *data, size_t size, ui
   return file_replace(&all, &f);
 }
 
-// 0 表示有这个文件，否则是打开时的错误
-int look(const char *path, vfs_context_t context) {
+// 整个文件读进 data，最多 room 字节
+int readAll(const char *path, vfs_context_t context, uint8_t *data, size_t room, size_t *size) {
   vnode_t node = nullptr;
-  if (const int error = vnode_open(path, FREAD, 0, 0, &node, context)) return error;
+  int error = vnode_open(path, FREAD, 0, 0, &node, context);
+  if (error) return error;
+  uint64_t stored = 0;
+  int left = 0;
+  error = fileSize(node, context, &stored);
+  if (!error && stored > room) error = EFBIG;
+  if (!error) error = vn_rdwr(UIO_READ, node, reinterpret_cast<caddr_t>(data), static_cast<int>(stored), 0, UIO_SYSSPACE, 0, vfs_context_ucred(context), &left, vfs_context_proc(context));
+  if (!error && left) error = EIO;
   vnode_close(node, FREAD, context);
-  return 0;
+  *size = static_cast<size_t>(stored);
+  return error;
 }
 
-struct Text { char text[12]; };
-Text described(int value) {                             // settings_get 的结果
-  Text t;
-  if (value >= 0) snprintf(t.text, sizeof(t.text), "%d", value);
-  else snprintf(t.text, sizeof(t.text), "%s", value == SETTINGS_ABSENT ? "not set" : "other");
-  return t;
+int saveRecord(void *steps, const char *text, size_t size) {
+  const int result = replace(static_cast<Steps *>(steps), chosen, reinterpret_cast<const uint8_t *>(text), size, 0644, 0);
+  return result > 0 ? result : 0;
+}
+int saveSettings(void *steps, const uint8_t *data, size_t size) {
+  const int result = replace(static_cast<Steps *>(steps), settings, data, size, 0600, 501);
+  return result > 0 ? result : 0;
 }
 
-// 返回值与 file_replace 相同。jpeg：之后照片用 JPEG
-int choose_formats(Steps *steps, bool *jpeg) {
-  const auto context = steps->context;
+// 返回之后照片能不能用 JPEG。先后次序和中途断电时怎么办见 Settings.h
+bool choose_formats(Steps *steps) {
   // most：不改动更大的文件。改动之后的也不能超过它，否则下次开机就不认自己写的文件了。room：每改一项，文件最多变成原来的几倍，见 Settings.c
   constexpr size_t most = 256 * 1024, room = 8 * most + 1024;
   // 相机还没有打开过时没有这个文件，从空的字典开始
   static const uint8_t none[] = {'b', 'p', 'l', 'i', 's', 't', '0', '0', 0xd0, 8, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1,
                                  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9};
-  vnode_t node = nullptr;
-  int error = vnode_open(settings, FREAD, 0, 0, &node, context);
-  if (error && error != ENOENT) return error;
   auto *data = static_cast<uint8_t *>(IOMallocData(room));
-  size_t size = sizeof(none);
-  if (!data) error = ENOMEM;
-  else if (error) { memcpy(data, none, size); error = 0; }
+  if (!data) { LOG("camera formats: no memory, NOT changed"); return false; }
+  uint8_t record[SETTINGS_RECORD] = {};
+  settings_job job = {{choices[0], choices[1]}, 1, data, 0, room, most};
+  int error = readAll(settings, steps->context, data, most, &job.size);
+  if (error == ENOENT) { memcpy(data, none, job.size = sizeof(none)); error = 0; }
+  job.record = reinterpret_cast<const char *>(record);
+  job.record_error = readAll(chosen, steps->context, record, sizeof(record), &job.record_size);
+  if (job.record_error == EFBIG) job.record_error = 0, job.record_size = 0;        // 有记录，只是看不懂，见 settings_record_read
+  if (error) LOG("camera formats: the settings cannot be read (%d), left alone this time", error);
   else {
-    uint64_t stored = 0;
-    error = fileSize(node, context, &stored);
-    if (!error && stored > most) error = EFBIG;
-    if (!error) {
-      int left = 0;
-      size = static_cast<size_t>(stored);
-      error = vn_rdwr(UIO_READ, node, reinterpret_cast<caddr_t>(data), static_cast<int>(size), 0, UIO_SYSSPACE, 0, vfs_context_ucred(context), &left,
-                      vfs_context_proc(context));
-      if (!error && left) error = EIO;
-    }
+    const settings_steps all = {steps, saveRecord, saveSettings};
+    const settings_step step = settings_apply(&all, &job);
+    char now[2][40];
+    for (int i = 0; i < SETTINGS_KEYS; i++) settings_text(&job.now[i], now[i]);
+    const char *what = step == SETTINGS_KEEP ? "already JPEG and H.264" : step == SETTINGS_CHANGED ? "set to JPEG and H.264" : step == SETTINGS_CHOSEN ? "the user chose another, photos will FAIL until it is Most Compatible again" :
+                       step == SETTINGS_WAIT ? "the record cannot be read, left alone this time" : step == SETTINGS_LEFT ? "a value that cannot be recorded, left alone" : "NOT changed, the next start tries again";
+    LOG("camera formats: %s (%d), before %s, upgrade before %s", what, step == SETTINGS_WAIT ? job.record_error : job.error, now[0], now[1]);
+    if (job.unfinished) LOG("camera formats: the record is NOT finished (%d), the next start does it", job.unfinished);
   }
-  if (node) vnode_close(node, FREAD, context);
-  const int record = look(chosen, context);
-  const int before = error ? static_cast<int>(SETTINGS_UNKNOWN) : settings_get(data, size, choices[0]);
-  const int second = error ? static_cast<int>(SETTINGS_UNKNOWN) : settings_get(data, size, choices[1]);
-  const settings_step step = before == SETTINGS_UNKNOWN ? SETTINGS_CHANGE : settings_decide(before, record, 1);      // 格式不认识时，下面也不会改
-  if (step == SETTINGS_CHOSEN || step == SETTINGS_WAIT) {
-    if (step == SETTINGS_CHOSEN) LOG("camera formats: the user chose %s, photos will FAIL until it is Most Compatible again", described(before).text);
-    else LOG("camera formats: the record cannot be read (%d), so the setting (%s) is left alone this time", record, described(before).text);
-    *jpeg = before == 1;
-    IOFreeData(data, room);
-    return FILE_UNCHANGED;
-  }
-  size_t changed = error ? 0 : size;
-  for (const char *key : choices) if (changed) changed = settings_put(data, changed, room, key, 1);
-  // 写之前再读一遍：每一项都要能找到，而且已经是要的值，再改也不会变
-  for (const char *key : choices) if (changed && settings_put(data, changed, room, key, 1) != changed) changed = 0;
-  if (!error) error = !changed ? EFTYPE : changed > most ? EFBIG : changed == size ? static_cast<int>(FILE_UNCHANGED) : replace(steps, settings, data, changed, 0600, 501);
-  if (data) IOFreeData(data, room);
-  *jpeg = error <= 0;
-  if (*jpeg && record) {                                 // 改成之后才记。反过来的话，没有改成时会以为现在的值是用户选的
-    const Text was = described(before), wasSecond = described(second);          // 第二项也改了，要能恢复，所以也记下
-    char text[80];
-    const int length = snprintf(text, sizeof(text), "format before: %s\nupgrade before: %s\n", was.text, wasSecond.text);
-    const int result = replace(steps, chosen, reinterpret_cast<const uint8_t *>(text), static_cast<size_t>(length), 0644, 0);
-    LOG("camera formats: before %s, upgrade before %s, record %s (%d)", was.text, wasSecond.text, result > 0 ? "NOT written, a later choice will be changed back once" : "written", result);
-  }
-  return error;
+  IOFreeData(data, room);
+  return !error && job.on;
 }
 
 const char *outcome(int result) { return result == FILE_REPLACED ? "written" : result ? "FAILED" : "unchanged"; }
@@ -228,10 +212,7 @@ extern "C" void gts7l_camera_write(gts7l_move_t move, void *moveContext) {
   const auto *text = reinterpret_cast<const uint8_t *>(empty), *mark = reinterpret_cast<const uint8_t *>(seenText);
   int result = replace(&steps, cache, text, sizeof(empty) - 1, 0600, 501);
   LOG("camera list %s (%d)", result > 0 ? "NOT reset" : "reset", result);
-  bool jpeg = false;
-  result = choose_formats(&steps, &jpeg);
-  if (jpeg) parts |= CAMERA_PART_JPEG;
-  LOG("camera formats: %s (%d)", result > 0 ? "NOT changed, photos will fail" : result ? "set to JPEG and H.264" : jpeg ? "already JPEG and H.264" : "left alone", result);
+  if (choose_formats(&steps)) parts |= CAMERA_PART_JPEG;
 
   // 先清空，成功之后才写记号。反过来的话，清空失败时下次开机会以为已经清过，「相机」图标就一直不出现
   const wanted_file seenFile = {seen, mark, sizeof(seenText) - 1, 0644, 0};
