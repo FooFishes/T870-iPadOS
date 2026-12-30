@@ -8,21 +8,22 @@
  
  #include <mach/mach_types.h>
  #include <mach/memory_object_types.h>
-@@ -3991,6 +3992,21 @@
+@@ -3991,6 +3992,22 @@
  		return 0;
  	}
  
 +	/*
 +	 * AMFI starts some programs, WebKit's processes among them, only from an authenticated volume, and asks for that
 +	 * here. On an iPad APFS checks the seal of SystemOS and knows the answer. Here the UFS driver checks every block of
-+	 * the volume, against the hashes that the boot image vouches for, so the answer comes from there.
++	 * the volume, against the hashes that the boot image vouches for, so the answer comes from there. The App Cryptex is
++	 * part of the kernel itself.
 +	 */
 +	if (command == FSIOC_AUTH_FS && data != NULL && ((fsioc_auth_fs_t *)(void *)data)->authvp == NULLVP) {
-+		extern int native_verified_block_root_authorized(dev_t device);
++		extern int native_verified_block_root_authorized(dev_t device), gts7l_app_image_trusted(dev_t device);
 +		mount_t mp = vp->v_mount;
 +
 +		if (mp != NULL && (mp->mnt_flag & MNT_RDONLY) && mp->mnt_devvp != NULLVP &&
-+		    native_verified_block_root_authorized(vnode_specrdev(mp->mnt_devvp))) {
++		    (native_verified_block_root_authorized(vnode_specrdev(mp->mnt_devvp)) || gts7l_app_image_trusted(vnode_specrdev(mp->mnt_devvp)))) {
 +			return 0;
 +		}
 +	}

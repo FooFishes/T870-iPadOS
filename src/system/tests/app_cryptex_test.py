@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from hashlib import sha384
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -43,7 +44,8 @@ class AppCryptex(unittest.TestCase):
         tool.apfs.Volume = volume
         with zipfile.ZipFile(self.d / 'x.ipsw', 'w') as ipsw:
             ipsw.writestr('BuildManifest.plist', plistlib.dumps({'BuildIdentities': [
-                {'Manifest': {part: {'Info': {'Path': path}} for part, path in identity.items()}} for identity in identities]}))
+                {'Manifest': {part: {'Info': {'Path': path}, 'Digest': sha384(self.FILES.get(path, b'')).digest()} for part, path in identity.items()}}
+                for identity in identities]}))
             for name, data in files.items():
                 ipsw.writestr(name, data)
         out = Path(tempfile.mkdtemp(dir=self.d))
@@ -67,7 +69,7 @@ class AppCryptex(unittest.TestCase):
                 ('没有这一组', [{}], self.FILES, Volume), ('两组不同', [PAIR, {**PAIR, 'Cryptex1,AppTrustCache': 'b'}], self.FILES, Volume),
                 ('有的条目缺信任列表', [PAIR, {'Cryptex1,AppOS': 'a.dmg'}], self.FILES, Volume), ('只有信任列表', [{'Cryptex1,AppTrustCache': 'a.dmg.trustcache'}], self.FILES, Volume),
                 ('包里没有镜像', [PAIR], {'a.dmg.trustcache': TRUST}, Volume), ('包里没有信任列表', [PAIR], {'a.dmg': IMAGE}, Volume),
-                ('长度不是整块', [PAIR], {**self.FILES, 'a.dmg': IMAGE + b'x'}, Volume), ('是别的卷', [PAIR], self.FILES, Other), ('缺少需要的程序', [PAIR], self.FILES, Empty)):
+                ('镜像与摘要不符', [PAIR], {**self.FILES, 'a.dmg': IMAGE[:-1] + b'x'}, Volume), ('信任列表与摘要不符', [PAIR], {**self.FILES, 'a.dmg.trustcache': b'Trust'}, Volume), ('是别的卷', [PAIR], self.FILES, Other), ('缺少需要的程序', [PAIR], self.FILES, Empty)):
             with self.subTest(what), self.assertRaises((SystemExit, KeyError)):
                 self.run_on(identities, files, volume)
 
