@@ -1,0 +1,261 @@
+// 插件的采集、照片、通知、编码器和录像统计，接在真的内核服务和合成彩条上，用真的线程。
+// 对应用重要的是：每次按下快门恰好有一个结果；停止和重新开始不会互相等待；过期的断流通知不发；帧率是要的那个
+#include "fakes/system.h"
+#include "../plugin/Encoder.h"
+#include "../plugin/Link.h"
+#include "../plugin/Movie.h"
+#include "../plugin/Notify.h"
+#include "../plugin/Stream.h"
+#include "../plugin/Values.h"
+char *strstr(const char *, const char *);
+int sscanf(const char *, const char *, ...);
+
+static int failures;
+#define CHECK(c, ...) do { if (!(c)) { failures++; printf("FAILED line %d: %s ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); } } while (0)
+typedef void (^handler)(CVPixelBufferRef, CMTime);
+
+static unsigned frames, stills;
+static uint64_t last_at;
+static CMBaseObjectRef stream, stop_inside;
+static unsigned get(unsigned *n) { return __atomic_load_n(n, __ATOMIC_ACQUIRE); }
+static OSStatus start(void) { return ((const FigCaptureStreamClass *)CMBaseObjectGetVTable(stream)->derived)->start(stream); }
+static void set(const char *key, CFTypeRef value) {
+  extern CFStringRef CFStringCreateWithCString(CFAllocatorRef, const char *, uint32_t);
+  CFStringRef k = CFStringCreateWithCString(NULL, key, 0);
+  CHECK(!CMBaseObjectGetVTable(stream)->base->set(stream, k, value), "%s", key);
+  CFRelease(k);
+  if (value) CFRelease(value);
+}
+static uint64_t ms(void) { return mach_absolute_time() / 1000000; }
+#define WAIT(c, limit) do { const uint64_t until = ms() + (limit); while (!(c) && ms() < until) nap(2); } while (0)
+
+static void press(void) { set("StillImageCaptureNow", dictionary()); }
+static CFTypeRef one(CFStringRef key, CFTypeRef value) { CFMutableDictionaryRef d = dictionary(); put(d, key, value); return d; }
+static CFTypeRef output(int width, int height) {
+  CFMutableDictionaryRef d = dictionary();
+  put(d, CFSTR("Width"), number(width));
+  put(d, CFSTR("Height"), number(height));
+  put(d, CFSTR("PixelFormat"), number('420f'));
+  return d;
+}
+
+static void prepare(void) {
+  handler video = ^(CVPixelBufferRef picture, CMTime at) {
+    (void)picture;
+    __atomic_store_n(&last_at, (uint64_t)at.value, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&frames, 1, __ATOMIC_ACQ_REL);
+    CMBaseObjectRef mine = __atomic_exchange_n(&stop_inside, NULL, __ATOMIC_ACQ_REL);
+    if (mine) stream_stop(mine);
+  };
+  handler still = ^(CVPixelBufferRef picture, CMTime at) { (void)picture; (void)at; __atomic_fetch_add(&stills, 1, __ATOMIC_ACQ_REL); };
+  CFMutableDictionaryRef outputs = dictionary(), handlers = dictionary(), enabled = dictionary();
+  put(outputs, CFSTR("PrimaryScaler"), output(320, 240));
+  put(outputs, CFSTR("StillImage"), output(640, 480));
+  CFMutableDictionaryRef a = dictionary(), b = dictionary();
+  CFDictionarySetValue(a, CFSTR("PixelBufferHandler"), (CFTypeRef)video);
+  CFDictionarySetValue(b, CFSTR("PixelBufferHandler"), (CFTypeRef)still);
+  put(handlers, CFSTR("PrimaryScaler"), a);
+  put(handlers, CFSTR("StillImage"), b);
+  CFDictionarySetValue(enabled, CFSTR("PrimaryScaler"), kCFBooleanTrue);
+  set("VideoOutputConfigurations", outputs);
+  set("VideoOutputHandlers", handlers);
+  set("VideoOutputsEnabled", enabled);
+}
+static void more_frames(unsigned n) { const unsigned now = get(&frames); WAIT(get(&frames) >= now + n, 5000); CHECK(get(&frames) >= now + n, "no pictures"); }
+
+static void photos(void) {
+  // 相机关着时按下：马上知道失败
+  press();
+  WAIT(notices("photo") == 1, 1000);
+  CHECK(notices("photo") == 1 && !get(&stills), "");
+  CHECK(!start(), "");
+  more_frames(5);
+  for (int i = 0; i < 4; i++) press();                       // 连拍：一张不多，一张不少
+  WAIT(get(&stills) == 4, 2000);
+  more_frames(5);
+  CHECK(get(&stills) == 4 && notices("photo") == 1, "%u %u", get(&stills), notices("photo"));
+
+  // 一直没有缓冲区：每次从自己按下时算起，两秒之后失败
+  __atomic_store_n(&pool_fails, true, __ATOMIC_RELEASE);
+  uint64_t pressed[3];
+  for (int i = 0; i < 3; i++) { pressed[i] = ms(); press(); nap(300); }
+  for (unsigned i = 0; i < 3; i++) {
+    WAIT(notices("photo") >= 2 + i, 4000);
+    const uint64_t took = ms() - pressed[i];
+    CHECK(took >= 1990 && took < 2300, "photo %u failed after %u ms", i, (uint32_t)took);
+  }
+  for (int i = 0; i < 10; i++) press();                      // 排满时，多出来的马上失败；停止时，还在等的都失败
+  WAIT(notices("photo") >= 6, 500);
+  CHECK(notices("photo") == 6, "%u", notices("photo"));
+  stream_stop(stream);
+  WAIT(notices("photo") >= 14, 500);
+  __atomic_store_n(&pool_fails, false, __ATOMIC_RELEASE);
+  nap(50);
+  CHECK(notices("photo") == 14 && get(&stills) == 4, "%u %u", notices("photo"), get(&stills));
+}
+
+static void rates(void) {
+  CHECK(!start(), "");
+  static const double wanted[] = {24, 25, 29.97, 15, 10, 30};
+  for (int i = 0; i < 6; i++) {
+    set("MaximumFrameRate", real(wanted[i]));
+    more_frames(3);
+    const uint64_t from = __atomic_load_n(&last_at, __ATOMIC_ACQUIRE);
+    const unsigned count = get(&frames);
+    nap(1500);
+    const double rate = (get(&frames) - count) * 1e9 / (double)(__atomic_load_n(&last_at, __ATOMIC_ACQUIRE) - from);
+    CHECK(rate > wanted[i] * 0.96 && rate < wanted[i] * 1.04, "wanted %.2f, got %.2f", wanted[i], rate);
+  }
+  stream_stop(stream);
+}
+
+static void losing(void) {
+  CHECK(!start(), "");
+  more_frames(3);
+  kernel_break();
+  WAIT(notices("lost") == 1, 1000);
+  CHECK(notices("lost") == 1, "%u", notices("lost"));
+  // 通知还没有发出，应用已经重新开始：不能再发
+  CHECK(!start(), "");
+  more_frames(3);
+  notices_hold(true);
+  kernel_break();
+  WAIT(logged("LOST after") == 2, 1000);
+  CHECK(!start(), "");
+  more_frames(3);
+  notices_hold(false);
+  WAIT(logged("out of date"), 1000);
+  CHECK(logged("out of date") == 1 && notices("lost") == 1, "%u %u", logged("out of date"), notices("lost"));
+  more_frames(10);
+  stream_stop(stream);
+}
+
+// 在交出画面的线程上停止，别人同时重新开始，又不断按快门
+static void racing(void) {
+  const unsigned before = get(&stills) + notices("photo");
+  unsigned pressed = 0;
+  for (int i = 0; i < 40; i++) {
+    CHECK(!start(), "round %d", i);
+    if (i % 3) more_frames(1);
+    for (int j = 0; j < i % 4; j++, pressed++) press();
+    if (i % 2) { __atomic_store_n(&stop_inside, stream, __ATOMIC_RELEASE); if (i % 5) WAIT(!__atomic_load_n(&stop_inside, __ATOMIC_ACQUIRE), 1000); }
+    else stream_stop(stream);
+  }
+  __atomic_store_n(&stop_inside, NULL, __ATOMIC_RELEASE);
+  stream_stop(stream);
+  WAIT(get(&stills) + notices("photo") - before >= pressed, 3000);
+  nap(100);
+  CHECK(get(&stills) + notices("photo") - before == pressed, "%u results for %u photos", get(&stills) + notices("photo") - before, pressed);
+}
+
+// ---- 编码器 ----
+static OSStatus usage_answers[2], first_answer;
+static int calls;
+static OSStatus inner_set(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) { (void)o; (void)key; return usage_answers[integer(one(CFSTR("v"), CFRetain(value)), CFSTR("v"), 0) != 1]; }
+static OSStatus inner_start(CMBaseObjectRef o, void *s, uint64_t size, CFDictionaryRef a) { (void)o; (void)s; (void)size; (void)a; return 0; }
+static OSStatus inner_encode(CMBaseObjectRef o, void *f, CVPixelBufferRef p, CMTime at, CMTime d, CFDictionaryRef options, uint32_t *flags) {
+  (void)o; (void)f; (void)p; (void)at; (void)d; (void)options; (void)flags;
+  return calls++ ? 0 : first_answer;
+}
+static OSStatus inner_complete(CMBaseObjectRef o, CMTime until) { (void)o; (void)until; return 0; }
+static OSStatus inner_supported(CMBaseObjectRef o, CFDictionaryRef *out) { (void)o; (void)out; return 0; }
+struct functions {
+  uintptr_t version;
+  OSStatus (*start)(CMBaseObjectRef, void *, uint64_t, CFDictionaryRef);
+  OSStatus (*encode)(CMBaseObjectRef, void *, CVPixelBufferRef, CMTime, CMTime, CFDictionaryRef, uint32_t *);
+  OSStatus (*complete)(CMBaseObjectRef, CMTime);
+  OSStatus (*supported)(CMBaseObjectRef, CFDictionaryRef *);
+};
+static OSStatus make_inner(uint32_t codec, CFAllocatorRef a, CMBaseObjectRef *out) {
+  static const CMBaseClass base = {.version = 1, .storage = 8, .set = inner_set};
+  static const struct functions class = {1, inner_start, inner_encode, inner_complete, inner_supported};
+  static const CMBaseVTable table = {NULL, &base, &class};
+  (void)codec;
+  return CMDerivedObjectCreate(a, &table, 0, out);
+}
+void *fake_encoder(void) { return (void *)make_inner; }
+static OSStatus (*create)(uint32_t, CFAllocatorRef, CMBaseObjectRef *);
+OSStatus VTRegisterVideoEncoderWithInfo(uint32_t codec, CFDictionaryRef about, OSStatus (*f)(uint32_t, CFAllocatorRef, CMBaseObjectRef *)) { (void)codec; (void)about; create = f; return 0; }
+
+static void encode(OSStatus calls_usage, OSStatus recording_usage, OSStatus first, unsigned refused, int usage) {
+  CMBaseObjectRef e = NULL;
+  usage_answers[0] = calls_usage; usage_answers[1] = recording_usage; first_answer = first; calls = 0;
+  CHECK(!create('avc1', NULL, &e), "");
+  const struct functions *f = CMBaseObjectGetVTable(e)->derived;
+  CHECK(!f->start(e, NULL, 1920 | 1080ull << 32, NULL), "");
+  unsigned bad = 0;
+  for (int i = 0; i < 10; i++) bad += f->encode(e, NULL, NULL, (CMTime){i + (i > 4), 30, 1, 0}, (CMTime){1, 30, 1, 0}, NULL, NULL) != 0;
+  f->complete(e, (CMTime){0});
+  CFRelease(e);
+  char line[300] = "";
+  last_line("encoder: completed,", line, sizeof(line));
+  char used[24];
+  snprintf(used, sizeof(used), "usage %d", usage);
+  CHECK(bad == refused && strstr(line, used), "%u refused, %s", bad, line);
+  if (!first) CHECK(strstr(line, "1 missing (and 0 at the end)"), "%s", line);
+}
+static void encoders(void) {
+  encoder_start();
+  CHECK(create, "");
+  if (!create) return;
+  encode(0, 0, 0, 0, 1);
+  encode(-12900, 0, 0, 0, 0);                                // 请求被拒绝：仍在用默认的，记录也要这么写
+  encode(0, 0, -50, 1, 7);                                   // 第一帧失败，退回默认用途
+  encode(0, -12900, -50, 10, 1);                             // 退回也被拒绝：后面的都不送
+  encode(0, 0, 0, 0, 1);                                     // 上一次失败不影响下一次录像
+}
+
+// ---- 录像统计 ----
+static unsigned written;
+static void plain_write(const void *self, const void *name, CMSampleBufferRef s, const void *input) { (void)self; (void)name; (void)s; (void)input; written++; }
+static Boolean plain_microphone(const void *self, const void *name, const void **error) { (void)self; (void)name; (void)error; return true; }
+struct method methods[4] = {{"BWAudioSourceNode", "start:", (void *)plain_microphone}, {"BWAudioConverterNode", "renderSampleBuffer:forInput:", (void *)plain_write},
+                            {"BWQuickTimeMovieFileSinkNode", "renderSampleBuffer:forInput:", (void *)plain_write}};
+static void feed(int which, const void *self, uint32_t type, CMSampleBufferRef s) {
+  ((void (*)(const void *, const void *, CMSampleBufferRef, const void *))methods[which].code)(self, "renderSampleBuffer:forInput:", s, &type);
+  CFRelease(s);
+}
+static void movies(void) {
+  movie_start();
+  static const int one_file, other_file;
+  const void *const files[] = {&one_file, &other_file};
+  const uint32_t types[] = {'vide', 'soun'};
+  for (int f = 0; f < 2; f++) for (int t = 0; t < 2; t++) feed(2, files[f], types[t], sample(0, 0, 0, "Start", 0));
+  // 两个录像交错着写：一个从 10 秒开始，声音开头垫了 48 毫秒，结尾早 20 毫秒；另一个从 100 秒开始，声音晚 200 毫秒
+  for (int i = 0; i < 30; i++) {
+    feed(2, files[0], 'vide', sample(10 + i / 30.0, 1 / 30.0, 1, NULL, 0));
+    feed(2, files[1], 'vide', sample(100 + i / 30.0, 1 / 30.0, 1, NULL, 0));
+  }
+  feed(2, files[0], 'soun', sample(9.952, 0.5, 500, NULL, 0.048));
+  feed(2, files[1], 'soun', sample(100.2, 0.8, 800, NULL, 0));
+  feed(2, files[0], 'soun', sample(10.452, 0.528, 528, NULL, 0));
+  for (int f = 0; f < 2; f++) for (int t = 0; t < 2; t++) feed(2, files[f], types[t], sample(0, 0, 0, "Stop", 0));
+  CHECK(written == 71, "%u", written);
+  CHECK(logged("picture until Stop: 30 buffers, 30 samples, 3000 bytes, 10.000 s to 11.000 s") == 1 && logged("30 buffers, 30 samples, 3000 bytes, 100.000 s to 101.000 s") == 1, "");
+  char line[300];
+  int starts = 1, ends = 1;
+  unsigned seen = 0;
+  last_line("the sound starts", line, sizeof(line));
+  const char *at = strstr(line, "the sound starts");
+  CHECK(at && sscanf(at, "the sound starts %d us after the picture and ends %d us", &starts, &ends) == 2 && starts / 100 == 2000 && ends / 100 == 0, "%s", line);
+  seen = logged("the sound starts");
+  CHECK(seen == 2 && logged("the sound starts 0 us after the picture and ends -20000 us after it") + logged("the sound starts 0 us after the picture and ends -19999 us after it") == 1,
+        "%u pairs", seen);
+}
+
+int main(void) {
+  kernel_publish();
+  CHECK(link_open(), "");
+  CHECK(!stream_create(0, &stream), "");
+  prepare();
+  photos();
+  rates();
+  losing();
+  racing();
+  encoders();
+  movies();
+  CFRelease(stream);
+  CHECK(!logged("NOT given back") && !logged("does NOT start") && !logged("map buffer"), "");
+  printf("%s\n", failures ? "FAILED" : "all checks passed");
+  return failures != 0;
+}

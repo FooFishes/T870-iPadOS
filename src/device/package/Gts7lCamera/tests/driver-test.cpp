@@ -1,0 +1,242 @@
+// 内核里的相机服务、镜头和接收端：真的线程，模仿的硬件。检查启动失败、停不下来、画面没有归还、SMMU 的内容丢失这些平时碰不到的情况
+#include "fakes/hardware.h"
+#include "Gts7lCamera/CameraService.h"
+#include "Gts7lCamera/Sensor.h"
+#include "Gts7lCamera/Cci.h"
+
+static int failures;
+#define CHECK(c) do { if (!(c)) { failures++; printf("FAILED line %d: %s\n", __LINE__, #c); } } while (0)
+
+// ---- 模仿的硬件 ----
+Hardware hardware;
+std::atomic<int> fail_after{0}, locks{0}, objects{0}, memories{0};
+IOService *IOService::registered;
+extern "C" uint64_t mach_absolute_time(void) { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return static_cast<uint64_t>(t.tv_sec) * NSEC_PER_SEC + static_cast<uint64_t>(t.tv_nsec); }
+extern "C" void fake_log(const char *line) { if (getenv("SHOW")) fputs(line, stdout); }
+extern "C" unsigned fake_argument(const char *) { return 0; }
+extern "C" void proc_selfname(char *name, int size) { snprintf(name, static_cast<size_t>(size), "test"); }
+extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t body, void *context, integer_t, thread_t *thread) { return kernel_thread_start(body, context, thread); }
+
+constexpr uint64_t lite = 0xacd9000;
+constexpr uint32_t period = 33333333, resetDone = 1u << 17, frameDone = 1u << 4;
+uint32_t Registers::read(unsigned offset) const {
+  std::lock_guard<std::recursive_mutex> hold(hardware.mutex);
+  if (base + offset == lite + 0x1a28 && hardware.writing && hardware.queued && mach_absolute_time() - hardware.frame >= period) {
+    hardware.frame = mach_absolute_time();
+    hardware.address[0] = hardware.address[1];
+    hardware.queued--;
+    hardware.registers[lite + 0x1a28] |= frameDone;
+  }
+  return hardware.registers[base + offset];
+}
+void Registers::write(unsigned offset, uint32_t value) const {
+  std::lock_guard<std::recursive_mutex> hold(hardware.mutex);
+  auto &r = hardware.registers;
+  switch (base + offset) {
+  case lite + 0x0c: if (hardware.reset_fails) return; r[lite + 0x40] |= resetDone; hardware.writing = false; hardware.queued = 0; hardware.step("reset"); return;
+  case lite + 0x34: r[lite + 0x40] &= ~value; return;
+  case lite + 0x1a20: r[lite + 0x1a28] &= ~value; return;
+  case lite + 0x210: r[lite + 0x270] |= 1; return;
+  case lite + 0x1c00: if (value & 1) { hardware.writing = true; hardware.frame = mach_absolute_time(); hardware.step("writer on"); } return;
+  case lite + 0x1c04: if (hardware.queued < 2) hardware.address[hardware.queued++] = value; return;
+  }
+  r[base + offset] = value;
+}
+
+bool power_open() { hardware.step("power on"); return hardware.powered = !hardware.open_fails; }
+bool power_close() {
+  hardware.step("power off");
+  if (hardware.off_fails) return false;
+  std::lock_guard<std::recursive_mutex> hold(hardware.mutex);
+  hardware.powered = hardware.writing = false;
+  return true;
+}
+bool power_memory_ready() { return hardware.powered; }
+void power_look() {}
+bool receiver_clocks(unsigned, bool) { return hardware.powered; }
+bool sensor_supply(const sensor &, bool on) { hardware.step(on ? "sensor on" : "sensor off"); return true; }
+bool cci_open() { hardware.step("bus on"); return true; }
+void cci_close() { hardware.step("bus off"); }
+static std::atomic<uint32_t> frameLines;
+bool sensor_read(const sensor &s, uint16_t, unsigned, uint16_t *value) { *value = s.id; return true; }
+bool sensor_write_register(const sensor &, uint16_t address, uint16_t value, unsigned) { if (address == SENSOR_FRAME_LINES) frameLines = value; return true; }
+bool sensor_write_table(const sensor &s, const sensor_write *table, unsigned) { if (table == s.start) hardware.step("stream on"); if (table == s.stop) hardware.step("stream off"); return true; }
+static const sensor_write on[] = {{0x100, 1, 1, 0}}, off[] = {{0x100, 0, 1, 0}};
+static sensor one(uint8_t position) {
+  sensor s = {};
+  s.name = "test"; s.id = 0x1234; s.lanes = 4; s.margin = 6; s.position = position; s.width = 64; s.height = 48; s.frame_lines_30 = 1000; s.line_ns = 33333; s.gain_max = 512;
+  s.start = on; s.stop = off; s.start_count = s.stop_count = 1;
+  return s;
+}
+extern const sensor camera_sensors[] = {one(CAMERA_BACK), one(CAMERA_FRONT)};
+extern const unsigned camera_sensor_count = 2;
+
+// ---- 使用者 ----
+struct Client {
+  IOUserClient *port = nullptr;
+  Client() { CHECK(!IOService::registered->newUserClient(nullptr, nullptr, 0, nullptr, &port)); }
+  int call(uint32_t what, std::initializer_list<uint64_t> in, uint64_t *out = nullptr, camera_frame *frame = nullptr) {
+    IOExternalMethodArguments a = {};
+    a.scalarInput = in.begin(); a.scalarInputCount = static_cast<uint32_t>(in.size());
+    a.scalarOutput = out; a.scalarOutputCount = out != nullptr;
+    a.structureOutput = frame; a.structureOutputSize = frame ? sizeof *frame : 0;
+    return port->externalMethod(what, &a, nullptr, nullptr, nullptr);
+  }
+  uint64_t start(uint32_t stream = 0, int expected = 0) { uint64_t n = 0; const int got = call(CAMERA_START, {stream}, &n); if (got != expected) printf("start: %x\n", got); CHECK(got == expected); return n; }
+  camera_frame wait(uint64_t n) { camera_frame f = {}; CHECK(!call(CAMERA_WAIT, {n}, nullptr, &f)); return f; }
+};
+static void clear() { std::lock_guard<std::recursive_mutex> hold(hardware.mutex); hardware.steps.clear(); }
+static uint64_t ms() { return mach_absolute_time() / NSEC_PER_MSEC; }
+
+// 公布到一半失败：什么也不能留下，之后还能再来
+static void publishing() {
+  IOService::getResourceService();
+  const int before = objects, lockBefore = locks;
+  int tries = 0;
+  for (bool done = false; !done && tries < 10; tries++) {
+    fail_after = tries + 1;
+    done = camera_publish(&sensorCamera);
+    CHECK(done || (!IOService::registered && objects == before && locks == lockBefore));
+  }
+  fail_after = 0;
+  CHECK(tries > 4 && IOService::registered);               // 锁、服务对象、初始化、挂接、启动各失败过一次
+}
+
+// 分配到一半失败：已经分到的要还回去
+static void allocating(Client &a) {
+  const int before = memories;
+  for (int n = 1; n <= CAMERA_BUFFERS; n++) { fail_after = n; a.start(0, kIOReturnNoMemory); CHECK(memories == before); }
+  fail_after = 0;
+}
+
+// 正在读的画面：停止之后也不收回，下一次采集要等它归还
+static void lending(Client &a, Client &b) {
+  const uint64_t n = a.start();
+  const camera_frame f = a.wait(n);
+  a.call(CAMERA_STOP, {n});
+  uint64_t begun = ms();
+  clear();
+  b.start(0, kIOReturnBusy);
+  CHECK(ms() - begun >= 900 && ms() - begun < 3000 && !hardware.count("power on"));     // 等到放弃，没有碰过硬件
+  std::atomic<bool> returned{false};
+  pthread_t thread;
+  struct Both { Client *a; uint64_t n; std::atomic<bool> *returned; } both = {&a, n, &returned};
+  pthread_create(&thread, nullptr, [](void *p) -> void * {
+    auto *x = static_cast<Both *>(p);
+    usleep(200000);
+    x->returned->store(true);
+    x->a->call(CAMERA_DONE, {x->n});
+    return nullptr;
+  }, &both);
+  const uint64_t m = b.start();
+  CHECK(returned && m != n);
+  pthread_join(thread, nullptr);
+  // 采集期间也不会把借出去的再排进队列
+  const camera_frame g = b.wait(m);
+  for (int i = 0; i < 100; i++) {
+    std::lock_guard<std::recursive_mutex> hold(hardware.mutex);
+    for (int q = 0; q < hardware.queued; q++) CHECK(hardware.address[q] != 0x10000000 + g.buffer * 0x2000000);
+    usleep(2000);
+  }
+  a.call(CAMERA_DONE, {m});                                // 别人的编号不算
+  b.call(CAMERA_STOP, {m});
+  CHECK(f.sequence && g.sequence);
+  // 连接关闭也算归还
+  Client c;
+  begun = ms();
+  b.port->clientClose();
+  const uint64_t k = c.start();
+  CHECK(ms() - begun < 900);
+  c.call(CAMERA_STOP, {k});
+  c.port->clientClose();
+}
+
+static void failing(Client &a) {
+  // 供电没有打开：后面的都没有做过，撤销时也不能碰
+  hardware.open_fails = true;
+  clear();
+  a.start(0, kIOReturnIOError);
+  CHECK(!hardware.count("stream off") && !hardware.count("sensor off") && !hardware.count("reset") && !hardware.count("bus off") && !hardware.count("power off"));
+  hardware.open_fails = false;
+
+  // 复位和断电都得不到确认：硬件可能还在写，下一次打开不能清空缓冲区，直到复位得到确认
+  uint64_t n = a.start();
+  a.wait(n);
+  IOOptionBits options;
+  IOMemoryDescriptor *shared = nullptr;
+  CHECK(!a.port->clientMemoryForType(0, &options, &shared));
+  hardware.reset_fails = hardware.off_fails = true;
+  a.call(CAMERA_STOP, {n});
+  a.call(CAMERA_DONE, {n});
+  auto *bytes = static_cast<uint8_t *>(static_cast<IOBufferMemoryDescriptor *>(shared)->getBytesNoCopy());
+  bytes[100] = 0x5a;
+  a.start(0, kIOReturnIOError);
+  CHECK(hardware.writing && bytes[100] == 0x5a);
+  a.start(0, kIOReturnIOError);                            // 再试也一样，不能因为试过一次就当成停好了
+  CHECK(hardware.writing && bytes[100] == 0x5a);
+  hardware.reset_fails = false;
+  n = a.start();
+  CHECK(bytes[100] != 0x5a);
+  a.call(CAMERA_STOP, {n});
+  // 复位没有确认，但断过电：可以直接重新开始
+  hardware.off_fails = false;
+  n = a.start();
+  hardware.reset_fails = true;
+  a.call(CAMERA_STOP, {n});
+  CHECK(!hardware.writing);
+  hardware.reset_fails = false;
+  a.call(CAMERA_STOP, {a.start()});
+  shared->release();
+}
+
+// SMMU 里的登记和映射表不能只信自己记得的
+static void remapping(Client &a) {
+  CHECK(hardware.programmed == 1 && hardware.placed == 4);
+  for (unsigned i = 0; i < 16; i++) if (hardware.match[i]) { hardware.match[i] = 0; break; }              // 丢了一项
+  a.call(CAMERA_STOP, {a.start()});
+  CHECK(hardware.programmed == 1 && hardware.placed == 5);
+  a.call(CAMERA_STOP, {a.start()});
+  CHECK(hardware.placed == 5);                             // 都在时什么也不写
+  hardware.bank = false;                                   // 映射表没了，登记还指着它：不能开始，也不能另选一张
+  a.start(0, kIOReturnIOError);
+  CHECK(hardware.programmed == 1 && !hardware.writing);
+  memset(hardware.match, 0, sizeof hardware.match);        // 整个 SMMU 都重新开始过
+  a.call(CAMERA_STOP, {a.start()});
+  CHECK(hardware.programmed == 2 && hardware.placed == 9 && hardware.bank);
+}
+
+static void rates(Client &a) {
+  const uint64_t n = a.start();
+  const struct { uint32_t rate, lines, expected; } cases[] = {{24000, 200, 1250}, {25000, 200, 1200}, {29970, 200, 1001}, {15000, 200, 2000}, {30000, 200, 1000}, {30000, 1500, 1506}};
+  for (const auto &c : cases) {
+    CHECK(!a.call(CAMERA_EXPOSURE, {n, c.lines, 64, c.rate}));
+    for (int i = 0; i < 4; i++) a.wait(n);
+    if (frameLines != c.expected) printf("rate %u: %u lines\n", c.rate, frameLines.load());
+    CHECK(frameLines == c.expected);
+  }
+  CHECK(a.call(CAMERA_EXPOSURE, {n, 200, 64, 14999}) == kIOReturnBadArgument && a.call(CAMERA_EXPOSURE, {n, 200, 64, 30001}) == kIOReturnBadArgument);
+  a.call(CAMERA_STOP, {n});
+}
+
+// 文件检查的结果可能在公布之前就有了，公布时不能丢
+static void parts(Client &a) {
+  camera_info info = {};
+  IOExternalMethodArguments arguments = {};
+  arguments.structureOutput = &info; arguments.structureOutputSize = sizeof info;
+  CHECK(!a.port->externalMethod(CAMERA_INFO, &arguments, nullptr, nullptr, nullptr));
+  CHECK(info.abi == CAMERA_ABI && info.streams == 2 && info.parts == (CAMERA_PART_FORMATS | CAMERA_PART_JPEG));
+}
+
+int main() {
+  camera_set_parts(CAMERA_PART_FORMATS | CAMERA_PART_JPEG);
+  publishing();
+  Client a, b;
+  parts(a);
+  allocating(a);
+  lending(a, b);
+  failing(a);
+  remapping(a);
+  rates(a);
+  puts(failures ? "FAILED" : "all checks passed");
+  return failures != 0;
+}
