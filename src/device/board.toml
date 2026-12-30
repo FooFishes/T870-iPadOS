@@ -121,6 +121,11 @@ mac-address-wifi0 = "020000000001"
 display-scale = 2
 display-rotation = 0
 
+# 帧缓冲每个颜色 8 位、没有色彩配置，按 sRGB 显示。写成广色域时，系统的画布（无边记、备忘录、标记）会用
+# Metal 插件不支持的扩展范围格式，一画就退出
+[adt.product.string]
+artwork-display-gamut = "sRGB"
+
 # 没有主屏幕按钮，用上滑手势
 [adt.buttons.u32]
 home-button-type = 2
