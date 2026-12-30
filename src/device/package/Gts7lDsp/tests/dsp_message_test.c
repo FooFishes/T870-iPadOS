@@ -1,0 +1,173 @@
+// QRTR、QMI 和传感器消息。内容按各自的格式手工写出，逐字节核对
+#include "../DspWords.h"
+#include "../Qrtr.h"
+#include "../SensorMessages.h"
+#include "check.h"
+
+struct seen { unsigned sent, received, appeared, gone; uint8_t last[4096]; size_t bytes; struct qrtr_packet p; };
+static void onSend(void *c, const uint8_t *m, size_t n) { struct seen *s = c; s->sent++; s->bytes = n; CHECK(n && n <= sizeof s->last); memcpy(s->last, m, n); }
+static void onReceive(void *c, const struct qrtr_packet *p) { struct seen *s = c; s->received++; s->p = *p; }
+static void onChange(void *c, const struct qrtr_service *v, int present) { struct seen *s = c; (void)v; if (present) s->appeared++; else s->gone++; }
+
+static size_t control(uint8_t *m, uint32_t type, uint32_t service, uint32_t instance, uint32_t node, uint32_t port, uint32_t confirm) {
+  uint8_t body[QRTR_CONTROL];
+  dsp_put32(body, type); dsp_put32(body + 4, service); dsp_put32(body + 8, instance); dsp_put32(body + 12, node); dsp_put32(body + 16, port);
+  const struct qrtr_packet p = {type, 9, qrtr_control_port, 1, qrtr_control_port, confirm, sizeof body, body};
+  return qrtr_write(m, 256, &p);
+}
+static void network(void) {
+  struct seen s = {0};
+  struct qrtr q = {.context = &s, .send = onSend, .receive = onReceive, .changed = onChange, .remote = 0xffffffff};
+  uint8_t m[256];
+  size_t n = control(m, QRTR_HELLO, 0, 0, 0, 0, 0);
+  CHECK(n == 52);
+  qrtr_handle(&q, m, n);
+  CHECK(q.remote == 9 && s.sent == 1 && s.bytes == 52);
+  static const uint8_t hello[52] = {1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff, 0, 0, 0, 0, 20, 0, 0, 0, 9, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff, 2};
+  CHECK(!memcmp(s.last, hello, 52));
+  qrtr_handle(&q, m, n);
+  CHECK(s.sent == 1);                                        // 不来回问候
+  qrtr_handle(&q, m, control(m, QRTR_NEW_SERVER, 400, 1, 9, 77, 0));
+  qrtr_handle(&q, m, control(m, QRTR_NEW_SERVER, 400, 1, 9, 77, 0));
+  qrtr_handle(&q, m, control(m, QRTR_NEW_SERVER, 66, 1 | 180 << 8, 9, 5, 1));
+  CHECK(q.count == 2 && s.appeared == 2 && qrtr_find(&q, 400)->port == 77 && !qrtr_find(&q, 401));
+  CHECK(s.sent == 2 && dsp_get32(s.last + 4) == QRTR_RESUME && dsp_get32(s.last + 28) == qrtr_control_port && dsp_get32(s.last + 32) == QRTR_RESUME && dsp_get32(s.last + 36) == 1);
+  // 短的文件头，要求确认
+  const uint8_t brief[24] = {3, 1, 1, 0, 5, 0, 0, 0, 9, 0, 77, 0, 1, 0, 0, 0x40, 'a', 'b', 'c', 'd', 'e'};
+  qrtr_handle(&q, brief, sizeof brief);
+  CHECK(s.received == 1 && s.p.size == 5 && s.p.fromPort == 77 && s.p.toPort == 0x4000 && !memcmp(s.p.data, "abcde", 5));
+  CHECK(s.sent == 3 && dsp_get32(s.last + 12) == 0x4000 && dsp_get32(s.last + 24) == 9 && dsp_get32(s.last + 28) == 77 && dsp_get32(s.last + 40) == 0x4000);
+  // 发送，每 5 条要一次确认
+  unsigned confirms = 0;
+  for (int i = 0; i < 10; i++) { CHECK(qrtr_send(&q, 9, 77, 0x4000, (const uint8_t *)"abcde", 5)); confirms += dsp_get32(s.last + 16); }
+  CHECK(confirms == 2 && s.bytes == 40 && dsp_get32(s.last + 20) == 5 && !memcmp(s.last + 32, "abcde\0\0\0", 8));
+  qrtr_handle(&q, m, control(m, QRTR_DEL_SERVER, 400, 1, 9, 77, 0));
+  CHECK(q.count == 1 && s.gone == 1);
+  const uint32_t lost = q.lost;
+  qrtr_handle(&q, brief, 20);
+  qrtr_handle(&q, brief, 3);
+  qrtr_handle(&q, hello + 4, 48);
+  CHECK(q.lost == lost + 3);
+  for (uint32_t i = 0; i < 200; i++) qrtr_handle(&q, m, control(m, QRTR_NEW_SERVER, 1000 + i, 1, 9, i, 0));
+  CHECK(q.count == QRTR_SERVICES);
+  qrtr_handle(&q, m, control(m, QRTR_BYE, 0, 0, 0, 0, 0));
+  CHECK(!q.count && !q.greeted);
+}
+
+static void qmi(void) {
+  const uint8_t good[] = {2, 7, 0, 0x20, 0, 18, 0, 2, 4, 0, 0, 0, 0, 0, 0x10, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8};
+  struct qmi_message m;
+  uint32_t size;
+  CHECK(qmi_read(good, sizeof good, &m) && m.kind == QMI_RESPONSE && m.transaction == 7 && m.id == 0x20 && m.size == 18);
+  CHECK(qmi_result(&m) == 0 && qmi_field(&m, 0x10, &size) == good + 17 && size == 8 && !qmi_field(&m, 0x11, &size));
+  CHECK(!qmi_read(good, sizeof good - 1, &m));
+  uint8_t bad[sizeof good];
+  memcpy(bad, good, sizeof good);
+  bad[10] = 1; bad[12] = 3;
+  CHECK(qmi_read(bad, sizeof bad, &m) && qmi_result(&m) == 3);
+  bad[8] = 200;
+  CHECK(qmi_read(bad, sizeof bad, &m) && !qmi_field(&m, 0x10, &size) && qmi_result(&m) == -1);
+}
+
+struct events { unsigned count; struct sensor_event e[4]; };
+static void onEvent(void *c, const struct sensor_event *e) { struct events *s = c; CHECK(s->count < 4); s->e[s->count++] = *e; }
+
+static void requests(void) {
+  uint8_t payload[64], out[256];
+  size_t n = sensor_find_payload(payload, sizeof payload, "accel");
+  const uint8_t find[] = {0x0a, 5, 'a', 'c', 'c', 'e', 'l', 0x10, 1, 0x18, 0};
+  CHECK(n == sizeof find && !memcmp(payload, find, n));
+  n = sensor_request(out, sizeof out, 3, &sensor_directory, SENSOR_FIND_REQUEST, payload, n);
+  const uint8_t whole[] = {
+    0, 3, 0, 0x20, 0, 55, 0, 1, 48, 0, 46, 0,
+    0x0a, 18, 0x09, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0x11, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab,
+    0x15, 0, 2, 0, 0, 0x1a, 4, 8, 1, 16, 1, 0x22, 13, 0x12, 11, 0x0a, 5, 'a', 'c', 'c', 'e', 'l', 0x10, 1, 0x18, 0,
+    0x10, 1, 0, 1,
+  };
+  if (n != sizeof whole || memcmp(out, whole, n)) { for (size_t i = 0; i < n; i++) fprintf(stderr, "%02x ", out[i]); fprintf(stderr, "(%zu, not %zu)\n", n, sizeof whole); }
+  CHECK(n == sizeof whole && !memcmp(out, whole, n));
+  CHECK(!sensor_request(out, 40, 3, &sensor_directory, 1, NULL, 0));
+  CHECK(sensor_request(out, sizeof out, 3, &sensor_directory, SENSOR_ATTRIBUTES_REQUEST, NULL, 0) == sizeof whole - 13);
+  for (unsigned hertz = 1; hertz < 500; hertz += 7) {
+    const float f = (float)hertz;
+    CHECK(sensor_rate_payload(payload, sizeof payload, hertz) == 5 && payload[0] == 0x0d && !memcmp(payload + 1, &f, 4));
+  }
+}
+static void reports(void) {
+  // 两个事件：查询结果、一个样本
+  uint8_t data[256], *p = data;
+  const uint8_t head[] = {0x01, 8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x02, 0, 0, 0, 0,
+    0x0a, 18, 0x09, 1, 2, 3, 4, 5, 6, 7, 8, 0x11, 9, 10, 11, 12, 13, 14, 15, 16};
+  memcpy(p, head, sizeof head); p += sizeof head;
+  const uint8_t found[] = {0x12, 45, 0x0d, 0, 3, 0, 0, 0x11, 1, 0, 0, 0, 0, 0, 0, 0, 0x1a, 29,
+    0x0a, 7, 's', 'u', 'i', 'd', 'x', 0, 'z', 0x12, 18, 0x09, 5, 0, 0, 0, 0, 0, 0, 0, 0x11, 6, 0, 0, 0, 0, 0, 0, 0};
+  memcpy(p, found, sizeof found); p += sizeof found;
+  const uint8_t sample[] = {0x12, 32, 0x0d, 1, 4, 0, 0, 0x11, 0, 0, 0, 0, 1, 0, 0, 0, 0x1a, 16, 0x0a, 12, 0, 0, 0x80, 0x3f, 0, 0, 0, 0xc0, 0xc3, 0xf5, 0x1c, 0x41, 0x10, 3};
+  memcpy(p, sample, sizeof sample); p += sizeof sample;
+  const size_t bytes = (size_t)(p - data);
+  dsp_put16(data + 12, (uint32_t)bytes - 14);
+  dsp_put16(data + 14, (uint32_t)bytes - 16);
+  struct events s = {0};
+  CHECK(sensor_report(data, bytes, onEvent, &s) == 2 && s.count == 2);
+  CHECK(s.e[0].id.low == 0x0807060504030201ull && s.e[0].id.high == 0x100f0e0d0c0b0a09ull && s.e[0].message == SENSOR_FOUND && s.e[0].ticks == 1);
+  char type[16];
+  struct sensor_id ids[SENSOR_FOUND_MOST];
+  CHECK(sensor_found(s.e[0].payload, s.e[0].bytes, type, sizeof type, ids) == 1 && !strcmp(type, "suidx") && ids[0].low == 5 && ids[0].high == 6);
+  struct sensor_sample v;
+  CHECK(s.e[1].message == SENSOR_SAMPLE && s.e[1].ticks == 1ull << 32 && sensor_sample(s.e[1].payload, s.e[1].bytes, &v));
+  CHECK(v.count == 3 && v.status == 3 && sensor_milli(v.bits[0]) == 1000 && sensor_milli(v.bits[1]) == -2000 && sensor_milli(v.bits[2]) == 9810);
+  // 数值逐个放
+  const uint8_t loose[] = {0x0d, 0, 0, 0x80, 0x3f, 0x0d, 0, 0, 0, 0x40};
+  CHECK(sensor_sample(loose, sizeof loose, &v) && v.count == 2 && sensor_milli(v.bits[1]) == 2000);
+  // 截断和乱改的内容不越界（由 AddressSanitizer 检查）
+  for (size_t cut = 0; cut < bytes; cut++) {
+    uint8_t *copy = malloc(cut + 1);
+    memcpy(copy, data, cut);
+    if (cut > 16) { dsp_put16(copy + 12, (uint32_t)cut - 14); dsp_put16(copy + 14, (uint32_t)cut - 16); }
+    s.count = 0;
+    sensor_report(copy, cut, onEvent, &s);
+    free(copy);
+  }
+  srand(1);
+  for (int i = 0; i < 20000; i++) {
+    uint8_t *copy = malloc(bytes);
+    memcpy(copy, data, bytes);
+    for (int k = 0; k < 3; k++) copy[14 + (size_t)rand() % (bytes - 14)] = (uint8_t)rand();
+    s.count = 0;
+    if (sensor_report(copy, bytes, onEvent, &s) > 0)
+      for (unsigned k = 0; k < s.count; k++) {
+        struct sensor_attributes a;
+        sensor_found(s.e[k].payload, s.e[k].bytes, type, sizeof type, ids);
+        sensor_sample(s.e[k].payload, s.e[k].bytes, &v);
+        sensor_attributes(s.e[k].payload, s.e[k].bytes, &a);
+        sensor_error(s.e[k].payload, s.e[k].bytes);
+      }
+    free(copy);
+  }
+}
+static void attributes(void) {
+  const uint8_t data[] = {
+    0x0a, 13, 0x08, 0, 0x12, 9, 0x0a, 7, 0x12, 5, 'l', 's', 'm', '6', 0,
+    0x0a, 8, 0x08, 3, 0x12, 4, 0x0a, 2, 0x28, 1,
+    0x0a, 18, 0x08, 6, 0x12, 14, 0x0a, 5, 0x1d, 0, 0, 0xd0, 0x41, 0x0a, 5, 0x1d, 0, 0, 0x50, 0x42,
+    0x0a, 15, 0x08, 16, 0x12, 11, 0x0a, 9, 0x21, 1, 0, 0, 0, 0, 0, 0, 0,
+  };
+  struct sensor_attributes a;
+  CHECK(sensor_attributes(data, sizeof data, &a));
+  CHECK(!strcmp(a.name, "lsm6") && !a.vendor[0] && a.available == 1 && a.stream == 1 && a.rates == 2 && sensor_milli(a.rateBits[0]) == 26000 && sensor_milli(a.rateBits[1]) == 52000);
+  const uint8_t error[] = {8, 6};
+  CHECK(sensor_error(error, 2) == 6 && sensor_error(error, 1) == 0);
+}
+static void numbers(void) {
+  for (int i = -200000; i < 200000; i += 37) {
+    const float f = (float)i / 512.0f;
+    uint32_t bits;
+    memcpy(&bits, &f, 4);
+    const double wanted = (double)f * 1000;
+    const double off = sensor_milli(bits) - wanted;
+    CHECK(off <= 0.5001 && off >= -0.5001);
+  }
+  CHECK(sensor_milli(0) == 0 && sensor_milli(0x80000000) == 0 && sensor_milli(0x7f800000) == 0x7fffffff && sensor_milli(0xff800000) == -0x7fffffff);
+}
+
+int main(void) { network(); qmi(); requests(); reports(); attributes(); numbers(); PASS("message"); }
