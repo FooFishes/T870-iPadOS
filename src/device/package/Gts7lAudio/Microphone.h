@@ -9,7 +9,7 @@ typedef void (*MicSink)(void *context, const int16_t *samples, uint32_t frames);
 // 按启动参数 gts7l-mic 准备硬件，可能需要十几秒，所以要在自己的线程里调用。
 // 各级包括前面所有级别；1 到 7 做完检查后恢复原状，返回 false；8 让系统来控制，成功时返回 true
 //   1 只读：SMMU 登记表
-//   2 启动 ADSP（还需要 gts7l-dsp=5），打开通道，询问它是否就绪
+//   2 启动 ADSP（还需要 gts7l-dsp=6），打开通道，询问它是否就绪
 //   3 请 ADSP 给音频寄存器供电、供时钟，然后撤销
 //   4 读引脚和时钟寄存器，不写
 //   5 设置引脚、麦克风时钟和解调器，读回，再关闭
