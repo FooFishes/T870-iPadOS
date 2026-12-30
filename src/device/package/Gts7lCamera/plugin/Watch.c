@@ -1,5 +1,6 @@
 // 插件运行在 mediaserverd 里，与 CMCapture 是同一个进程。没有调试线时看不到系统日志，所以把有关相机的部分转进内核日志。
-// 平板上只能从日志判断应用为什么没有画面，这些行指出是哪个源文件的哪一行、什么错误码
+// 平板上只能从日志判断应用为什么没有画面，这些行指出是哪个源文件的哪一行、什么错误码。
+// 这个进程里还有声音等许多别的消息，而每一行都要经过这里。所以平时只看错误；启动参数 gts7l-camera-log=1 才看全部，只用于调试
 #include "Watch.h"
 #include "Codecs.h"
 #include "Encoder.h"
@@ -41,17 +42,27 @@ static bool from_encoder(const char *text) {
   return false;
 }
 
+// 消息里的格式字符串，位置来自对 os_log_copy_message_string 的反汇编。先看它就知道是不是要找的，不用把整行写出来
+static bool interesting(uint8_t type, const void *message) {
+  const char *format = *(const char *const *)((const char *)message + 0x58);
+  return format && (contains(format, "<<<< ") || (type >= 16 && (contains(format, " assert: ") || contains(format, "signalled err") || from_encoder(format))));
+}
+
 static void forward(uint8_t type, void *message) {
-  static uint32_t lines;
+  static uint32_t lines[2];                    // 错误另外计数，过程写满之后错误仍有余地
+  const bool error = type >= 16;
+  const uint32_t most = error ? 300 : 600;
+  if (__atomic_load_n(&lines[error], __ATOMIC_RELAXED) >= most || !interesting(type, message)) return;
   char *text = os_log_copy_message_string(message);
   if (!text) return;
   // 只要相机的：CMCapture 的每一行都以 <<<< 类名 >>>> 开头。其他内容（声音设备的名称等）不写。
   // 照片和录像还要经过别的库的编码器，它们只写断言和错误码，这两种行里没有名称之类的内容
   const bool ours = contains(text, "<<<< BW") || contains(text, "<<<< FigCapture") || contains(text, "<<<< FigVideoCapture") ||
-                    (type >= 16 && ((contains(text, "<<<< ") && (contains(text, "Fig assert") || contains(text, "signalled err"))) || from_encoder(text)));
-  if (ours && (type >= 16 || !noise(text)) && __atomic_load_n(&lines, __ATOMIC_RELAXED) < 600) {
+                    (error && ((contains(text, "<<<< ") && (contains(text, "Fig assert") || contains(text, "signalled err"))) || from_encoder(text)));
+  if (ours && (error || !noise(text))) {
     simplify(text, true);
-    if (link_log("os %02x: %.400s", type, text)) __atomic_add_fetch(&lines, 1, __ATOMIC_RELAXED);
+    if ((error ? link_error : link_log)("os %02x: %.400s", type, text) && __atomic_add_fetch(&lines[error], 1, __ATOMIC_RELAXED) == most)
+      link_error("no more %s from the system's log", error ? "errors" : "ordinary lines");
   }
   free(text);
 }
@@ -61,7 +72,7 @@ static exception_filter next_filter;
 static void *report(void *exception) {
   char text[400];
   text_of(send(exception, "reason"), text, sizeof(text));
-  link_log("exception: %s", text);
+  link_error("exception: %s", text);
   return next_filter ? next_filter(exception) : exception;
 }
 
@@ -89,19 +100,15 @@ void watch_start(void) {
   if (!watching) {
     watching = true;
     next_filter = objc_setExceptionPreprocessor(report);
-    os_log_set_hook(0, ^(uint8_t type, void *message) { forward(type, message); });
-    object class = objc_getClass("BWMultiStreamCameraSourceNode");
-    const void *method = class ? class_getInstanceMethod(class, sel_registerName("allocateOrReuseBufferPoolsFromSourceNode:")) : NULL;
-    if (method) {
-      allocate_pools = (uintptr_t (*)(object, selector, object))method_getImplementation(method);
-      method_setImplementation(method, (void *)show_outputs);
-    }
+    const bool detailed = link_info()->log;
+    os_log_set_hook(detailed ? 0 : 16, ^(uint8_t type, void *message) { forward(type, message); });
+    const bool shown = detailed && replace_method("BWMultiStreamCameraSourceNode", "allocateOrReuseBufferPoolsFromSourceNode:", (void *)show_outputs, (void **)&allocate_pools);
     metal_start();
     codecs_start();
     encoder_start();
     photo_start();
     movie_start();
-    link_log("watching CMCapture%s", method ? "" : ", its camera node was not found");
+    link_log("watching CMCapture, %s", !detailed ? "errors only" : shown ? "everything" : "everything, its camera node was not found");
   }
   pthread_mutex_unlock(&lock);
 }
