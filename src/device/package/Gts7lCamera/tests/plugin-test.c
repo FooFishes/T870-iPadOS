@@ -130,15 +130,17 @@ static void conclusion(unsigned number, unsigned spare) {
   CHECK(converted >= 3 && sent <= converted && converted - sent <= spare, "%s", line);
 }
 // 同一次采集，插件和内核各记一行，编号相同。内核收到的 = 读到的 + 被盖掉的 + 停止时还没有读的
-static void adding_up(unsigned blocked, unsigned unread) {
+static unsigned concluded(void) { return logged("before the first frame"); }
+static void adding_up(unsigned earlier, unsigned blocked, unsigned unread) {              // earlier：这次采集开始之前已经有几次的结论
   char line[400] = "", missed[400] = "", stopped[400] = "", mark[40];
   unsigned number = 0, read = 0, first = 0, later = 0, absent = 9, unclear = 9, late = 9, frames = 0, taken = 0, replaced = 0, after = 0;
-  WAIT(last_line("frames read", line, sizeof(line)) && last_line("before the first frame", missed, sizeof(missed)), 1000);
+  WAIT(concluded() > earlier, 5000);
+  CHECK(concluded() == earlier + 1 && last_line("frames read", line, sizeof(line)) && last_line("before the first frame", missed, sizeof(missed)), "%u after %u", concluded(), earlier);
   const char *a = strstr(line, "(number "), *b = strstr(missed, "NOT read "), *c;
   CHECK(a && sscanf(a, "(number %u): %u frames read", &number, &read) == 2, "%s", line);
   CHECK(b && sscanf(b, "NOT read %u before the first frame and %u later; judged by time only: %u not received, %u unclear, %u came late", &first, &later, &absent, &unclear, &late) == 5, "%s", missed);
   snprintf(mark, sizeof(mark), "last one read, number %u", number);
-  WAIT(last_line(mark, stopped, sizeof(stopped)), 1000);
+  WAIT(last_line(mark, stopped, sizeof(stopped)), 5000);
   c = strstr(stopped, "after ");
   CHECK(c && sscanf(c, "after %u frames: %u read, %u replaced before they were read, %u after", &frames, &taken, &replaced, &after) == 4, "%s", stopped);
   CHECK(taken == read && replaced == first + later && frames == taken + replaced + after, "%s%s%s", line, missed, stopped);
@@ -152,21 +154,20 @@ static void counting(void) {
   conclusion(before + 1, 0);
   stream_stop(stream);
   conclusion(before + 2, 1);                                 // 最后一张转换完时可能已经要求停止，就不交了
-  adding_up(0, 0);
+  adding_up(before + 1, 0, 0);
   // 交出一张时耽搁了 300 毫秒：之间的画面没有读，这是编号能证明的
   CHECK(!start(), "");
   more_frames(5);
   __atomic_store_n(&slow_inside, 1, __ATOMIC_RELEASE);
   more_frames(5);
   stream_stop(stream);
-  adding_up(2, 0);
+  adding_up(before + 2, 2, 0);
   // 耽搁之后就停止：最后几张也没有读，但不是来不及，要分开数
   CHECK(!start(), "");
   more_frames(5);
   __atomic_store_n(&stop_inside, stream, __ATOMIC_RELEASE);
   __atomic_store_n(&slow_inside, 1, __ATOMIC_RELEASE);
-  WAIT(!__atomic_load_n(&stop_inside, __ATOMIC_ACQUIRE), 1000);
-  adding_up(0, 2);
+  adding_up(before + 3, 0, 2);
 }
 
 static void rates(void) {
