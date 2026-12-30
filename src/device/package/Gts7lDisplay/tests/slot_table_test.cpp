@@ -50,6 +50,36 @@ int main() {
   const uint64_t odd = 0x1000000010;
   expect(!slots::point(tables.data(), pool, result.table_pages, windows, &odd, 1), "没有对齐的页");
   expect(!slots::point(tables.data(), pool, result.table_pages, windows + 4 * windowBytes, pages.data(), 1), "窗口之外");
+
+  // 最后一页无效，或者写到没有映射的地方：整张表都不能变
+  const std::vector<uint64_t> untouched = tables;
+  std::vector<uint64_t> broken = pages;
+  for (const uint64_t bad : {uint64_t{0}, pages[0] + 16, uint64_t{1} << 48}) {
+    broken.back() = bad;
+    expect(!slots::point(tables.data(), pool, result.table_pages, windows + 2 * windowBytes, broken.data(), 4001) && tables == untouched, "末页无效时什么也不改");
+  }
+  expect(!slots::point(tables.data(), pool, result.table_pages, windows + 4 * windowBytes - 4000 * 4096, pages.data(), 4001) && tables == untouched, "越过末尾时什么也不改");
+  std::vector<uint64_t> cut = tables;
+  slots::leaves(cut.data(), pool, result.table_pages, windows + 3 * windowBytes + (10u << 20))[7] = 0;
+  const std::vector<uint64_t> holed = cut;
+  expect(!slots::point(cut.data(), pool, result.table_pages, windows + 3 * windowBytes, pages.data(), 4001) && cut == holed, "中间缺一项时什么也不改");
+  // 指回引导程序的内存
+  expect(slots::pointRange(tables.data(), pool, result.table_pages, windows + windowBytes, base, windowBytes / 4096), "指回原来的内存");
+  bool same = true;
+  for (uint32_t i = 0; i < windowBytes / 4096; i++) same = same && walk(tables, windows + windowBytes + i * 4096) == base + i * 4096ull;
+  expect(same && walk(tables, windows + windowBytes, &after) && after == before, "整个窗口都指回去");
+
+  // 同步失败以后停用，隔一段时间再试，成功后恢复
+  slots::SyncGuard guard = {};
+  unsigned asked = 0;
+  bool works = false;
+  auto refresh = [&] { asked++; return works; };
+  expect(guard.usable(0, 100, refresh) && !asked, "正常时不多做一次同步");
+  guard.failed(1000, 100);
+  for (uint64_t now = 1000; now < 2000; now += 10) expect(!guard.usable(now, 100, refresh), "没有恢复之前不能用");
+  expect(asked >= 5 && asked <= 10, "重试有间隔");
+  works = true;
+  expect(guard.usable(5000, 100, refresh) && guard.usable(5001, 100, refresh) && !guard.broken && guard.failures == asked, "成功一次以后恢复");
   printf("%u 项检查，%u 项失败\n", checks, failures);
   return failures != 0;
 }

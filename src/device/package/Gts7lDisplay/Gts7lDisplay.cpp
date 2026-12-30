@@ -15,6 +15,7 @@
 #include <IOKit/IOUserClient.h>
 #include <libkern/OSKextLib.h>
 #include <pexpert/pexpert.h>
+#include "ScreenState.h"
 
 #define LOG(format, ...) IOLog("Gts7lDisplay: " format "\n", ##__VA_ARGS__)
 
@@ -134,7 +135,7 @@ void startDisplay() {
 
 volatile uint64_t clients, swaps, rejected, transfers, failures, blanks, keyCalls, keyErrors;
 volatile uint32_t screenTaken;
-volatile bool blankFrame, blankScreen;   // 正在处理的是空白画面；屏幕上现在是空白画面
+ScreenState screen;                      // 只在显示组件的工作循环里改动，blankScreen 别处也读
 volatile uint64_t copyTicks, copies;
 
 uint64_t nanoseconds(uint64_t ticks) {
@@ -156,9 +157,10 @@ uint64_t frameOffered() {
   return now;
 }
 
-void frameCopied() {
+void frameCopied(bool byProcessor) {
   uint64_t since = __atomic_exchange_n(&copying, 0, __ATOMIC_ACQ_REL), ticks = mach_absolute_time() - since;
-  if (!since) return gts7l_scanout_show_first();   // 由 CPU 复制的画面
+  // CPU 只画在第一块。GPU 复制失败后改由 CPU 复制时，since 是失败的那一次留下的
+  if (byProcessor || !since) return gts7l_scanout_show_first();
   __atomic_fetch_add(&gpuTicks, ticks, __ATOMIC_RELAXED);
   increment(&gpuCopies);
   if (ticks > gpuLongest) gpuLongest = ticks;
@@ -258,40 +260,41 @@ void native_legacy_surface_rejected(uint64_t width, uint64_t height, uint32_t fo
     LOG("surface %llux%llu format %08x planes %u stride %llu size %llu/%llu", width, height, format, planes, stride, allocation, length);
 }
 
-// 系统熄屏时提交一次空白画面，亮屏时重新提交正常画面。系统关闭显示电源的请求不会到达这里，所以用画面来判断
-static void followFrame(bool blank) {
-  if (blank != blankScreen) { blankScreen = blank; gts7l_backlight_power(!blank); }
+static bool followFrame(bool ok) {
+  const ScreenState::Result result = screen.finished(ok);
+  if (result.changed) gts7l_backlight_power(result.on);
+  return result.byProcessor;
 }
 
 // 直接显示的一帧。它不经过复制，组件不会再调用下面的函数
 void gts7l_display_frame_shown(void) {
   increment(&transfers);
   frameOffered();
-  followFrame(false);
+  followFrame(true);
   reportFrames();
 }
 
 void native_legacy_transfer_observed(IOReturn status, const void *, uint64_t bytes) {
   uint64_t n = increment(status ? &failures : &transfers);
   if (worthLogging(n)) LOG("%s %llu, status %x, %llu bytes", status ? "failed transfer" : "frame", n, status, bytes);
+  const bool byProcessor = followFrame(!status);   // 失败也要调用，否则空白画面的标志会留给下一帧
   if (status) return;
-  const bool blank = blankFrame;
-  blankFrame = false;
-  followFrame(blank);
-  frameCopied();
+  frameCopied(byProcessor);
   reportFrames();
 }
 
 // kind 1 是系统要求的空白画面，随后会有一次 native_legacy_transfer_observed
 void native_legacy_frame_observed(unsigned kind, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
-  if (kind == 1) blankFrame = true;
+  if (kind == 1) screen.blank();
   if (uint64_t n = kind == 1 ? increment(&blanks) : 0; n && worthLogging(n)) LOG("blank frame %llu", n);
 }
 
-bool gts7l_display_blank(void) { return blankScreen; }
+bool gts7l_display_blank(void) { return screen.blankScreen; }
 void native_legacy_swap_stage(unsigned) {}
 void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
+// 由 CPU 复制的画面，随后会有一次 native_legacy_transfer_observed
 void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t) {
+  screen.copied();
   __atomic_fetch_add(&copyTicks, ticks, __ATOMIC_RELAXED);
   increment(&copies);
 }
@@ -309,6 +312,7 @@ bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t
 
 void native_legacy_gpu_fallback_observed(int status) {
   static volatile uint64_t count;
+  copying = 0;
   if (uint64_t n = increment(&count); worthLogging(n)) LOG("GPU copy %llu failed: %x", n, status);
 }
 

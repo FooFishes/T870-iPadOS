@@ -17,6 +17,7 @@ volatile uint32_t native_ufs_dpu_state;
 uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
 bool gts7l_display_memory_start(uint64_t base, uint64_t end);
 void gts7l_display_memory_report(void);
+bool gts7l_scanout_reading(uint64_t address);                            // Scanout.cpp
 }
 
 namespace {
@@ -30,6 +31,9 @@ volatile uint64_t *tables;
 ArmSmmu4KConfig config;
 ArmSmmu4KResult layout;
 SmmuBank bank;
+uint64_t bootFrames;                                     // 引导程序留给显示的内存，一直有效
+slots::SyncGuard guard;
+uint32_t inUse, invalid;                                 // 拒绝过几次：窗口还在屏幕上；页的地址不对
 
 bool buildTables(uint64_t base, uint64_t end) {
   tableMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) |
@@ -41,6 +45,7 @@ bool buildTables(uint64_t base, uint64_t end) {
   ArmSmmu4KRange ranges[windowCount + 1];
   for (uint32_t i = 0; i < windowCount; i++) ranges[i] = {windows + i * windowBytes, base, windowBytes, ArmSmmu4KRead, 0, 2};
   ranges[windowCount] = {base, base, end - base, ArmSmmu4KRead, 0, 2};
+  bootFrames = base;
   config = {32, 36, physical, (windowCount * windowBytes + (end - base)) / slots::pageBytes};
   auto *words = static_cast<uint64_t *>(tableMemory->getBytesNoCopy());
   const ArmSmmu4KStatus status = ArmSmmu4KBuild(&config, ranges, windowCount + 1, words, tableBytes / slots::pageBytes, &layout);
@@ -82,9 +87,30 @@ extern "C" bool gts7l_display_memory_start(uint64_t base, uint64_t end) {
 extern "C" uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
   if (!native_ufs_dpu_state || slot >= windowCount || !count || count > windowBytes / slots::pageBytes) return 0;
   const uint32_t at = windows + slot * windowBytes;
-  if (!slots::point(tables, config.table_physical, layout.table_pages, at, pages, count)) return 0;
+  uint64_t pause;
+  nanoseconds_to_absolutetime(NSEC_PER_SEC, &pause);
+  // 返回 0 时组件改用复制的办法显示这一帧。少数几次拒绝会自己恢复，所以只记录第 1、2、4、8…次
+  const auto worthLogging = [](uint32_t n) { return (n & (n - 1)) == 0; };
+  // 正常情况下组件只会选空闲的窗口
+  if (gts7l_scanout_reading(at)) {
+    if (worthLogging(++inUse)) LOG("window %u is still on the screen, not changed (%u times)", slot, inUse);
+    return 0;
+  }
+  const bool broken = guard.broken;
+  if (!guard.usable(mach_absolute_time(), pause, [] { barrier(); return bank.refresh(); })) return 0;
+  if (broken) LOG("translations can be refreshed again after %u failures", guard.failures);
+  if (!slots::point(tables, config.table_physical, layout.table_pages, at, pages, count)) {
+    if (worthLogging(++invalid)) LOG("window %u: a page is not usable, nothing changed (%u times)", slot, invalid);
+    return 0;
+  }
   barrier();
-  return bank.refresh() ? at : 0;
+  if (bank.refresh()) return at;
+  // 不知道硬件现在用哪一份。这个窗口没有在显示，让它指回一直有效的内存，画面不再占用时可以放心释放
+  guard.failed(mach_absolute_time(), pause);
+  slots::pointRange(tables, config.table_physical, layout.table_pages, at, bootFrames, windowBytes / slots::pageBytes);
+  barrier();
+  if (worthLogging(guard.failures)) LOG("window %u: translations not refreshed (phase %u, %u polls), copying frames instead (%u times)", slot, bank.result.phase, bank.result.poll_reads, guard.failures);
+  return 0;
 }
 
 extern "C" void gts7l_display_memory_report(void) {
