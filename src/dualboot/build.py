@@ -15,6 +15,7 @@ iPadOS 的 boot.img 由 src/uefi/build.sh 生成。环境变量 UEFI 是 Mu-Sili
 ramdisk、设备树、内核命令行和镜像末尾的签名数据都是安卓原来的，所以引导器为安卓准备的内容不变。
 """
 import argparse
+import errno
 import os
 import re
 import struct
@@ -79,11 +80,25 @@ def separate(*paths):
                 sys.exit(f"{one} 和 {two} 是同一个文件")
 
 
+def sync_folder(folder):
+    """等目录里的改名和删除写进磁盘，不然断电后留下的可能是后一步、没有前一步。"""
+    if not hasattr(os, "O_DIRECTORY"):   # Windows 不能打开目录
+        return
+    handle = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(handle)
+    except OSError as error:
+        if error.errno != errno.EINVAL:  # 这个文件系统的目录不能同步
+            raise
+    finally:
+        os.close(handle)
+
+
 def publish(files):
     """换上镜像和它的附属文件（第二个起）：要么全部换成这次的，要么都和原来一样。
 
-    先写好新的、另存旧的，都在旁边新建文件并读回核对。换的时候先拿走旧的附属文件，再换镜像，最后放新的附属文件，
-    所以就算在这中间断电，镜像旁边也不会是另一次构建的附属文件。
+    先写好新的、另存旧的，都在旁边新建文件，写进磁盘并读回核对。换的时候先拿走旧的附属文件，再换镜像，最后放新的附属文件，
+    每一步写进磁盘以后才做下一步，所以就算在这中间断电，镜像旁边也不会是另一次构建的附属文件。
     """
     made, targets = [], [path.resolve() for path, _ in files]
 
@@ -92,25 +107,37 @@ def publish(files):
         with open(path, "xb") as f:      # 已经有这个文件时在这里报错，不覆盖也不清理它
             made.append(path)
             f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         if path.read_bytes() != data:
             sys.exit(f"{path} 写入后读回不一致")
         return path
+
+    def swap(sources, sync):             # 没有对应的来源时，那个文件本来就不存在
+        for target in targets[1:]:
+            target.unlink(missing_ok=True)
+            sync(target.parent)
+        for source, target in zip(sources, targets):
+            if source:
+                os.replace(source, target)
+            else:
+                target.unlink(missing_ok=True)
+            sync(target.parent)
+
+    def try_sync(folder):
+        try:
+            sync_folder(folder)
+        except OSError:
+            pass
 
     try:
         new = [create(target, "part", data) for target, (_, data) in zip(targets, files)]
         old = [create(target, "old", target.read_bytes()) if target.exists() else None for target in targets]
         try:
-            for target in targets[1:]:
-                target.unlink(missing_ok=True)
-            for part, target in zip(new, targets):
-                os.replace(part, target)
+            swap(new, sync_folder)
         except BaseException:
             made[:] = new                # 旧的那份放回去之前不能清理
-            for kept, target in zip(old, targets):
-                if kept:
-                    os.replace(kept, target)
-                else:
-                    target.unlink(missing_ok=True)
+            swap(old, try_sync)          # 出错的可能正是同步，不能因此放不回去
             raise
     finally:
         for path in made:

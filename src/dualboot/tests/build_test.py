@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """build.py 的测试，由 run.sh 运行。两个 boot 镜像和字体都是现做的，选择程序真的编译一次。用法：build_test.py [另一份 build.py]"""
+import errno
 import gzip
 import importlib.util
 import os
@@ -11,10 +12,18 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
 TOOL = Path(sys.argv.pop(1) if len(sys.argv) > 1 and sys.argv[1].endswith('.py') else Path(__file__).resolve().parents[1] / 'build.py')
 PARTITION, VBMETA = 71303168, 60000000
 page = lambda data: data.ljust(-(-len(data) // 4096) * 4096, b'\0')
+
+
+def load(path):
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def boot(kernel, ramdisk, dtb, partition):
@@ -107,9 +116,7 @@ class Build(unittest.TestCase):
 
     def test_files_of_somebody_else(self):
         """名称正好相同的临时文件不是我们建的：不能覆盖，也不能删除。"""
-        spec = importlib.util.spec_from_file_location('build', TOOL)
-        build = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(build)
+        build = load(TOOL)
         self.addCleanup(setattr, os, 'getpid', os.getpid)
         os.getpid = lambda: 77
         (self.d / 'dual.img').write_bytes(b'old image')
@@ -158,6 +165,74 @@ class Build(unittest.TestCase):
                         else:
                             self.assertIn((now.get('dual.img', b'')[:3], now.get('stage.elf', b'')[:3]),
                                           {(b'old', b'old'), (b'old', b''), (b'new', b''), (b'new', b'new'), (b'', b'')})
+
+    def publish(self, folder, had_old=True, broken=None):
+        """运行一次 publish，镜像和 ELF 在两个目录里。返回依次做了什么；第 broken 次同步出错。"""
+        image, elf, steps, count = folder / 'a/dual.img', folder / 'b/stage.elf', [], 0
+        for path, old in (image, b'old image'), (elf, b'old elf'):
+            path.parent.mkdir()
+            if had_old:
+                path.write_bytes(old)
+        real = os.fsync, os.replace, os.unlink
+        short = lambda path: Path(path).name.replace(str(os.getpid()), '')
+
+        def fsync(handle):
+            nonlocal count
+            count += 1
+            path = Path(os.readlink(f'/proc/self/fd/{handle}'))
+            steps.append(('sync', path.name) if path.is_dir() else ('sync', short(path), path.read_bytes()))
+            if count == broken:
+                raise OSError(errno.EIO, 'I/O error')
+            real[0](handle)
+
+        def replace(source, target):
+            steps.append(('replace', short(target)))
+            real[1](source, target)
+
+        def unlink(path, *more, **options):
+            if Path(path).name in ('dual.img', 'stage.elf'):
+                steps.append(('unlink', short(path)))
+            real[2](path, *more, **options)
+
+        with mock.patch.multiple(os, fsync=fsync, replace=replace, unlink=unlink):
+            load(TOOL).publish([(image, b'new image'), (elf, b'new elf')])
+        return steps
+
+    def test_every_step_reaches_the_disk_first(self):
+        """文件的内容在换之前写进磁盘；每一步的目录也写进磁盘以后，才做下一步。"""
+        with tempfile.TemporaryDirectory() as folder:
+            steps = self.publish(Path(folder))
+        self.assertCountEqual(steps[:-6], [('sync', 'dual.img.part', b'new image'), ('sync', 'stage.elf.part', b'new elf'),
+                                           ('sync', 'dual.img.old', b'old image'), ('sync', 'stage.elf.old', b'old elf')])
+        self.assertEqual(steps[-6:], [('unlink', 'stage.elf'), ('sync', 'b'), ('replace', 'dual.img'), ('sync', 'a'), ('replace', 'stage.elf'), ('sync', 'b')])
+
+    def test_sync_error(self):
+        """任何一次同步出错，都和原来一样，也不留下临时文件。"""
+        for had_old, syncs in (True, 7), (False, 5):
+            for n in range(1, syncs + 1):
+                with self.subTest(old=had_old, n=n), tempfile.TemporaryDirectory() as folder:
+                    d = Path(folder)
+                    with self.assertRaises(OSError):
+                        self.publish(d, had_old, n)
+                    self.assertEqual({p.name: p.read_bytes() for p in d.rglob('*') if p.is_file()}, {'dual.img': b'old image', 'stage.elf': b'old elf'} if had_old else {})
+
+    def test_folders_that_cannot_be_synced(self):
+        real = os.fsync
+
+        def fsync(handle):
+            if Path(os.readlink(f'/proc/self/fd/{handle}')).is_dir():
+                raise OSError(errno.EINVAL, 'Invalid argument')
+            real(handle)
+
+        build = load(TOOL)
+        with mock.patch.object(os, 'fsync', fsync):
+            build.publish([(self.d / 'dual.img', b'one')])
+        flag = os.O_DIRECTORY
+        del os.O_DIRECTORY           # Windows 没有它，也不能打开目录
+        self.addCleanup(setattr, os, 'O_DIRECTORY', flag)
+        with mock.patch.object(os, 'open', side_effect=PermissionError):
+            build.publish([(self.d / 'dual.img', b'two')])
+        self.assertEqual((self.d / 'dual.img').read_bytes(), b'two')
 
 
 if __name__ == '__main__':
