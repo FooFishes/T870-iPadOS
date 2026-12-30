@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""检查系统盘镜像、打包数据卷，由 write-system.sh 在 WSL 里调用。只读系统盘，不接触平板。
+
+  image.py check <系统盘> <分区名…>    核对分区表和这些分区的内容，每个分区输出一行：名称 起始块 块数 摘要
+  image.py pack <系统盘> <输出目录>    ipados-data 里不为零的块合成 data.bin，位置写在 runs，第 0 块单独放在 head.bin
+
+摘要是把第 0 块当作全 0 算的，因为 write-system.sh 核对完其余部分才写第 0 块。ipados-data 不算摘要，输出 -。
+任何一处读不满、读错或者内容对不上都返回非 0，这时平板上还什么都没有改。
+"""
+import errno
+import hashlib
+import os
+import struct
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import plan  # noqa: E402
+
+BLOCK, STEP = plan.BLOCK, 1024       # 每次读 4 MiB
+HASHED = ('ipados-os', 'ipados-systemos')
+ZEROS = bytes(STEP * BLOCK)
+sha = lambda data: hashlib.sha256(data).digest()
+pages = lambda size: -(-size // BLOCK)
+
+
+class Disk:
+    def __init__(self, path):
+        self.path, self.file = path, open(path, 'rb', buffering=0)
+        size = os.fstat(self.file.fileno()).st_size
+        last = size // BLOCK - 1
+        if size % BLOCK or last < 11:
+            sys.exit(f'{path} 的长度不对：{size} 字节')
+        _, one = plan.parse(self.read(1, 1), self.read(2, 4), 1, last)
+        _, two = plan.parse(self.read(last, 1), self.read(last - 4, 4), last, 1)
+        if one != two:
+            sys.exit(f'{path} 的两份分区表不一致')
+        plan.check_spans(one, 6, last - 5)
+        self.parts = {plan.name(e): (plan.span(e)[0], plan.span(e)[1] - plan.span(e)[0] + 1) for e in one if e[:16] != bytes(16)}
+
+    def read(self, block, count):
+        """读满 count 块。"""
+        at, end, parts = block * BLOCK, (block + count) * BLOCK, []
+        while at < end:
+            data = os.pread(self.file.fileno(), end - at, at)
+            if not data:
+                sys.exit(f'{self.path} 在 {at} 字节处就结束了，应当至少有 {end} 字节')
+            parts.append(data)
+            at += len(data)
+        return parts[0] if len(parts) == 1 else b''.join(parts)
+
+    def part(self, label):
+        if label not in self.parts:
+            sys.exit(f'系统盘里没有 {label}')
+        return self.parts[label]
+
+    def steps(self, label):
+        """依次给出分区的内容：(分区里的块号, 数据)。"""
+        first, blocks = self.part(label)
+        for at in range(0, blocks, STEP):
+            count = min(STEP, blocks - at)
+            yield at, self.read(first + at, count)
+            # 分区有 100 GiB，读过的不留在文件缓存里
+            os.posix_fadvise(self.file.fileno(), (first + at) * BLOCK, count * BLOCK, os.POSIX_FADV_DONTNEED)
+
+    def container(self, label):
+        """分区里是一个完整的 APFS 容器，大小和分区相同。"""
+        first, blocks = self.part(label)
+        magic, size, count = struct.unpack_from('<4sIQ', self.read(first, 1), 32)
+        if (magic, size, count) != (b'NXSB', BLOCK, blocks):
+            sys.exit(f'{label} 里不是大小相符的 APFS 容器：{magic!r}，{count} 块，分区是 {blocks} 块')
+
+
+def leaves_of(disk):
+    """ipados-hashes 里每个系统分区的逐块摘要。布局见 make-disk.py：依次是目录和摘要，目录是摘要每一块的摘要。"""
+    at, blocks = disk.part('ipados-hashes')
+    end, found = at + blocks, {}
+    for label in HASHED:
+        count = pages(disk.part(label)[1] * 32)
+        directory, leaves = disk.read(at, pages(count * 32)), disk.read(at + pages(count * 32), count)
+        listed = b''.join(sha(leaves[i:i + BLOCK]) for i in range(0, len(leaves), BLOCK))
+        if directory != listed.ljust(len(directory), b'\0'):
+            sys.exit(f'ipados-hashes 里 {label} 的校验数据不完整')
+        found[label] = leaves
+        at += pages(count * 32) + count
+    if at != end:
+        sys.exit('ipados-hashes 的大小不对')
+    return found
+
+
+def digest(disk, label, leaves):
+    whole = hashlib.sha256()
+    for at, data in disk.steps(label):
+        if leaves is not None:
+            view = memoryview(data)
+            listed = b''.join(sha(view[i:i + BLOCK]) for i in range(0, len(data), BLOCK))
+            if listed != leaves[at * 32:at * 32 + len(listed)]:
+                sys.exit(f'{label} 第 {at} 块起的 {len(data) // BLOCK} 块里，有的内容与 ipados-hashes 不符')
+        whole.update(data if at else bytes(BLOCK) + data[BLOCK:])
+    return whole.hexdigest()
+
+
+def check(path, labels):
+    disk = Disk(path)
+    leaves = leaves_of(disk) if set(labels) - {'ipados-data'} else {}
+    lines = []
+    for label in labels:
+        if label != 'ipados-hashes':
+            disk.container(label)
+        lines.append((label, *disk.part(label), '-' if label == 'ipados-data' else digest(disk, label, leaves.get(label))))
+    for line in lines:
+        print(*line)
+
+
+def data_ranges(file, start, end):
+    """[start, end) 里有内容的字节范围。只有 ENXIO 表示后面没有内容了；读错不能当成结束，否则后面的内容会丢掉。"""
+    at = start
+    while at < end:
+        try:
+            at = os.lseek(file, at, os.SEEK_DATA)
+        except OSError as error:
+            if error.errno != errno.ENXIO:
+                raise
+            return
+        if at >= end:
+            return
+        stop = min(os.lseek(file, at, os.SEEK_HOLE), end)
+        yield at, stop
+        at = stop
+
+
+def pack(path, folder):
+    disk, folder = Disk(path), Path(folder)
+    disk.container('ipados-data')
+    first, blocks = disk.part('ipados-data')
+    runs, total, done = [], 0, 1                      # done：已经处理到分区里的第几块，第 0 块不在这里
+    with open(folder / 'data.bin', 'wb') as out:
+        for start, stop in data_ranges(disk.file.fileno(), first * BLOCK, (first + blocks) * BLOCK):
+            begin, end = max(done, start // BLOCK - first), pages(stop) - first
+            for at in range(begin, end, STEP):
+                data = disk.read(first + at, min(STEP, end - at))
+                for i in range(0, len(data), BLOCK):
+                    page = data[i:i + BLOCK]
+                    if page == ZEROS[:BLOCK]:
+                        continue
+                    block = at + i // BLOCK
+                    if runs and sum(runs[-1]) == block:
+                        runs[-1][1] += 1
+                    else:
+                        runs.append([block, 1])
+                    out.write(page)
+                    total += 1
+            done = max(done, end)
+    (folder / 'head.bin').write_bytes(disk.read(first, 1))
+    (folder / 'runs').write_text(''.join(f'{start} {count}\n' for start, count in runs), newline='\n')
+    replay(disk, folder, runs, total)
+    print(f'{total + 1} 块有内容，分 {len(runs)} 段')
+
+
+def replay(disk, folder, runs, total):
+    """不看稀疏信息，从头到尾顺序读一遍分区，与打包的结果逐块比较。"""
+    packed, pending = memoryview((folder / 'data.bin').read_bytes()), [list(r) for r in reversed(runs)]
+    if len(packed) != total * BLOCK:
+        sys.exit('data.bin 没有写完整')
+    for at, data in disk.steps('ipados-data'):
+        end = at + len(data) // BLOCK
+        if not pending or pending[-1][0] >= end:
+            wanted = ZEROS[:len(data)]
+        else:
+            wanted = bytearray(len(data))
+            while pending and pending[-1][0] < end:
+                start, count = pending[-1]
+                take = min(count, end - start)
+                wanted[(start - at) * BLOCK:(start - at + take) * BLOCK] = packed[:take * BLOCK]
+                packed = packed[take * BLOCK:]
+                if take == count:
+                    pending.pop()
+                else:
+                    pending[-1] = [start + take, count - take]
+        if at == 0:
+            wanted = (folder / 'head.bin').read_bytes() + bytes(wanted[BLOCK:])
+        if data != wanted:
+            sys.exit(f'打包的结果与数据卷不同，在第 {at} 块起的 {len(data) // BLOCK} 块里')
+
+
+if __name__ == '__main__':
+    if len(sys.argv) >= 4 and sys.argv[1] == 'check':
+        check(sys.argv[2], sys.argv[3:])
+    elif len(sys.argv) == 4 and sys.argv[1] == 'pack':
+        pack(*sys.argv[2:])
+    else:
+        sys.exit(__doc__)

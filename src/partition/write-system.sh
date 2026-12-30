@@ -1,27 +1,40 @@
 #!/usr/bin/env bash
-# 把 make-disk.py 生成的系统盘里的四个 iPadOS 分区写进平板。平板在 TWRP，分区已经按 plan.py 建好。
-#   write-system.sh [分区名…]      默认四个都写；例如只写 ipados-data 可以让 iPadOS 恢复成首次启动的状态
-# 系统分区整个写入并校验；数据分区先丢弃全部内容，再写不为零的部分。
-# 环境变量：SYSTEM 为 WSL 里的系统盘，其余见 src/remote/pad.sh
+# 把 make-disk.py 生成的系统盘里的 iPadOS 分区写进平板。平板在 TWRP，分区已经按 plan.py 建好。
+#   write-system.sh                 只更新三个系统分区，数据分区 ipados-data 不动
+#   write-system.sh --reset-data    首次安装：系统分区，再清空并重写 ipados-data，里面原有的数据全部丢失
+#   write-system.sh 分区名…         只写指定的分区；写 ipados-data 就是把 iPadOS 恢复成首次启动的状态
+# 再加 --check 时只做写入前的检查，列出要写什么，然后停下。
+# 每个分区都先把第 0 块清零，写完并整个读回核对之后才写第 0 块。中途退出的分区因此不会被当成可用的，重新运行即可。
+# 环境变量：SYSTEM 为 WSL 里的系统盘，WORK 为 WSL 里的工作目录（默认 ~/unixnu），其余见 src/remote/pad.sh
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 export MSYS_NO_PATHCONV=1
-SYSTEM=${SYSTEM:-/home/$(wsl -d Ubuntu-26.04 -- whoami | tr -d '\r\n')/unixnu/boot/system.img}
-CHUNK=131072   # 每段 512 MiB
+CHUNK=${CHUNK:-131072}   # 每段 512 MiB
+PACK=t870/partition      # 临时文件，Windows 和 WSL 都能读写
+ALL=(ipados-os ipados-systemos ipados-hashes ipados-data)
 linux() { wsl -d Ubuntu-26.04 -- "$@" 2> >(grep -av localhost >&2 || true); }
 pad() { bash src/remote/pad.sh "$@"; }
-[ $# -gt 0 ] || set -- ipados-os ipados-systemos ipados-hashes ipados-data
 
-linux python3 - "$SYSTEM" <<'P' > t870/partition/system.txt
-import struct, sys
-with open(sys.argv[1], 'rb') as f:
-    f.seek(8192)
-    table = f.read(16384)
-for i in range(0, 16384, 128):
-    if table[i:i + 16] != bytes(16):
-        first, last = struct.unpack_from('<QQ', table, i + 32)
-        print(table[i + 56:i + 128].decode('utf-16-le').rstrip('\0'), first, last - first + 1)
-P
+asked=" " reset= check=
+for argument in "$@"; do
+  case $argument in
+    --reset-data) reset=1 ;;
+    --check) check=1 ;;
+    ipados-os | ipados-systemos | ipados-hashes | ipados-data) asked+="$argument " ;;
+    *) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 2 ;;
+  esac
+done
+[ "$asked" != " " ] || asked=" ipados-os ipados-systemos ipados-hashes "
+[ -z "$reset" ] || asked+="ipados-data "
+names=()
+for name in "${ALL[@]}"; do [[ $asked != *" $name "* ]] || names+=("$name"); done
+
+SYSTEM=${SYSTEM:-${WORK:-$(linux printenv HOME | tr -d '\r')/unixnu}/boot/system.img}
+mkdir -p "$PACK"
+
+# 第一步：只读检查。系统盘完整、平板上的分区都对，才开始写
+echo "检查系统盘 $SYSTEM"
+linux python3 src/partition/image.py check "$SYSTEM" "${names[@]}" > "$PACK/system.txt" || { echo "系统盘不能用，没有写入"; exit 1; }
 
 # 平板上名为 $1 的分区。至少要有 $2 块，没有挂载，名称两处一致，而且只能是第 36 到 39 个分区
 target() {
@@ -34,86 +47,120 @@ grep -q "^\$p " /proc/mounts && { echo 错误; exit; }
 T
 }
 
-for name in "$@"; do
-  read -r _ first blocks < <(grep "^$name " t870/partition/system.txt) || { echo "系统盘里没有 $name"; exit 1; }
+plan=()
+for name in "${names[@]}"; do
+  read -r _ first blocks want < <(grep "^$name " "$PACK/system.txt") || { echo "系统盘里没有 $name，没有写入"; exit 1; }
   device=$(target "$name" "$blocks")
   [[ $device = /dev/block/sda3[6-9] ]] || { echo "$name：平板上的分区不对，没有写入"; exit 1; }
-  start=$SECONDS
-  if [ "$name" != ipados-data ]; then
-    # 分段传到平板的内存盘，核对后才写入。不用 adb exec-in：经过隧道时它会丢数据，却仍然返回成功
-    chunk=t870/partition/chunk.bin
-    for ((at = 0; at < blocks; at += CHUNK)); do
-      count=$((blocks - at < CHUNK ? blocks - at : CHUNK))
-      linux dd if="$SYSTEM" of="$chunk" bs=4096 skip=$((first + at)) count=$count status=none
-      sum=$(sha256sum < "$chunk" | cut -d' ' -f1)
-      pad push "$(cygpath -m "$chunk")" /tmp/chunk.bin < /dev/null > /dev/null
-      result=$(pad shell <<T | tr -d '\r' | tail -1
-[ "\$(sha256sum < /tmp/chunk.bin | cut -d' ' -f1)" = $sum ] || { echo 传输出错; exit; }
-dd if=/tmp/chunk.bin of=$device bs=4096 seek=$at conv=notrunc,fsync 2>/tmp/dd.log && echo 已写入 || tail -1 /tmp/dd.log
+  [[ " ${plan[*]-} " != *" $device "* ]] || { echo "两个分区名指向同一个设备 $device，没有写入"; exit 1; }
+  plan+=("$name $device $first $blocks $want")
+done
+
+# 数据卷在清空之前打包好，并且重放核对过
+if [[ " ${names[*]} " = *" ipados-data "* ]]; then
+  for program in discard verify; do
+    linux clang --target=aarch64-linux-gnu -nostdlib -static -ffreestanding -fuse-ld=lld -O2 "src/partition/$program.c" -o "$PACK/$program"
+  done
+  linux python3 src/partition/image.py pack "$SYSTEM" "$PACK" || { echo "数据卷没有打包成功，没有写入"; exit 1; }
+fi
+
+echo "将写入平板："
+for line in "${plan[@]}"; do
+  read -r name device _ blocks _ <<< "$line"
+  if [ "$name" = ipados-data ]; then what="清空后重写，原有的数据全部丢失"; else what="覆盖"; fi
+  echo "  $name -> $device，$blocks 块，$what"
+done
+[[ " ${names[*]} " = *" ipados-data "* ]] || echo "  ipados-data 不动"
+[ -z "$check" ] || { echo "检查通过，没有写入"; exit 0; }
+
+# 把文件传到平板的内存盘并核对。不用 adb exec-in：经过隧道时它会丢数据，却仍然返回成功
+send() { # $1 本机文件 $2 平板上的文件
+  local sum
+  sum=$(sha256sum < "$1" | cut -d' ' -f1) && [ -s "$1" ] || { echo "读不出 $1"; return 1; }
+  pad push "$(cygpath -m "$1")" "$2" < /dev/null > /dev/null
+  [ "$(pad shell "sha256sum < $2 | cut -d' ' -f1" < /dev/null | tr -d '\r')" = "$sum" ] || { echo "传输出错：$1"; return 1; }
+}
+
+# 核对过其余部分之后，写第 0 块并读回
+finish() { # $1 设备。第 0 块在平板的 /tmp/head.bin
+  local result
+  result=$(pad shell <<T | tr -d '\r' | tail -1
+dd if=/tmp/head.bin of=$1 bs=4096 count=1 conv=notrunc,fsync 2>/tmp/dd.log || { tail -1 /tmp/dd.log; exit; }
+sync; echo 3 > /proc/sys/vm/drop_caches
+dd if=$1 bs=4096 count=1 2>/dev/null | cmp - /tmp/head.bin && echo 已完成 || echo 第 0 块读回不一致
+rm -f /tmp/head.bin
+T
+  )
+  [ "$result" = 已完成 ] || { echo "$result"; return 1; }
+}
+
+write_system() { # $1 名称 $2 设备 $3 起始块 $4 块数 $5 摘要
+  local chunk=$PACK/chunk.bin at count result got
+  for ((at = 0; at < $4; at += CHUNK)); do
+    count=$(($4 - at < CHUNK ? $4 - at : CHUNK))
+    linux dd if="$SYSTEM" of="$chunk" bs=4096 skip=$(($3 + at)) count=$count status=none &&
+      [ "$(stat -c %s "$chunk")" = $((count * 4096)) ] || { echo "第 $at 块起没有从系统盘读满"; return 1; }
+    if [ $at = 0 ]; then
+      head -c 4096 "$chunk" > "$PACK/first.bin"
+      send "$PACK/first.bin" /tmp/head.bin || return 1
+    fi
+    send "$chunk" /tmp/chunk.bin || return 1
+    # 第一段：先清零第 0 块，再从第 1 块写起
+    unfinished=$1
+    result=$(pad shell <<T | tr -d '\r' | tail -1
+from=0
+if [ $at = 0 ]; then
+  from=1
+  dd if=/dev/zero of=$2 bs=4096 count=1 conv=notrunc,fsync 2>/tmp/dd.log || { tail -1 /tmp/dd.log; exit; }
+fi
+dd if=/tmp/chunk.bin of=$2 bs=4096 skip=\$from seek=\$(($at + from)) conv=notrunc,fsync 2>/tmp/dd.log && echo 已写入 || tail -1 /tmp/dd.log
 rm -f /tmp/chunk.bin
 T
-      )
-      [ "$result" = 已写入 ] || { echo "$name 第 $at 块：$result"; exit 1; }
-      echo "$name：$(((at + count) * 100 / blocks))%，$((SECONDS - start)) 秒"
-    done
-    rm -f "$chunk"
-    linux bash -c "dd if='$SYSTEM' bs=4096 skip=$first count=$blocks status=none | sha256sum | cut -d' ' -f1" > t870/partition/want.txt &
-    got=$(pad shell "echo 3 > /proc/sys/vm/drop_caches; dd if=$device bs=4096 count=$blocks 2>/dev/null | sha256sum | cut -d' ' -f1" < /dev/null | tr -d '\r')
-    wait $!
-    [ "$got" = "$(tr -d '\r' < t870/partition/want.txt)" ] || { echo "$name：读回不一致"; exit 1; }
-  else
-    linux clang --target=aarch64-linux-gnu -nostdlib -static -ffreestanding -fuse-ld=lld -O2 src/partition/discard.c -o t870/partition/discard
-    # 有内容的块合成一个文件，附上位置
-    linux python3 - "$SYSTEM" "$first" "$blocks" t870/partition/data.bin t870/partition/data.sh "$device" <<'P'
-import hashlib, os, sys
-path, first, blocks, output, script, device = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), *sys.argv[4:]
-runs, total = [], 0
-with open(path, 'rb') as f, open(output, 'wb') as out:
-    end, at = (first + blocks) * 4096, first * 4096
-    while at < end:
-        try:
-            at = os.lseek(f.fileno(), at, os.SEEK_DATA)
-        except OSError:
-            break
-        stop = min(os.lseek(f.fileno(), at, os.SEEK_HOLE), end)
-        for block in range(at // 4096, -(-stop // 4096)):
-            if block * 4096 >= end:
-                break
-            f.seek(block * 4096)
-            data = f.read(4096)
-            if any(data):
-                if runs and runs[-1][0] + runs[-1][1] == block - first:
-                    runs[-1][1] += 1
-                else:
-                    runs.append([block - first, 1])
-                out.write(data)
-                total += 1
-        at = stop
-digest = hashlib.sha256(open(output, 'rb').read()).hexdigest()
-with open(script, 'w', newline='\n') as out:
-    out.write('put() { dd if=/tmp/data.bin of=%s bs=4096 skip=$1 seek=$2 count=$3 conv=notrunc 2>/dev/null || exit 1; }\n' % device)
-    out.write('get() { dd if=%s bs=4096 skip=$1 count=$2 2>/dev/null; }\n' % device)
-    at = 0
-    for start, count in runs:
-        out.write(f'put {at} {start} {count}\n')
-        at += count
-    out.write('sync; echo 3 > /proc/sys/vm/drop_caches\n[ "$({\n' + ''.join(f'get {s} {c}\n' for s, c in runs) + f'}} | sha256sum | cut -d" " -f1)" = {digest} ] && echo 数据一致 || echo 数据不一致\n')
-print(f'{total} 块有内容，分 {len(runs)} 段')
-P
-    for f in discard data.bin data.sh; do pad push "$(cygpath -m t870/partition/$f)" /tmp/$f < /dev/null | tail -1; done
-    result=$(pad shell <<T | tr -d '\r'
-chmod 755 /tmp/discard; /tmp/discard $device || { echo "丢弃失败 \$?"; exit; }
-sync; echo 3 > /proc/sys/vm/drop_caches
-# 丢弃后应当读出全零：检查开头 2 GiB，以及之后每 1 GiB 的开头 4 MiB
-z() { [ "\$(dd if=$device bs=1048576 skip=\$1 count=\$2 2>/dev/null | tr -d '\\000' | head -c 1 | wc -c)" = 0 ]; }
-z 0 2048 || { echo "丢弃后内容不为零"; exit; }
-n=2048; while [ \$n -lt $((blocks / 256)) ]; do z \$n 4 || { echo "第 \$n MiB 不为零"; exit; }; n=\$((n + 1024)); done
-echo 已清空
-sh /tmp/data.sh; rm /tmp/data.bin /tmp/data.sh /tmp/discard
-T
     )
-    echo "$result"
-    [[ $result = *已清空*数据一致 ]] || exit 1
+    [ "$result" = 已写入 ] || { echo "第 $at 块：$result"; return 1; }
+    echo "$1：$(((at + count) * 100 / $4))%，$((SECONDS - start)) 秒"
+  done
+  rm -f "$chunk" "$PACK/first.bin"
+  # 摘要由 image.py 读满系统盘算出，平板上少读或读错都不会相同
+  got=$(pad shell "sync; echo 3 > /proc/sys/vm/drop_caches; dd if=$2 bs=4096 count=$4 2>/dev/null | sha256sum | cut -d' ' -f1" < /dev/null | tr -d '\r')
+  [ "$got" = "$5" ] || { echo "读回不一致"; return 1; }
+  finish "$2"
+}
+
+write_data() { # $1 设备 $2 块数
+  local f result
+  for f in discard verify head.bin data.bin runs; do send "$PACK/$f" "/tmp/$f" || return 1; done
+  echo "清空并重写 ipados-data，之后整个分区读一遍，要等几分钟"
+  # 丢弃后分区应当全为 0；verify 连没有写入的地方一起核对，不靠抽查
+  unfinished=ipados-data
+  result=$(pad shell <<T | tr -d '\r'
+cd /tmp && chmod 755 discard verify
+./discard $1 || { echo "丢弃失败 \$?"; exit; }
+at=0
+while read -r to count; do
+  dd if=data.bin of=$1 bs=4096 skip=\$at seek=\$to count=\$count conv=notrunc 2>/tmp/dd.log || { echo "第 \$to 块没有写成"; exit; }
+  at=\$((at + count))
+done < runs
+sync; echo 3 > /proc/sys/vm/drop_caches
+./verify $1 $2 data.bin runs && echo 数据一致
+rm -f discard verify data.bin runs
+T
+  )
+  echo "$result"
+  [[ $result = *数据一致 ]] || return 1
+  finish "$1"
+}
+
+unfinished=
+trap '[ -z "$unfinished" ] || echo "没有写完：$unfinished 还不能使用，解决问题后重新运行"' EXIT
+for line in "${plan[@]}"; do
+  read -r name device first blocks want <<< "$line"
+  start=$SECONDS
+  if [ "$name" = ipados-data ]; then
+    write_data "$device" "$blocks" || exit 1
+  else
+    write_system "$name" "$device" "$first" "$blocks" "$want" || exit 1
   fi
+  unfinished=
   echo "$name -> $device：$blocks 块，已写入并校验，$((SECONDS - start)) 秒"
 done
