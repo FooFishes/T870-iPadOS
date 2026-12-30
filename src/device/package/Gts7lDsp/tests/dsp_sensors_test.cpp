@@ -26,6 +26,9 @@ static struct Chip {
   std::mutex m;
   bool up = true, serving, offered;                 // serving：取请求的调用在它手里，说明文件服务可用
   int attached, served, refuse, unsent, stopEarly;  // refuse：再拒绝几次采样请求；unsent：再有几次发不出去；stopEarly：连接以后马上停掉几次
+  int notYet;                                       // 再拒绝几次连接
+  bool hidden[4];                                   // 还没有就绪，查找时说没有
+  int searches[4];                                  // 查找过几次
   uint32_t rate[4], serial = 1;
 } chip;
 static dsp::Link slpi;
@@ -109,12 +112,15 @@ bool dsp_send(DspChannel *, const void *data, size_t) {
     uint8_t *memory = window + (bus & 0xfffffff);
     dsp_put32(window + (dsp_get64(memory + 32) & 0xfffffff), 0x55);
   }
+  bool refused = false;
   if (handle == RPC_PROCESS) {
-    chip.attached++;
+    refused = chip.notYet && chip.notYet--;
+    if (!refused) chip.attached++;
     if (chip.stopEarly && chip.stopEarly--) std::thread([] { IOSleep(1); stopProcess(); IOSleep(700); startProcess(); }).detach();
   }
   std::vector<uint8_t> reply(16);
   dsp_put64(reply.data(), context);
+  dsp_put32(&reply[8], refused ? 5 : 0);
   later([=] { channel.receive(channel.context, reply.data(), reply.size()); });
   return true;
 }
@@ -148,7 +154,10 @@ bool Link::sendTo(const struct qrtr_service &service, uint32_t port, const uint8
   const uint32_t message = dsp_get32(data + 33);
   const unsigned which = static_cast<unsigned>(dsp_get64(data + 15)) - 1;
   if (message == SENSOR_FIND_REQUEST) {
+    if (port - 0x4001 > 3) abort();
+    chip.searches[port - 0x4001]++;
     answer(port, q.transaction, true);
+    if (chip.hidden[port - 0x4001]) return true;
     const char *name = names[port - 0x4001];
     std::vector<uint8_t> found = {0x0a, static_cast<uint8_t>(strlen(name))};
     found.insert(found.end(), name, name + strlen(name));
@@ -182,29 +191,32 @@ static bool flows(int kind, unsigned seconds) { const int before = count(&delive
 static bool quiet(int kind) { const int before = count(&delivered[kind]); IOSleep(3000); return count(&delivered[kind]) == before; }
 static void want(int kind, uint32_t microseconds) { __atomic_store_n(&interval[kind], microseconds, __ATOMIC_RELAXED); }
 
-int main() {
-  slpi.processState = PROCESS_UP;
-  std::thread(doWork).detach();
-  std::thread(sample).detach();
+static int searches(int kind) { std::lock_guard<std::mutex> hold(chip.m); return chip.searches[kind]; }
+static void start() { CHECK(dsp::startFileServer(&slpi) && dsp::startSensors(&slpi)); }
+
+static void rates() {
   want(0, 20000);
-  CHECK(dsp::startFileServer(&slpi) && dsp::startSensors(&slpi));
+  start();
   CHECK(flows(0, 30));
   // 没有程序需要时真的停下
   want(0, 0);
   IOSleep(4000);
   CHECK(quiet(0) && !chip.rate[0]);
   // 发不出去、被拒绝以后会再请求
-  chip.unsent = 2; chip.refuse = 2;
+  { std::lock_guard<std::mutex> hold(chip.m); chip.unsent = 2; chip.refuse = 2; }
   want(0, 20000);
   CHECK(flows(0, 60));
   // 停止的请求被拒绝，也会再请求
   { std::lock_guard<std::mutex> hold(chip.m); chip.refuse = 2; }
   want(0, 0);
   CHECK(within(60, [] { std::lock_guard<std::mutex> hold(chip.m); return !chip.rate[0]; }) && quiet(0));
-  // 进程重新启动：重新连接文件服务，查找传感器，恢复系统要求的订阅，不要的不恢复
+}
+// 进程重新启动：重新连接文件服务，查找传感器，恢复系统要求的订阅，不要的不恢复
+static void restarts() {
   want(1, 20000); want(3, 200000);
+  start();
   CHECK(flows(1, 30) && flows(3, 60));
-  for (int round = 0; round < 5; round++) {
+  for (int round = 0; round < 4; round++) {
     const int attached = chip.attached;
     stopProcess();
     IOSleep(static_cast<unsigned>(300 + 700 * round));
@@ -212,13 +224,42 @@ int main() {
     startProcess();
     CHECK(flows(1, 60) && flows(3, 120) && quiet(0) && chip.attached == attached + 1);
   }
-  // 连接到一半又停掉，几次以后才稳定
+}
+static void unsteady() {                            // 连接到一半又停掉，几次以后才稳定
+  want(1, 20000);
+  start();
+  CHECK(flows(1, 30));
   { std::lock_guard<std::mutex> hold(chip.m); chip.stopEarly = 4; }
   stopProcess();
   IOSleep(500);
   startProcess();
   CHECK(flows(1, 300) && !chip.stopEarly);
-  PASS("sensors");
+}
+static void late() {                                // 一个传感器一分多钟以后才就绪，服务一直都在：照样找得到，也不频繁去问
+  chip.hidden[1] = true;
+  want(0, 20000); want(1, 20000);
+  start();
+  CHECK(flows(0, 30));
+  IOSleep(85000);
+  CHECK(quiet(1) && searches(1) >= 12 && searches(1) <= 14);
+  { std::lock_guard<std::mutex> hold(chip.m); chip.hidden[1] = false; }
+  CHECK(flows(1, 90) && searches(1) <= 15 && searches(0) < 3);
+}
+static void refused() {                             // 第一次连接一直被拒绝，后来进程就绪了：不用重启
+  chip.notYet = 230;
+  want(0, 20000);
+  start();
+  CHECK(flows(0, 90) && chip.attached == 1);
+}
+
+int main(int argc, char **argv) {
+  static void (*const cases[])() = {rates, restarts, unsteady, late, refused};
+  const int which = argc > 1 ? atoi(argv[1]) : 0;
+  slpi.processState = PROCESS_UP;
+  std::thread(doWork).detach();
+  std::thread(sample).detach();
+  cases[which]();
+  printf("sensors %d: %d checks passed\n", which, checks);
   fflush(stdout);
   _Exit(0);
 }

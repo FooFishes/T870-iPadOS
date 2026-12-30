@@ -365,4 +365,26 @@ static void rateControl(void) {
   CHECK(b.requests == 1 && !b.problems[SENSOR_SILENT]);
 }
 
-int main(void) { network(); undelivered(); qmi(); processes(); requests(); rates(); rateControl(); reports(); attributes(); numbers(); PASS("message"); }
+// 查找传感器：前一分钟问 12 次，之后越来越久，一天里最多一百多次，但不会停
+static void searching(void) {
+  struct sensor_search s = {0};
+  int missing, asked = 0, reports = 0;
+  uint64_t last = 0, longest = 0;
+  for (uint64_t now = 7000; now < 7000 + 86400000; now += 1000) {
+    const int due = sensor_search_due(&s, now, &missing);
+    CHECK(due || !missing);
+    if (missing) { reports++; CHECK(now == 67000); }
+    if (!due) continue;
+    asked++;
+    if (last && now - last > longest) longest = now - last;
+    last = now;
+    if (now == 62000) CHECK(asked == 12);
+  }
+  CHECK(reports == 1 && longest == SENSOR_SEARCH_LAST && asked > 140 && asked < 170);
+  // 没有发出去的很快再试，之后仍按原来的间隔
+  CHECK(!sensor_search_due(&s, last + 1000, &missing));
+  sensor_search_unsent(&s, last + 1000);
+  CHECK(!sensor_search_due(&s, last + 5000, &missing) && sensor_search_due(&s, last + 6000, &missing) && !missing && !sensor_search_due(&s, last + 600000, &missing));
+}
+
+int main(void) { network(); undelivered(); qmi(); processes(); requests(); rates(); rateControl(); searching(); reports(); attributes(); numbers(); PASS("message"); }

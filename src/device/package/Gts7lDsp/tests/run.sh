@@ -23,16 +23,25 @@ driver() { local tree=$OUT/$1 out=$2 test=$3; shift 3; g++ -std=gnu++20 -Wall -W
 start() {
   fake Gts7lDsp.cpp start_fakes.h Common/Registers.h kern/thread.h pexpert/pexpert.h
   driver Gts7lDsp.cpp start dsp_start_test.cpp -I"$OUT/Gts7lDsp.cpp/Gts7lDsp" -fsanitize=thread
-  local which; for which in 0 1 2; do "$OUT/start" $which; done
+  together "$OUT/start" 0 1 2
 }
 sensors() {
   local part parts=()
   fake DspSensors.cpp sensors_fakes.h Common/SmmuBank.h kern/thread.h kern/clock.h IOKit/IOBufferMemoryDescriptor.h
   for part in Qrtr SensorMessages SensorControl FastRpc DspFiles RemoteCalls; do gcc -std=c11 -O1 -g -fsanitize=address,undefined -c "../$part.c" -o "$OUT/$part.o"; parts+=("$OUT/$part.o"); done
   driver DspSensors.cpp sensors dsp_sensors_test.cpp "${parts[@]}" -fsanitize=address,undefined
-  "$OUT/sensors"
+  together "$OUT/sensors" 0 1 2 3 4
 }
-PARTS=(memory glink message calls start sensors)
-RESULT=0
-for part in "${PARTS[@]}"; do (set -e; "$part") || { echo "$part: FAILED"; RESULT=1; }; done
+# 同一个程序的几个用例同时运行，每个是单独的进程
+together() {
+  local program=$1 which jobs=() bad=0; shift
+  for which in "$@"; do "$program" "$which" & jobs+=($!); done
+  for which in "${jobs[@]}"; do wait "$which" || bad=1; done
+  return $bad
+}
+# 各部分互不依赖，也同时进行
+JOBS=() RESULT=0
+for part in memory glink message calls start sensors; do (set -e; "$part") || echo "$part: FAILED" > "$OUT/$part.failed" & JOBS+=($!); done
+wait "${JOBS[@]}"
+for part in "$OUT"/*.failed; do [ -f "$part" ] && { cat "$part"; RESULT=1; }; done
 exit $RESULT

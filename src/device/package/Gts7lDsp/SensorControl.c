@@ -53,3 +53,15 @@ void sensor_control_sample(struct sensor_control *c, uint64_t now) {
   c->sampledAt = now;
   if (c->hertz && !c->doubtful) c->failures = 0;
 }
+
+int sensor_search_due(struct sensor_search *s, uint64_t now, int *missing) {
+  *missing = 0;
+  if (!s->next) s->since = s->next = now;
+  if (now < s->next) return 0;
+  if (since(now, s->since) < SENSOR_SEARCH_EAGER) { s->next = now + SENSOR_SEARCH_FAST; return 1; }
+  *missing = !s->pause;
+  s->pause = !s->pause ? SENSOR_SEARCH_EAGER : s->pause < SENSOR_SEARCH_LAST / 2 ? s->pause * 2 : SENSOR_SEARCH_LAST;
+  s->next = now + s->pause;
+  return 1;
+}
+void sensor_search_unsent(struct sensor_search *s, uint64_t now) { s->next = now + SENSOR_SEARCH_FAST; }

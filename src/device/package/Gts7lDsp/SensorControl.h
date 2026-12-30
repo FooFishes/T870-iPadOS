@@ -32,6 +32,13 @@ int sensor_control_result(struct sensor_control *c, uint32_t transaction, int ac
 void sensor_control_error(struct sensor_control *c, uint64_t now);       // 接受以后又报告出错
 void sensor_control_sample(struct sensor_control *c, uint64_t now);      // 收到一个读数
 
+// 查找一个传感器。刚启动时它们还没有就绪，前一分钟每 5 秒问一次；之后仍然问下去，隔得越来越久，最长 10 分钟
+enum { SENSOR_SEARCH_FAST = 5000, SENSOR_SEARCH_EAGER = 60000, SENSOR_SEARCH_LAST = 600000 };
+struct sensor_search { uint64_t since, next; uint32_t pause; };            // 全部为 0 表示还没有开始找
+// 现在要不要问。missing 不为 0 表示找了一分钟还没有，只在那时报告一次
+int sensor_search_due(struct sensor_search *s, uint64_t now, int *missing);
+void sensor_search_unsent(struct sensor_search *s, uint64_t now);          // 刚才那一次没有发出去，不算，很快再问
+
 #ifdef __cplusplus
 }
 #endif

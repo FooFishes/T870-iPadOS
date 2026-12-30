@@ -238,17 +238,20 @@ void answerRequests(uint8_t *request, uint8_t *answer) {
 }
 
 bool connect(Link *link);
+bool connected;                                   // 第一次连接的结果，由 startFileServer 写好以后才启动 serve
 void serve(void *context, wait_result_t) {
   auto *link = static_cast<Link *>(context);
   auto *request = static_cast<uint8_t *>(IOMallocData(nestedBytes)), *answer = static_cast<uint8_t *>(IOMallocData(nestedBytes));
   if (!request || !answer) return;
-  for (;;) {
-    answerRequests(request, answer);
-    // 进程还在时不能重新连接：它仍用着分给它的内存。只有它停过，才从头来一次
-    IOLockLock(slotLock);
-    while (!lost) IOLockSleep(slotLock, &lost, THREAD_UNINT);
-    IOLockUnlock(slotLock);
-    LOG("sensors: the sensor process stopped, waiting for it to start again");
+  for (;; connected = true) {
+    if (connected) {
+      answerRequests(request, answer);
+      // 进程还在时不能重新连接：它仍用着分给它的内存。只有它停过，才从头来一次
+      IOLockLock(slotLock);
+      while (!lost) IOLockSleep(slotLock, &lost, THREAD_UNINT);
+      IOLockUnlock(slotLock);
+      LOG("sensors: the sensor process stopped, waiting for it to start again");
+    }
     for (unsigned pause = 1000; !link->failed; pause = min(pause * 2, 60000u)) {
       // 先清除 lost 再看状态：它这时又停了的话，processLost 会重新设上
       for (;;) {
@@ -334,20 +337,21 @@ bool startFileServer(Link *link) {
   rpc = link->open("fastrpcglink-apps-dsp", need, 1, replied, nullptr);
   if (!rpc) return false;
   link->processLost = processLost;
-  if (!connect(link)) return false;
+  if (!(connected = connect(link))) LOG("sensors: not connected to the sensor process, trying again later");
   return startThread(serve, link);
 }
 
 // ---- 传感器 ----
 
 namespace {
-enum class Stage { looking, found, ready, absent };
+enum class Stage { looking, found, ready };
 struct Sensor {
   const char *type;
   int kind;                                    // Gts7lMotion 的种类，-1 表示只在测试时读，不交给系统
   uint32_t testHertz, port;                    // 测试时没有程序需要也用这个采样率
   bool onChange;                               // 有变化时才报告，采样率只表示开着
   Stage stage;
+  struct sensor_search search;
   sensor_id id;
   struct sensor_control control;               // 采样率，由 controlLock 保护
   bool sampling;                               // 上一次写进日志的是在采样，用来说明后来真的停了
@@ -355,9 +359,8 @@ struct Sensor {
   struct sensor_sample last;
 };
 Sensor sensors[] = {
-  {"accel", 0, 50, 0x4001, false, Stage::looking, {}, {}, false, 0, 0, {}}, {"gyro", 1, 50, 0x4002, false, Stage::looking, {}, {}, false, 0, 0, {}},
-  {"mag", 2, 25, 0x4003, false, Stage::looking, {}, {}, false, 0, 0, {}}, {"ambient_light", 3, 5, 0x4004, true, Stage::looking, {}, {}, false, 0, 0, {}},
-  {"ambient_light_sub", -1, 5, 0x4005, true, Stage::looking, {}, {}, false, 0, 0, {}},
+  {"accel", 0, 50, 0x4001, false}, {"gyro", 1, 50, 0x4002, false}, {"mag", 2, 25, 0x4003, false},
+  {"ambient_light", 3, 5, 0x4004, true}, {"ambient_light_sub", -1, 5, 0x4005, true},
 };
 IOLock *controlLock;                           // 收消息的线程持有 networkLock 时也会取它，所以持有它时不能发消息
 // 光线传感器 VEML3235（主、副两颗）的三个数：照度（勒克斯，舍去小数），ALS 通道和 WHITE 通道的原始计数（0x05、0x04 号寄存器）。
@@ -486,8 +489,21 @@ void restart() {
     s.control = {};
     IOLockUnlock(controlLock);
     s.stage = Stage::looking;
+    s.search = {};
     s.samples = 0;                             // 恢复以后再写一次“first sample”
   }
+}
+
+// 传感器可能很晚才就绪，所以一直找下去，只是越来越少问
+void search(Sensor &s) {
+  uint8_t payload[64];
+  int missing;
+  const uint64_t now = milliseconds(mach_absolute_time());
+  const bool due = sensor_search_due(&s.search, now, &missing);
+  if (missing) { LOG("sensors: no %s after a minute, still looking now and then", s.type); logSensorSupply("a minute later"); }
+  if (!due || ask(s, sensor_directory, SENSOR_FIND_REQUEST, payload, sensor_find_payload(payload, sizeof payload, s.type))) return;
+  LOG("sensors: cannot ask for %s", s.type);
+  sensor_search_unsent(&s.search, now);
 }
 
 void look(void *, wait_result_t) {
@@ -496,10 +512,8 @@ void look(void *, wait_result_t) {
   for (unsigned i = 0; i < 600 && !sensorLink->findService(SENSOR_SERVICE, &found); i++) IOSleep(100);
   if (!found.service) LOG("sensors: service %u did not appear, %u bytes written to the registry", SENSOR_SERVICE, files ? files->written : 0);
   for (Sensor &s : sensors) sensorLink->listen(s.port, onPacket, &s);
-  uint8_t payload[64];
   uint32_t shown[sensorCount] = {};
-  // second 从服务出现时算起
-  for (unsigned second = 0;; second++) {
+  for (;;) {
     found = {};
     sensorLink->findService(SENSOR_SERVICE, &found);
     if (found.serial != sensorService.serial) {
@@ -508,16 +522,11 @@ void look(void *, wait_result_t) {
       sensorService = found;
       restart();
       bzero(shown, sizeof shown);
-      second = 0;
     }
     if (!sensorService.service) { pauseThread(&sensorsAwake, 1000); continue; }
     for (Sensor &s : sensors) {
       if (s.kind < 0 && !detailed) continue;
-      // 刚启动时传感器还没有就绪，隔几秒再问，一分钟后放弃
-      if (s.stage == Stage::looking && second % 5 == 0) {
-        if (second < 60) { if (!ask(s, sensor_directory, SENSOR_FIND_REQUEST, payload, sensor_find_payload(payload, sizeof payload, s.type))) LOG("sensors: cannot ask for %s", s.type); }
-        else { s.stage = Stage::absent; LOG("sensors: no %s", s.type); logSensorSupply("a minute later"); }
-      }
+      if (s.stage == Stage::looking) search(s);
       if (s.stage == Stage::found && ask(s, s.id, SENSOR_ATTRIBUTES_REQUEST, nullptr, 0)) s.stage = Stage::ready;
       if (s.stage == Stage::ready) adjust(s);
     }
