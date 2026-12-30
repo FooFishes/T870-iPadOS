@@ -45,8 +45,6 @@ constexpr Kind microphone = {"Digital Mic", "Tab S7 Microphone", "input", fourcc
   speaker = {"Speaker", "Tab S7 Speaker", "output", fourcc("spkr"), 2, 48, 480, 0};
 // 系统读到的位置比现在晚 offset 帧。一段 480 帧，又可能晚到 AUDIO_FEED_SLACK，要在被读到之前写好
 static_assert(microphone.offset > 480 + AUDIO_FEED_SLACK, "读取的余量不够");
-constexpr uint32_t fillMilliseconds = 10;      // 没有收到声音时，隔多久清一次前面的位置
-static_assert(fillMilliseconds * AUDIO_RATE / 1000 * 2 < AUDIO_AHEAD, "清零的间隔太长");
 }  // namespace
 
 class Gts7lAudioDevice : public IOAudio2Device {
@@ -218,8 +216,7 @@ void Gts7lAudioDevice::fill() {
   if (feeding) {
     uint64_t next;
     const uint64_t now = audio_frames(&clock, mach_absolute_time());
-    audio_feed_idle(&position, samples(), now, client());
-    clock_interval_to_deadline(fillMilliseconds, kMillisecondScale, &next);
+    clock_interval_to_deadline(audio_feed_idle(&position, samples(), now, client()), kMillisecondScale, &next);
     thread_call_enter_delayed(filler, next);
     // 时好时坏时不逐次写，次数每翻一倍写一次
     if (audio_quality_check(&quality, &position, now) && !(quality.changes & (quality.changes - 1))) news = quality.poor ? "is POOR" : "is good again";

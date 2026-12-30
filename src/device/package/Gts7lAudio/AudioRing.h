@@ -34,7 +34,9 @@ void audio_ring_write(int16_t *ring, uint64_t frame, const int16_t *source, uint
 //
 // 定时器可能晚来，所以 cleared 要尽量走在前面，又不能盖住系统还没有读的声音：
 //   平时推到“系统已经读完的位置再加一圈”，读过的立刻变成静音，至少比现在早 AUDIO_AHEAD 帧。系统每次读 1024 帧（实测）时，
-//   定时器隔 125 毫秒来一次也读不到旧声音。每次读 2048 帧时读完的位置退得远，只能隔 80 毫秒；更多或者不知道读到哪里时是 70 毫秒
+//   定时器隔 125 毫秒来一次也读不到旧声音。每次读 2048 帧时读完的位置退得远，只能隔 80 毫秒；更多时是 70 毫秒
+//   系统写的位置不可信时（不动了、往回走、跑到时钟前面），按每次读 4096 帧留出还没有读的，其余都清掉，定时器可以隔 82 毫秒；
+//   已经知道它会晚 72 毫秒以上时，改按 2048 帧算，可以隔 118 毫秒，那时每次读得更多的系统会听到缺口。定时器也来得勤一倍。还是来不及时，把整圈变成静音
 //   断流超过 AUDIO_STALLED 以后，再和最近两次清零的最长间隔比较，余量不够时把后面要读的部分也变成静音，不管读过没有
 // 收到声音时从不多清，所以正常录音不会缺一块，也不会因此变慢
 //
@@ -48,6 +50,9 @@ void audio_ring_write(int16_t *ring, uint64_t frame, const int16_t *source, uint
 #define AUDIO_AHEAD 1920u           // 40 毫秒。不知道系统读到哪里时，提前这么多清零
 #define AUDIO_STALLED 1920u         // 40 毫秒没有收到声音就是断流，正常每 10 毫秒一段
 #define AUDIO_SLOW 4800u            // 100 毫秒。断流时至少要防住定时器晚这么久
+#define AUDIO_BLOCK 1024u           // 系统每次读多少（实测），还没有看出来时用
+#define AUDIO_BLIND 3936u           // 82 毫秒。不知道系统读到哪里时，它接下来要读的这么多帧都先清零
+#define AUDIO_BLIND_MOST 6096u      // 127 毫秒。知道定时器会晚时最多清这么多，再多就会清掉还没有读的声音
 struct audio_feed {
   uint64_t next;                    // 下一段接在哪一帧
   uint64_t cleared, arrived;        // 环里保留到哪一帧；上一段到达的时间
@@ -55,7 +60,7 @@ struct audio_feed {
   uint32_t jumps;                   // 重新对准的次数
   uint64_t placed, silent, late, surplus;   // 帧数：放进环里的、断流时补的静音、晚到而丢掉的、比时钟多出来而丢掉的
   // 系统读到哪里。client 是它自己写的位置，looked 是上一次来看的时间，block 是它每次读多少；read 之前的确实都读完了，0 表示不知道
-  uint64_t client, looked, block, read;
+  uint64_t client, looked, moved, block, read;      // moved：client 上一次往前走是什么时候
   bool plausible;                   // client 从启动以后变过，而且没有跑到时钟前面
   // 定时器来得有多晚：上一次的时间；最近 5 秒和再之前 5 秒里最长的间隔；从启动以来最长的
   uint64_t ticked, bucket, recent[2], slowest;
@@ -63,8 +68,9 @@ struct audio_feed {
 };
 // 引擎启动时调用，整圈清零
 void audio_feed_start(struct audio_feed *feed, int16_t *ring);
-// now 是现在走到的帧，client 是系统写在引擎状态里的 clientInput。由定时器不断调用，不管有没有收到声音
-void audio_feed_idle(struct audio_feed *feed, int16_t *ring, uint64_t now, uint64_t client);
+// now 是现在走到的帧，client 是系统写在引擎状态里的 clientInput。由定时器不断调用，不管有没有收到声音。
+// 返回多少毫秒以后要再调用一次
+uint32_t audio_feed_idle(struct audio_feed *feed, int16_t *ring, uint64_t now, uint64_t client);
 // 收到一段声音。source 的含义同 audio_ring_write
 void audio_feed_write(struct audio_feed *feed, int16_t *ring, uint64_t now, uint64_t client, const int16_t *source, uint32_t count);
 
