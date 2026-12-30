@@ -1,0 +1,319 @@
+// 用模拟的显示控制器、显示组件和插件运行真正的 Scanout.cpp。屏幕正在读的内存不能让 GPU 写，组件没有收下的画面不能显示。
+// 时间只在驱动等待和测试推进时前进。编译方法见 run.sh
+#include <cstdlib>
+#include <map>
+#include "KernelFake.h"
+// 电脑上没有这条屏障指令，去掉
+#define __asm__ if (0) asm
+#include "../Scanout.cpp"
+#undef __asm__
+
+namespace {
+unsigned checks, failures;
+void check(bool ok, const char *what) { checks++; if (!ok && failures++ < 20) printf("失败：%s\n", what); }
+
+constexpr uint64_t us = 1000, ms = 1000000, period = 8333333, base = 0x9c000000, frameLength = 6400 * 2560, block[2] = {base, base + frameLength};
+constexpr uint64_t window[4] = {0x40000000, 0x42000000, 0x44000000, 0x46000000};
+constexpr uint32_t panelLines = 2594;
+uint32_t registers[controllerBytes / 4], bootMode;
+uint32_t &reg(uint32_t offset) { return registers[offset / 4]; }
+
+// 模拟的面板和控制器：每次刷新时，如果提交过，就换到寄存器里的地址
+struct Panel {
+  uint64_t now, spun, scanning, writing, refreshes, overwritten;
+  std::map<uint64_t, uint64_t> content;          // 每块内存里是第几帧
+  uint64_t onScreen;                             // 屏幕上是第几帧
+  uint32_t changes;                              // 换过几次画面
+  bool frozen;
+
+  void place() {
+    if (frozen) return;
+    reg(panel + kPanelFrames) = static_cast<uint32_t>(now / period);
+    reg(panel + kPanelLines) = static_cast<uint32_t>(now % period * panelLines / period);
+  }
+  void refresh() {
+    refreshes++;
+    if (frozen || !(reg(path + kPathFlush) & flushBits)) return;
+    reg(path + kPathFlush) = 0;
+    scanning = reg(pipes[0].base + kPipeAddress);
+    onScreen = content[scanning];
+    changes++;
+  }
+  void advance(uint64_t ns) {
+    for (const uint64_t end = now + ns; now < end;) {
+      const uint64_t next = (now / period + 1) * period;
+      overwritten += writing && writing == scanning;
+      now = next < end ? next : end;
+      if (now == next) refresh();
+      overwritten += writing && writing == scanning;
+    }
+    place();
+  }
+} lcd;
+
+// 模拟的显示组件，只留下它交接画面的规则：每次交付序号加一；序号对不上时拒收；收下以后通知结果
+struct Component {
+  uint64_t sequence;
+  bool offered, refuse;
+  unsigned completed, failed;
+} component;
+int display;
+const NativeDpuBackendOps *ops;
+uint64_t newest;                                 // 最近画好的一帧
+
+void boot(uint32_t mode) {
+  lcd = {};
+  component = {};
+  memset(registers, 0, sizeof registers);
+  active = direct = wanted = urgent = false;
+  screen = {};
+  turn = {};
+  rhythm = {};
+  flushBits = 0;
+  memset(addresses, 0, sizeof addresses);
+  flips = waits = waitTicks = longestWait = stuck = outdated = 0;
+  ops = nullptr;
+  newest = 0;
+  reg(pipes[0].base + kPipeSize) = 1600 | 2560 << 16;
+  reg(pipes[0].base + kPipeAddress) = base;
+  reg(pathBase) = 1;
+  reg(panel) = 1;
+  reg(panel + kPanelLine) = 1000 << 16;
+  reg(panel + kPanelFrame) = 1000 * panelLines;
+  lcd.scanning = base;
+  bootMode = mode;
+  gts7l_scanout_start(base, 6400, 2560);
+  check(active && (mode < 3 || (direct && ops)), "启动");
+}
+
+// 组件交出一帧，由插件复制。返回组件有没有收到结果
+bool copyFrame(uint64_t number, uint64_t copyNs, bool ok = true) {
+  component.sequence++;
+  component.offered = true;
+  const NGPWait wait = {16};
+  NGPSwap swap = {};
+  if (native_gop_handoff_call(NGP_METHOD_WAIT_SWAP, nullptr, &wait, sizeof wait, &swap, sizeof swap)) return false;
+  const uint64_t to = block[swap.sequence & 1];
+  lcd.writing = to;
+  lcd.advance(copyNs);
+  lcd.writing = 0;
+  if (ok) lcd.content[to] = number;
+  const NGPComplete done = {swap.sequence, ok ? 0u : 0xe00002bcu, 0};
+  const IOReturn status = native_gop_handoff_call(NGP_METHOD_COMPLETE_SWAP, nullptr, &done, sizeof done, nullptr, 0);
+  if (ok && !status) newest = number;
+  return !status;
+}
+// CPU 画在第一块，画完换过去
+void drawFrame(uint64_t number) {
+  lcd.content[block[0]] = newest = number;
+  if (lcd.scanning == block[0]) lcd.onScreen = number;
+  gts7l_scanout_show_first();
+}
+void present(uint64_t at) {
+  native_dpu::LayerDesc layer = {};
+  layer.active = true;
+  layer.format = native_dpu::kFmtBgra8;
+  layer.stride = 6400;
+  layer.iova = static_cast<uint32_t>(at);
+  check(ops->present(nullptr, &layer, 1, false, nullptr), "不能让组件自己写寄存器");
+}
+bool latched() { uint64_t hint = 0; return ops->pollLatched(nullptr, &hint); }
+// 等到所有提交都生效。组件每 0.5 毫秒看一次
+unsigned settleAll() {
+  unsigned polls = 0;
+  for (; !latched() && polls < 200; polls++) lcd.advance(500 * us);
+  return polls;
+}
+
+// 稳定的 120 帧，插件每帧复制 3 毫秒
+void steady() {
+  boot(2);
+  constexpr unsigned frames = 2000;
+  const uint64_t before = lcd.refreshes;
+  for (unsigned i = 1; i <= frames; i++) check(copyFrame(i, 3 * ms), "每帧都交到插件手里");
+  const uint64_t used = lcd.refreshes - before;
+  lcd.advance(2 * period);
+  check(!lcd.overwritten && lcd.onScreen == frames, "不写屏幕上的那块，最后一帧显示出来");
+  const double waited = waits ? static_cast<double>(waitTicks) / waits / us : 0, spun = static_cast<double>(lcd.spun) / frames / us;
+  printf("120 帧复制：%u 帧用了 %llu 次刷新，每帧等待 %.0f 微秒，其中空转 %.0f 微秒\n", frames, static_cast<unsigned long long>(used), waited, spun);
+  check(used <= frames + 2, "每次刷新都有新的一帧");
+  check(spun < 1, "等待时不空转");
+}
+
+// 复核里的情况：第 1 帧失败，CPU 画在第一块，序号 2 又让插件写第一块。从直接显示换回复制时也一样
+void parity() {
+  for (unsigned skipped = 0; skipped < 4; skipped++) {
+    boot(2);
+    component.sequence = skipped;
+    check(copyFrame(1, 3 * ms, false), "第 1 帧交到插件手里");
+    drawFrame(1);
+    lcd.advance(2 * period);
+    check(copyFrame(2, 3 * ms) && !lcd.overwritten, "失败以后不写屏幕上的那块");
+    lcd.advance(2 * period);
+    check(lcd.onScreen == 2, "失败以后的一帧显示出来");
+    boot(3);
+    component.sequence = skipped;
+    lcd.content[window[0]] = 5;
+    present(window[0]);
+    check(settleAll() < 20 && lcd.onScreen == 5, "直接显示");
+    present(base);
+    if (skipped & 2) settleAll();
+    check(copyFrame(6, 3 * ms) && !lcd.overwritten, "从直接显示换回来时不写屏幕上的那块");
+    settleAll();
+    check(lcd.onScreen == 6, "换回来以后显示新画面");
+  }
+}
+
+// 复核里的情况：组件拒收完成通知
+void refusals() {
+  boot(2);
+  for (unsigned i = 1; i <= 3; i++) copyFrame(i, 3 * ms);
+  lcd.advance(2 * period);
+  const uint32_t before = lcd.changes;
+  component.refuse = true;
+  check(!copyFrame(4, 3 * ms), "组件拒收");
+  component.refuse = false;
+  lcd.advance(3 * period);
+  check(lcd.changes == before && lcd.onScreen == 3, "组件没有收下的画面不显示");
+  check(copyFrame(5, 3 * ms), "之后照常");
+  lcd.advance(2 * period);
+  check(lcd.onScreen == 5 && !lcd.overwritten, "之后照常显示");
+}
+
+// 复核里的情况：连续换几次，前面的都还没有生效
+void replaced() {
+  boot(3);
+  for (unsigned i = 0; i < 4; i++) lcd.content[window[i]] = 10 + i;
+  present(window[0]);
+  settleAll();
+  lcd.advance(ms);
+  for (unsigned i = 1; i < 4; i++) present(window[i]);
+  check(gts7l_scanout_reading(window[0]), "屏幕还在读原来的画面");
+  check(gts7l_scanout_reading(window[1]), "第一次提交随时可能生效，不能忘记");
+  check(gts7l_scanout_reading(window[3]), "最新的画面在等着显示");
+  check(!latched(), "没有显示出来之前不能说已经生效");
+  settleAll();
+  check(lcd.onScreen == 13 && gts7l_scanout_reading(window[3]), "最后显示最新的画面");
+  check(!gts7l_scanout_reading(window[0]) && !gts7l_scanout_reading(window[1]) && !gts7l_scanout_reading(window[2]), "旧的画面都不再使用");
+}
+
+// 面板停住：不能把屏幕上的内存交给插件；继续以后恢复正常
+void frozen() {
+  boot(2);
+  for (unsigned i = 1; i <= 4; i++) copyFrame(i, 3 * ms);
+  lcd.frozen = true;
+  const uint64_t began = lcd.now;
+  check(!copyFrame(5, 3 * ms) && component.failed == 1 && !component.offered, "一直没有生效时交还组件");
+  check(lcd.now - began < 70 * ms && stuck == 1, "等待有上限");
+  drawFrame(5);
+  lcd.frozen = false;
+  for (unsigned i = 0; i < 4; i++) { lcd.advance(period); gts7l_scanout_reading(base); }
+  check(lcd.onScreen == 5, "继续以后显示最新的画面");
+  for (unsigned i = 6; i <= 9; i++) check(copyFrame(i, 3 * ms), "继续以后照常");
+  lcd.advance(2 * period);
+  check(lcd.onScreen == 9 && !lcd.overwritten, "继续以后照常显示");
+}
+
+// 随机混合：复制成功、失败、被拒收，CPU 画，直接显示
+void mixed() {
+  boot(3);
+  srand(7);
+  bool boots = true;                               // 组件现在用引导程序的内存
+  for (uint64_t number = 1; number <= 6000; number++) {
+    const int what = rand() % 16;
+    if (what < 3) {
+      const uint64_t at = window[rand() % 4];
+      if (gts7l_scanout_reading(at)) continue;     // 组件只用空闲的窗口
+      lcd.content[at] = newest = number;
+      present(at);
+      boots = false;
+    } else {
+      if (!boots) { drawFrame(newest); boots = true; }
+      if (what < 5) drawFrame(number);
+      else if (what == 5) copyFrame(number, 3 * ms, false);
+      else if (what == 6) { component.refuse = true; copyFrame(number, 3 * ms); component.refuse = false; }
+      else copyFrame(number, (1 + rand() % 12) * ms);
+    }
+    lcd.advance(rand() % 9000 * us);
+    if (rand() % 8) continue;
+    check(settleAll() < 60, "提交总会生效");
+    check(lcd.onScreen == newest, "停下来以后屏幕上是最新的一帧");
+  }
+  check(!lcd.overwritten, "混合使用时也不写屏幕正在读的那块");
+}
+}  // namespace
+
+// ---- 内核 ----
+uint64_t IOMemoryMap::getVirtualAddress() { return reinterpret_cast<uint64_t>(registers); }
+IODeviceMemory *IODeviceMemory::withRange(uint64_t, uint64_t) { static IODeviceMemory memory; return &memory; }
+IOMemoryMap *IODeviceMemory::map(IOOptionBits) { static IOMemoryMap map; return &map; }
+OSDictionary *IOService::nameMatching(const char *) { static OSDictionary matching; return &matching; }
+IOService *IOService::waitForMatchingService(OSDictionary *, uint64_t) { static IOService node; return &node; }
+OSObject *IOService::getProperty(const char *) { static OSData data; return &data; }
+IOLock *IOLockAlloc() { static IOLock one; one = {}; return &one; }
+void IOLockLock(IOLock *l) { check(!l->held, "不能重复加锁"); l->held = true; }
+void IOLockUnlock(IOLock *l) { check(l->held, "只放开持有的锁"); l->held = false; }
+// 没有人叫醒，全靠自己醒来，而且系统把定时器推迟到允许的上限：这是最坏的情况
+int IOLockSleepDeadline(IOLock *l, void *, uint64_t deadline, int) {
+  IOLockUnlock(l);
+  const uint64_t left = deadline > lcd.now ? deadline - lcd.now : 0, late = left / 8 < ms ? left / 8 : ms;
+  lcd.advance(left + late + 20 * us);
+  IOLockLock(l);
+  return THREAD_TIMED_OUT;
+}
+void IOLockWakeup(IOLock *, void *, bool) {}
+void IOLog(const char *, ...) {}
+void IODelay(unsigned n) { lcd.spun += n * us; lcd.advance(n * us); }
+void IOSleep(unsigned n) { lcd.advance(n * ms); }
+uint64_t mach_absolute_time() { lcd.advance(100); return lcd.now; }
+void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
+void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *t) { *t = lcd.now + static_cast<uint64_t>(n) * scale; }
+void clock_delay_until(uint64_t) {}
+void assert_wait(void *, int) {}
+void clear_wait(thread_t, int) {}
+void thread_block(thread_continue_t) {}
+void thread_wakeup(void *) {}
+thread_t current_thread() { return nullptr; }
+kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *) { return KERN_SUCCESS; }
+void thread_deallocate(thread_t) {}
+bool PE_parse_boot_argn(const char *, void *value, int) { memcpy(value, &bootMode, sizeof bootMode); return true; }
+
+// ---- 驱动的其他部分和显示组件 ----
+extern "C" {
+volatile uint32_t native_legacy_direct[14];
+void native_legacy_direct_snapshot(void) {}
+void gts7l_color_start(volatile uint32_t *, uint32_t) {}
+void gts7l_display_frame_shown(void) {}
+bool gts7l_display_memory_start(uint64_t, uint64_t) { return true; }
+void gts7l_display_memory_report(void) {}
+int native_dpu_register_backend(const NativeDpuBackendOps *given) { ops = given; return 0; }
+void native_legacy_gpu_complete(void *, int status) { if (status) component.failed++; else component.completed++; }
+IOMemoryDescriptor *component_gop_handoff_memory(void) { return nullptr; }
+IOReturn component_gop_handoff_call(uint32_t method, task_t, const void *in, size_t, void *out, size_t) {
+  if (method == NGP_METHOD_WAIT_SWAP) {
+    if (!component.offered) return kIOReturnTimeout;
+    const NGPSwap swap = {component.sequence, 0, 0, 6400, 1600, 2560, NGP_BGRX8888, 1};
+    memcpy(out, &swap, sizeof swap);
+    return kIOReturnSuccess;
+  }
+  NGPComplete done;
+  memcpy(&done, in, sizeof done);
+  const bool accepted = component.offered && done.sequence == component.sequence && !component.refuse;
+  component.offered = false;
+  if (!accepted) return kIOReturnBadArgument;
+  gts7l_gpu_copy_complete(&display, static_cast<int>(done.status));
+  return kIOReturnSuccess;
+}
+}
+
+int main() {
+  steady();
+  parity();
+  refusals();
+  replaced();
+  frozen();
+  mixed();
+  printf("%u 项检查，%u 项失败\n", checks, failures);
+  return failures != 0;
+}

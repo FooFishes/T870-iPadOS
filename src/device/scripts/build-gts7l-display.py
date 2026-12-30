@@ -263,8 +263,9 @@ def main():
     def compile_object(source):
         target = OUT / f'{source.stem}.o'
         command, directory = platform.compile_command(source, target)
-        # 把画面交给插件的两个函数由 Scanout.cpp 包一层，组件里的改名
+        # 把画面交给插件的两个函数由 Scanout.cpp 包一层，组件里的改名。GPU 复制的结果也先经过那里：组件收下以后才换画面
         renamed = [f'-Dnative_gop_handoff_{name}=component_gop_handoff_{name}' for name in ('call', 'memory')] if source == presenter else []
+        renamed += ['-Dnative_legacy_gpu_complete=gts7l_gpu_copy_complete'] if source == presenter else []
         subprocess.run([*command, *renamed, '-mgeneral-regs-only', '-Wno-unused-parameter', '-DNATIVE_LEGACY_CANCEL_SWAPS=1', '-I', str(OUT),
                         '-I', str(original.parent), '-I', str(UNIXNU / 'kits/ArmSmmu4K')], cwd=directory, check=True)
         check_object(target.read_bytes(), target.name)
