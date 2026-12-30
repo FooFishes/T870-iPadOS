@@ -8,7 +8,9 @@ bash src/remote/pad.sh shell id       # 之后的参数与 adb 相同，push 和
 PAD_SSH=t870-mac bash src/remote/pad.sh where    # 接在 MacBook 上时
 ```
 
-`record.py` 取回内核重启前写进闪存的最后日志，`shots.py` 取回平板按 `gts7l-script` 自己截的图，存成 PNG，用法见文件开头。
+`record.py` 取回内核重启前写进闪存的最后日志，用法见文件开头。
+
+`shots.py` 取回平板按 `gts7l-script` 自己截的图，存成 PNG，用法见文件开头。有一个文件读不全时，其余的照样取回，最后报告缺少的并返回非 0。测试：在 WSL 里运行 `python3 src/remote/tests/shots_test.py`。
 
 接在远程电脑上时，脚本经 Tailscale 建立一条临时 SSH 隧道，使用那台电脑的 adb。端口只监听两边的 `127.0.0.1`，命令结束就关闭。两边的 adb 协议版本要一致，否则会互相重启服务。
 

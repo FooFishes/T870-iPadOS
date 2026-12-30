@@ -3,11 +3,12 @@
 系统写的崩溃报告（*.ips）也一起取回，最多最新的 40 份。平板要在 TWRP 里，只读 ipados-data。
 
   shots.py extract 镜像 输出目录   从日志已经取回、拼成的稀疏镜像里读出截图。不在取回范围内的，输出一行：名称 大小 起始块 块数 [起始块 块数…]
-  shots.py fetch 清单 输出目录      按上面的输出从平板读出其余的，核对校验值，再转成 PNG
+  shots.py fetch 清单 输出目录      按上面的输出从平板读出其余的，核对每一次读取和校验值，再转成 PNG。有读不出的文件时返回非 0
 """
 import hashlib
 import os
 import pathlib
+import re
 import struct
 import subprocess
 import sys
@@ -41,11 +42,21 @@ def extract(image, folder):
         for _, value in volume.records(info['private'], apfs.EXTENT):
             length, block = struct.unpack_from('<QQ', value)
             extents += [block, (length & (1 << 56) - 1) // BLOCK]
-        # 没有取回的部分在稀疏镜像里全是 0
-        if all(any(volume.read(block + i)) for block, count in zip(extents[::2], extents[1::2]) for i in (0, count - 2 if count > 2 else 0)):
+        if complete(volume, info['size'], extents):
             save(folder, name, volume.content(info))
         else:
             print(name.replace(' ', '_'), info['size'], *extents)
+
+
+def complete(volume, size, extents):
+    """文件的每一块都已经取回。没有取回的部分在稀疏镜像里全是 0，所以真的全为 0 的块也当作没有，再从平板读一次。
+    起始块是 0 的一段是文件自己的空洞，不用取；最后一块之后预留的空间也不看。"""
+    left = -(-size // BLOCK)
+    for block, count in zip(extents[::2], extents[1::2]):
+        if block and not all(any(volume.read(block + i)) for i in range(min(count, left))):
+            return False
+        left -= min(count, left)
+    return left == 0
 
 
 def save(folder, name, data):
@@ -82,28 +93,64 @@ def pad(*arguments, **options):
                           env={**os.environ, 'MSYS_NO_PATHCONV': '1'}, **options)
 
 
+def request(files):
+    """让平板把这些文件依次压缩成 /tmp/shots.gz。返回它的 SHA-256，和没有读全的文件的序号。
+    dd 读到末尾或读错时，管道和 gzip 都看不出来，所以每一次都检查它的结果和它报告的块数；总长度由 fetch 再核对。"""
+    reads = '\n'.join(f'r {n} {block} {count}' for n, (_, _, e) in enumerate(files) for block, count in zip(e[::2], e[1::2]))
+    script = f'''cd /tmp && rm -f shots.gz shots.bad || exit
+r() {{
+  if [ $2 = 0 ]; then dd if=/dev/zero bs={BLOCK} count=$3 2> shots.err; else dd if={DEVICE} bs={BLOCK} skip=$2 count=$3 2> shots.err; fi || echo $1 >> shots.bad
+  n=$(sed -n 's/ records in.*//p' shots.err); [ "${{n:-$3+0}}" = $3+0 ] || echo $1 >> shots.bad
+}}
+{{
+{reads}
+}} | gzip -1 > shots.gz || echo all >> shots.bad
+if [ -s shots.bad ]; then echo "bad" $(sort -u shots.bad); else sha256sum shots.gz; fi
+rm -f shots.bad shots.err
+'''
+    answer = pad('shell', input=script.encode()).stdout.decode(errors='replace').replace('\r', '')
+    if bad := re.search(r'^bad (.*)$', answer, re.M):
+        if 'all' in bad[1].split():
+            sys.exit('平板的内存盘放不下这些文件')
+        return None, set(map(int, bad[1].split()))
+    good = re.search(r'^([0-9a-f]{64})\s', answer, re.M)
+    return good and good[1], set()
+
+
 def fetch(listing, folder):
     folder = pathlib.Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     files = [(p[0], int(p[1]), list(map(int, p[2:]))) for p in (line.split() for line in open(listing, encoding='utf-8')) if len(p) > 3 and (p[0].startswith(WANTED) or p[0].endswith('.ips'))]
     if not files:
         sys.exit('清单里没有截图')
-    reads = '; '.join(f'dd if={DEVICE} bs={BLOCK} skip={block} count={count} 2>/dev/null' for _, _, e in files for block, count in zip(e[::2], e[1::2]))
-    script = f'cd /tmp && {{ {reads}; }} | gzip -1 > shots.gz && sha256sum shots.gz\n'
-    wanted = pad('shell', input=script.encode()).stdout.decode(errors='replace').split()
-    local = folder / 'shots.gz'
-    for _ in range(4):
-        pad('pull', '/tmp/shots.gz', str(local).replace('\\', '/'))
-        if wanted and local.exists() and hashlib.sha256(local.read_bytes()).hexdigest() == wanted[0]:
+    missing = [name for name, size, extents in files if sum(extents[1::2]) * BLOCK < size]
+    files = [f for f in files if f[0] not in missing]
+    wanted = None
+    while files:
+        wanted, bad = request(files)
+        if not bad:
             break
-    else:
-        sys.exit('截图没有取完整')
-    pad('shell', input=b'rm -f /tmp/shots.gz\n')
-    data, at = zlib.decompress(local.read_bytes(), 31), 0
-    local.unlink()
-    for name, size, extents in files:
-        body, at = data[at:at + size], at + sum(extents[1::2]) * BLOCK
-        save(folder, name, body)
+        # 有一个读不全，后面的内容就都错位了：去掉它，其余的重新读
+        missing += [files[i][0] for i in sorted(bad)]
+        files = [f for i, f in enumerate(files) if i not in bad]
+    if files:
+        local = folder / 'shots.gz'
+        for _ in range(4):
+            pad('pull', '/tmp/shots.gz', str(local).replace('\\', '/'))
+            if wanted and local.exists() and hashlib.sha256(local.read_bytes()).hexdigest() == wanted:
+                break
+        else:
+            sys.exit('截图没有取完整')
+        pad('shell', input=b'rm -f /tmp/shots.gz\n')
+        data, at = zlib.decompress(local.read_bytes(), 31), 0
+        local.unlink()
+        if len(data) != sum(sum(e[1::2]) for _, _, e in files) * BLOCK:
+            sys.exit('取回的长度与清单不符，没有保存')
+        for name, size, extents in files:
+            body, at = data[at:at + size], at + sum(extents[1::2]) * BLOCK
+            save(folder, name, body)
+    if missing:
+        sys.exit(f'平板读不出 {len(missing)} 个文件：{" ".join(missing)}')
 
 
 if __name__ == '__main__':
