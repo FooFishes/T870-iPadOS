@@ -91,10 +91,35 @@ list() {
   crates | awk '{ printf "  %8d  %s %s\n", $3, $1, $2; n++; s += $3 } END { printf "  共 %d 个，%.1f MB，另有几 MB 索引\n", n, s / 1e6 }'
 }
 
+# 本项目对翻译层的修改（patches/metal2vulkan-*）。上游脚本用 AdrenoMetal 的提交号标识桥接库，所以在这份副本里
+# 提交一次；作者和时间固定，内容相同时提交号也相同
+bridge_patches() {
+  local metal=$TREE/drivers/AdrenoMetal script=$TREE/scripts/build-adreno-metal-bridge.py last="'0096-consumer-worker-start.patch'," patch
+  for patch in "$HERE"/patches/metal2vulkan-*.patch; do
+    cp "$patch" "$metal/bridge/patches/"
+    [ "$(grep -cF "$last" "$script")" = 1 ] || { echo "build-adreno-metal-bridge.py 的补丁列表变了"; exit 1; }
+    sed -i "s/^\( *\)$last/&\n\1'${patch##*/}',/" "$script"
+    last="'${patch##*/}',"
+  done
+  git -C "$metal" add -A
+  GIT_AUTHOR_DATE='2026-01-01T00:00:00Z' GIT_COMMITTER_DATE='2026-01-01T00:00:00Z' \
+    git -C "$metal" -c user.name=T870 -c user.email=t870@localhost commit -q -m 'T870 changes'
+  # 翻译层的源码回到固定的提交，由上游脚本重新打上全部补丁
+  [ ! -f "$M2V/Cargo.toml" ] || { git -C "$M2V" reset -q --hard; git -C "$M2V" clean -fdq; }
+}
+
+# 本项目对插件外层的修改（patches/adreno-metal-*）。不提交，提交号不变，改它们就不用重新编译桥接库
+frontend_patches() {
+  local metal=$TREE/drivers/AdrenoMetal patch
+  git -C "$metal" reset -q --hard
+  for patch in "$HERE"/patches/adreno-metal-*.patch; do git -C "$metal" apply "$patch"; done
+  git -C "$metal" diff --quiet HEAD -- bridge shaders || { echo "patches/adreno-metal-* 不能修改 bridge 和 shaders" >&2; exit 1; }
+}
+
 # 整理一份只含编译插件所需内容的 UniXNU。AdrenoMetal 要带 git 记录，上游脚本用它的提交号标识桥接库
 stage() {
   local stamp sub shared=(drivers/GopFramebuffer/NativeGOPWire.h drivers/GopFramebuffer/NativeHalfCodes.h)   # 插件引用的显示驱动头文件
-  stamp=$(printf "%s\n" "${shared[@]}"; git -C "$CORE" rev-parse HEAD; for sub in drivers/AdrenoMetal drivers/Adreno740 kits/AdrenoPM4; do git -C "$CORE/$sub" rev-parse HEAD; done)
+  stamp=$(printf "%s\n" "${shared[@]}"; cat "$HERE"/patches/metal2vulkan-*.patch | sha256sum; git -C "$CORE" rev-parse HEAD; for sub in drivers/AdrenoMetal drivers/Adreno740 kits/AdrenoPM4; do git -C "$CORE/$sub" rev-parse HEAD; done)
   [ "$stamp" != "$(cat "$TREE/stamp" 2> /dev/null)" ] || return 0
   for sub in drivers/AdrenoMetal drivers/Adreno740 kits/AdrenoPM4; do
     [ -z "$(git -C "$CORE/$sub" status --porcelain)" ] || { echo "$CORE/$sub 有未提交的修改"; exit 1; }
@@ -107,6 +132,7 @@ stage() {
   git -C "$CORE/drivers/Adreno740" archive HEAD | tar -xf - -C "$TREE/drivers/Adreno740"
   git -C "$CORE/kits/AdrenoPM4" archive HEAD | tar -xf - -C "$TREE/kits/AdrenoPM4"
   git clone -q --no-hardlinks "$CORE/drivers/AdrenoMetal" "$TREE/drivers/AdrenoMetal"
+  bridge_patches
   echo "$stamp" > "$TREE/stamp"
 }
 
@@ -202,6 +228,7 @@ bridge() {
 input() {
   local send=$METAL/send names=() where name
   [ -f "$BRIDGE/ios/libadreno_metal_bridge.a.json" ] || { echo "先运行 bridge" >&2; exit 1; }
+  frontend_patches
   rm -rf "${METAL:?}/send"; mkdir -p "$send/send/air"
   cp "$BRIDGE"/ios/libadreno_metal_bridge.a{,.json} "$send/send/"
   # MacBook 上没有 llvm-as：送去已经汇编好的结果，按 .ll 的名字存放
