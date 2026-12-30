@@ -100,6 +100,9 @@ kernel_args = ["serial=3", "window-auto=0", "debug=0x10014e", "ramoops=0x9fa4000
 # 第六项是 bluetoothd 里运行 BlueTool 的函数，改为直接返回成功。BlueTool 给 Apple 用的博通芯片写固件，在本机认不出芯片，
 # 等到超时；本机的芯片由 package/Gts7lBluetooth 启动。第七项使它用普通的套接字读写数据，不走 Skywalk 通道。
 # 第八项把芯片标为不支持多个广播实例（那是博通专用的命令），系统改用自带的单实例模式，只发标准命令
+# 第九项是 QuartzCore 的 MetalContext::get_surface。画面横过来而帧缓冲又没有压缩时，它让 GPU 把整张画布转 90 度写入内存
+# （纹理的 rotation 设为 3），自己再反着转一次。这是 Apple GPU 的功能，我们的 Metal 插件拒绝这种纹理，横屏时画面就停住不动。
+# 改为总是不转，与竖屏走同一条路，画出来的内容相同
 text_fixups = [
   "dyld_shared_cache_arm64.15,421e8bc,28ad1bb0008544f9,c0035fd6008544f9",
   "dyld_shared_cache_arm64.13,1b05bec,44008052,24008052",
@@ -109,6 +112,7 @@ text_fixups = [
   "bluetoothd,2ef860,ff8304d1e9230c6d,000080d2c0035fd6",
   "bluetoothd,ddd20,a005003408098052,1f2003d508098052",
   "bluetoothd,2d4720,2800805268820239,0800805268820239",
+  "dyld_shared_cache_arm64.03,271ad44,f3179f1a04000014,1300805204000014",
 ]
 
 [payload.adt]
