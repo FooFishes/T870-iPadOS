@@ -26,10 +26,12 @@
 extern "C" const uint8_t gts7l_dsp_slpi_start[], gts7l_dsp_slpi_end[], gts7l_dsp_adsp_start[], gts7l_dsp_adsp_end[];
 
 namespace {
-// 设备树里保留内存的节点名和它的 reg 不一致，以 reg 为准
+// 设备树里保留内存的节点名和它的 reg 不一致，以 reg 为准。进程的名字和编号见 Linux 的 qcom_pd_mapper.c
 const dsp::Facts facts[2] = {
-  {"adsp", 1, 2, 3, 0x8a700000, 0x2c00000, 423, 606, 5, false, gts7l_dsp_adsp_start, gts7l_dsp_adsp_end},
-  {"slpi", 12, 3, 4, 0x89200000, 0x1500000, 424, 608, 9, true, gts7l_dsp_slpi_start, gts7l_dsp_slpi_end},
+  {"adsp", 1, 2, 3, 0x8a700000, 0x2c00000, 423, 606, 5, false, gts7l_dsp_adsp_start, gts7l_dsp_adsp_end,
+   {{"msm/adsp/audio_pd", "avs/audio", 74}, {"msm/adsp/root_pd", nullptr, 74}}, true},
+  {"slpi", 12, 3, 4, 0x89200000, 0x1500000, 424, 608, 9, true, gts7l_dsp_slpi_start, gts7l_dsp_slpi_end,
+   {{"msm/slpi/sensor_pd", nullptr, 90}, {"msm/slpi/root_pd", nullptr, 90}}, false},
 };
 enum class Progress { none, busy, up, failed };
 dsp::Link links[2];
@@ -103,6 +105,14 @@ bool dsp_start(Processor which) {
   }
   const bool up = progress[index] == Progress::up;
   IOLockUnlock(startLock);
+  return up;
+}
+bool dsp_wait_process(Processor which, unsigned milliseconds) {
+  const auto index = static_cast<unsigned>(which);
+  if (index > 1 || !dsp_start(which)) return false;
+  const unsigned waited = links[index].waitProcess(milliseconds);
+  const bool up = __atomic_load_n(&links[index].processState, __ATOMIC_ACQUIRE) == PROCESS_UP;
+  LOG("%s: %s is %s after %u ms", facts[index].name, facts[index].processes[0].name, process_state_name(links[index].processState), waited);
   return up;
 }
 DspChannel *dsp_open(Processor which, const char *name, DspReceive receive, void *context) {

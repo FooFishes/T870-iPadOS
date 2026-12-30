@@ -29,6 +29,7 @@ struct qrtr {
   struct qrtr_service services[QRTR_SERVICES];
 };
 void qrtr_hello(struct qrtr *q);
+void qrtr_announce(struct qrtr *q, uint32_t service, uint32_t instance, uint32_t port);   // 告诉对方我们提供一项服务
 void qrtr_handle(struct qrtr *q, const uint8_t *message, size_t bytes);
 const struct qrtr_service *qrtr_find(const struct qrtr *q, uint32_t service);
 int qrtr_send(struct qrtr *q, uint32_t node, uint32_t port, uint32_t fromPort, const uint8_t *data, size_t bytes);

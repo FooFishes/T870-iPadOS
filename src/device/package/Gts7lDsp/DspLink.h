@@ -29,6 +29,7 @@ struct Link {
   DspChannel channels[GLINK_CHANNELS];
   struct Message { Message *next; int channel; uint32_t size; } *first, *last;
   uint32_t pending;                   // 中断里收到的信号
+  uint32_t interrupts;                // 收到的中断数，供日志使用
   int linkAwake, queueAwake;
 
   struct qrtr network;
@@ -45,14 +46,21 @@ struct Link {
   bool openGlink();
   DspChannel *open(const char *name, const struct glink_need *need, unsigned groups, DspReceive receive, void *context);
   bool openNetwork();
+  uint32_t processState;              // 它里面主要进程的状态，见 ProcessState.h
+  unsigned waitProcess(unsigned milliseconds);   // 等到那个进程就绪或者时间到，返回等了多久
   // 在消息网络里使用一个端口。receive 在驱动的线程里运行，不能等待
   bool listen(uint32_t port, void (*receive)(void *context, const struct qrtr_packet *packet), void *context);
   bool findService(uint32_t service, struct qrtr_service *found);
   bool sendTo(const struct qrtr_service &service, uint32_t port, const uint8_t *data, size_t bytes);
 
   void interrupted(unsigned signal);
+  void logMessage(const char *what, int channel, const uint8_t *data, size_t size);
 private:
   void checkState();
+  void logTraffic();
+  static void runWatch(void *self, wait_result_t);
+  static void processMessage(void *self, const struct qrtr_packet *packet);
+  static void locate(void *self, const struct qrtr_packet *packet);
   static void runLink(void *self, wait_result_t);
   static void runQueue(void *self, wait_result_t);
 };

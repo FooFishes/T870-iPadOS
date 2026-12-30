@@ -58,6 +58,7 @@ static void append(struct glink *g, const uint8_t *header, uint32_t headerSize, 
   dsp_barrier();
   *g->out.head = at;
   dsp_barrier();
+  g->commandsOut++;
   g->events.kick(g->events.context);
 }
 
@@ -203,6 +204,7 @@ static void intentDone(struct glink *g, uint32_t id, uint32_t intent, int reuse)
   for (uint32_t i = 0; i < c->theirsCount; i++) {
     if (c->theirs[i].id != intent || !(c->theirs[i].size >> 31)) continue;
     if (reuse) c->theirs[i].size &= 0x7fffffff; else c->theirs[i] = c->theirs[--c->theirsCount];
+    c->returned++;
     return;
   }
 }
@@ -306,6 +308,7 @@ unsigned glink_poll(struct glink *g) {
     const uint32_t bytes = step(g, available);
     if (!bytes || g->broken) break;
     consume(g, bytes);
+    g->commandsIn++;
     count++;
   }
   if (g->askedToTell) { g->askedToTell = 0; g->events.kick(g->events.context); }   /* 对方在等空位 */

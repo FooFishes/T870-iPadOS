@@ -14,6 +14,10 @@ bool dsp_start(Processor);
 // data 只在调用期间有效
 typedef void (*DspReceive)(void *context, const void *data, size_t size);
 
+// 处理器里提供服务的进程（ADSP 的音频进程、SLPI 的传感器进程）比处理器本身晚就绪，在那以前发给它的消息会被丢掉或者拒绝。
+// 等到它就绪或者时间到，返回它是否就绪。要先用 dsp_start 启动
+bool dsp_wait_process(Processor, unsigned milliseconds);
+
 struct DspChannel;
 
 // 按名称打开一条 GLINK 通道，例如 "apr_audio_svc"、"IPCRTR"。对方也打开之后才返回，最多等 5 秒，失败返回 nullptr。

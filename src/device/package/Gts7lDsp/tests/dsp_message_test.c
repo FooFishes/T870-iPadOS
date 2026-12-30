@@ -1,5 +1,6 @@
 // QRTR、QMI 和传感器消息。内容按各自的格式手工写出，逐字节核对
 #include "../DspWords.h"
+#include "../ProcessState.h"
 #include "../Qrtr.h"
 #include "../SensorMessages.h"
 #include "check.h"
@@ -32,6 +33,12 @@ static void network(void) {
   qrtr_handle(&q, m, control(m, QRTR_NEW_SERVER, 66, 1 | 180 << 8, 9, 5, 1));
   CHECK(q.count == 2 && s.appeared == 2 && qrtr_find(&q, 400)->port == 77 && !qrtr_find(&q, 401));
   CHECK(s.sent == 2 && dsp_get32(s.last + 4) == QRTR_RESUME && dsp_get32(s.last + 28) == qrtr_control_port && dsp_get32(s.last + 32) == QRTR_RESUME && dsp_get32(s.last + 36) == 1);
+  // 我们提供的服务
+  qrtr_announce(&q, 64, 1, 0x4020);
+  static const uint8_t announce[52] = {1, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff, 0, 0, 0, 0, 20, 0, 0, 0, 9, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff,
+    4, 0, 0, 0, 64, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0x20, 0x40};
+  CHECK(s.sent == 3 && s.bytes == 52 && !memcmp(s.last, announce, 52));
+  s.sent--;
   // 短的文件头，要求确认
   const uint8_t brief[24] = {3, 1, 1, 0, 5, 0, 0, 0, 9, 0, 77, 0, 1, 0, 0, 0x40, 'a', 'b', 'c', 'd', 'e'};
   qrtr_handle(&q, brief, sizeof brief);
@@ -67,6 +74,48 @@ static void qmi(void) {
   CHECK(qmi_read(bad, sizeof bad, &m) && qmi_result(&m) == 3);
   bad[8] = 200;
   CHECK(qmi_read(bad, sizeof bad, &m) && !qmi_field(&m, 0x10, &size) && qmi_result(&m) == -1);
+}
+
+static void processes(void) {
+  uint8_t out[LOCATOR_MESSAGE];
+  struct qmi_message m;
+  const uint8_t watch[] = {0, 5, 0, 0x20, 0, 10, 0, 1, 1, 0, 1, 2, 3, 0, 'a', '/', 'b'};
+  CHECK(process_watch(out, sizeof out, 5, "a/b") == sizeof watch && !memcmp(out, watch, sizeof watch));
+  CHECK(!process_watch(out, sizeof watch - 1, 5, "a/b") && !process_watch(out, sizeof out, 5, ""));
+  uint8_t state[] = {2, 5, 0, 0x20, 0, 14, 0, 2, 4, 0, 0, 0, 0, 0, 0x10, 4, 0, 0xff, 0xff, 0xff, 0x1f};
+  CHECK(qmi_read(state, sizeof state, &m) && process_state(&m) == PROCESS_UP && !strcmp(process_state_name(process_state(&m)), "up"));
+  state[10] = 1; state[12] = 1;
+  CHECK(qmi_read(state, sizeof state, &m) && process_state(&m) == PROCESS_UNKNOWN);          // 拒绝时没有状态
+  // 变化的通知和确认
+  const uint8_t changed[] = {4, 9, 0, 0x22, 0, 18, 0, 1, 4, 0, 0xff, 0xff, 0xff, 0x0f, 2, 3, 0, 'a', '/', 'b', 3, 2, 0, 0x34, 0x12};
+  const uint8_t acknowledge[] = {0, 6, 0, 0x23, 0, 11, 0, 1, 3, 0, 'a', '/', 'b', 2, 2, 0, 0x34, 0x12};
+  CHECK(qmi_read(changed, sizeof changed, &m) && process_state(&m) == PROCESS_DOWN);
+  CHECK(process_acknowledge(out, sizeof out, 6, &m) == sizeof acknowledge && !memcmp(out, acknowledge, sizeof acknowledge));
+  CHECK(!process_acknowledge(out, sizeof acknowledge - 1, 6, &m));
+  CHECK(qmi_read(state, sizeof state, &m) && !process_acknowledge(out, sizeof out, 6, &m));
+  // 查询服务由哪个进程提供
+  const struct process_domain domains[] = {{"m/a", "avs/audio", 74}, {"m/r", NULL, 74}};
+  const uint8_t ask[] = {0, 7, 0, 0x21, 0, 12, 0, 1, 9, 0, 'a', 'v', 's', '/', 'a', 'u', 'd', 'i', 'o'};
+  const uint8_t answer[] = {2, 7, 0, 0x21, 0, 34, 0, 2, 4, 0, 0, 0, 0, 0, 0x10, 2, 0, 1, 0, 0x11, 2, 0, 1, 0, 0x12, 14, 0, 1, 3, 'm', '/', 'a', 74, 0, 0, 0, 0, 0, 0, 0, 0};
+  CHECK(qmi_read(ask, sizeof ask, &m) && process_locate(out, sizeof out, &m, domains, 2) == sizeof answer && !memcmp(out, answer, sizeof answer));
+  for (size_t room = 0; room < sizeof answer; room++) { uint8_t *small = malloc(room + 1); CHECK(!process_locate(small, room, &m, domains, 2)); free(small); }
+  char text[6];
+  process_text(&m, 1, text, sizeof text);
+  CHECK(!strcmp(text, "avs/a"));
+  process_text(&m, 9, text, sizeof text);
+  CHECK(!text[0]);
+  // 所有进程，从第二个开始
+  const uint8_t rest[] = {0, 8, 0, 0x21, 0, 21, 0, 1, 11, 0, 't', 'm', 's', '/', 's', 'e', 'r', 'v', 'r', 'e', 'g', 0x10, 4, 0, 1, 0, 0, 0};
+  uint32_t size;
+  CHECK(qmi_read(rest, sizeof rest, &m) && process_locate(out, sizeof out, &m, domains, 2) == sizeof answer);
+  CHECK(qmi_read(out, sizeof answer, &m) && dsp_get16(qmi_field(&m, 0x10, &size)) == 2 && qmi_field(&m, 0x12, &size)[0] == 1 && size == 14 && qmi_field(&m, 0x12, &size)[4] == 'r');
+  // 没有这项服务：列表是空的，仍然成功
+  const uint8_t other[] = {0, 7, 0, 0x21, 0, 5, 0, 1, 2, 0, 'a', 'v'};
+  CHECK(qmi_read(other, sizeof other, &m) && process_locate(out, sizeof out, &m, domains, 2) == sizeof answer - 13);
+  CHECK(qmi_read(out, sizeof answer - 13, &m) && !qmi_result(&m) && !dsp_get16(qmi_field(&m, 0x10, &size)) && qmi_field(&m, 0x12, &size)[0] == 0 && size == 1);
+  const uint8_t failure[] = {0, 7, 0, 0x24, 0, 0, 0}, unknown[] = {0, 7, 0, 0x30, 0, 0, 0};
+  CHECK(qmi_read(failure, sizeof failure, &m) && process_locate(out, sizeof out, &m, domains, 2) == QMI_HEADER + 7);
+  CHECK(qmi_read(unknown, sizeof unknown, &m) && !process_locate(out, sizeof out, &m, domains, 2));
 }
 
 struct events { unsigned count; struct sensor_event e[4]; };
@@ -183,4 +232,4 @@ static void numbers(void) {
   CHECK(sensor_milli(0) == 0 && sensor_milli(0x80000000) == 0 && sensor_milli(0x7f800000) == 0x7fffffff && sensor_milli(0xff800000) == -0x7fffffff);
 }
 
-int main(void) { network(); qmi(); requests(); rates(); reports(); attributes(); numbers(); PASS("message"); }
+int main(void) { network(); qmi(); processes(); requests(); rates(); reports(); attributes(); numbers(); PASS("message"); }

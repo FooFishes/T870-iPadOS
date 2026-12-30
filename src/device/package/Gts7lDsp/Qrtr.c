@@ -44,6 +44,11 @@ void qrtr_hello(struct qrtr *q) {
   control(q, QRTR_HELLO, NULL, 0, qrtr_control_port, qrtr_control_port);
 }
 
+void qrtr_announce(struct qrtr *q, uint32_t service, uint32_t instance, uint32_t port) {
+  const uint32_t values[4] = {service, instance, QRTR_LOCAL_NODE, port};
+  control(q, QRTR_NEW_SERVER, values, 4, qrtr_control_port, qrtr_control_port);
+}
+
 static void forget(struct qrtr *q, uint32_t i) {
   const struct qrtr_service gone = q->services[i];
   q->services[i] = q->services[--q->count];

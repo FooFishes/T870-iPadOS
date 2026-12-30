@@ -206,6 +206,8 @@ static void pair(void) {
   for (int i = 0; i < 8; i++) { glink_poll(&a->g); glink_poll(&b->g); }
   CHECK(sent[0] == 3000 && sent[1] == 3000 && a->messages == 3000 && b->messages == 3000);
   CHECK(b->sum == sums[0] && a->sum == sums[1]);
+  CHECK(a->g.channels[early].returned + a->g.channels[answer].returned == 3000 && a->g.channels[early].received + a->g.channels[answer].received == 3000);
+  CHECK(a->g.commandsIn == b->g.commandsOut && b->g.commandsIn == a->g.commandsOut);
   CHECK(!a->g.broken && !b->g.broken && !a->g.dropped && !b->g.dropped);
   drop(a); drop(b);
 }

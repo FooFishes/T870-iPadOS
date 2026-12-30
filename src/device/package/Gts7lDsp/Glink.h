@@ -29,7 +29,7 @@ struct glink_channel {
   uint16_t theirId;                           // 对方给它的编号，我们的编号是下标加 1
   uint8_t used, offered, wanted, opened, accepted, answered, advertised, asked, refused;
   struct glink_need need[4];
-  uint32_t oursCount, theirsCount, sent, received;
+  uint32_t oursCount, theirsCount, sent, received, returned;   // returned：对方处理完的消息数
   struct glink_ours ours[GLINK_OUR_INTENTS];
   struct glink_theirs theirs[GLINK_THEIR_INTENTS];
 };
@@ -40,6 +40,7 @@ struct glink {
   uint32_t askedToTell;                       // 对方的缓冲区满了，要在读完之后敲它的中断
   uint32_t broken;                            // 不为 0 表示内容不合规则，之后不再处理
   uint32_t dropped, last;                     // 丢弃的命令数和最后一个，供日志使用
+  uint32_t commandsIn, commandsOut;           // 收到和发出的命令总数，供日志使用
   uint32_t queueFirst, queueCount;
   struct { uint32_t bytes; uint8_t data[GLINK_COMMAND]; } queue[GLINK_QUEUE];   // 缓冲区满时暂存的命令
   struct glink_channel channels[GLINK_CHANNELS];

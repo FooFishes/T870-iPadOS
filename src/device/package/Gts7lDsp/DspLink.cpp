@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <kern/clock.h>
 #include "../Common/Registers.h"
 #include "DspLink.h"
 #include "DspWords.h"
@@ -28,6 +29,7 @@ using namespace dsp;
 namespace {
 constexpr unsigned localHost = 0;
 constexpr uint32_t pipeDescriptor = 478, pipeOut = 479, pipeIn = 480, pipeBytes = 16384;   // 公共内存里的编号（qcom_glink_smem.c）
+constexpr uint32_t statePort = 0x4010, locatorPort = 0x4020;     // 我们在消息网络里的端口，传感器用 0x4001 到 0x4004
 constexpr uint32_t errorLog = 611;            // SLPI 固件在初始化的第 1 组里建立，出错时把经过写在里面
 }
 
@@ -35,6 +37,7 @@ constexpr uint32_t errorLog = 611;            // SLPI 固件在初始化的第 1
 
 void Link::interrupted(unsigned signal) {
   __atomic_fetch_or(&pending, 1u << (signal & 31), __ATOMIC_RELEASE);
+  __atomic_fetch_add(&interrupts, 1, __ATOMIC_RELAXED);
   wakeThread(&linkAwake);
 }
 bool Link::running(uint32_t *state) {
@@ -138,9 +141,31 @@ bool Link::waitReady(unsigned milliseconds) {
 
 // ---- GLINK ----
 
+// 每个通道最初几条消息的内容。消息网络另有自己的日志
+void Link::logMessage(const char *what, int channel, const uint8_t *data, size_t size) {
+  if (!verbose || (networkChannel && networkChannel->number == channel)) return;
+  char line[100];
+  int at = 0;
+  for (size_t i = 0; i < size && i < 40; i++) at += snprintf(line + at, sizeof line - at, i && !(i & 3) ? " %02x" : "%02x", data[i]);
+  LOG("%s: %s %s, %zu bytes: %s", facts->name, glink->channels[channel].name, what, size, line);
+}
+// 测试时每 5 秒看一次有没有消息来往，用来区分“没有发出”“对方没有处理”“对方没有回答”
+void Link::logTraffic() {
+  const struct glink &g = *glink;
+  LOG("%s: traffic: %u interrupts, %u commands in, %u out, %u waiting; out %x/%x, in %x/%x", facts->name, __atomic_load_n(&interrupts, __ATOMIC_RELAXED), g.commandsIn,
+      g.commandsOut, g.queueCount, *g.out.head, *g.out.tail, *g.in.head, *g.in.tail);
+  for (const struct glink_channel &c : g.channels) {
+    if (!c.wanted) continue;
+    unsigned busy = 0;
+    for (uint32_t i = 0; i < c.theirsCount; i++) busy += c.theirs[i].size >> 31;
+    LOG("%s: traffic: %s: sent %u, handled %u, received %u; their buffers %u, %u in use; ours %u", facts->name, c.name, c.sent, c.returned, c.received, c.theirsCount, busy, c.oursCount);
+  }
+}
+
 // 收到的消息在这里复制一份，由另一个线程交给主人。运行时已经持有 lock
 static void received(void *context, int channel, const uint8_t *data, size_t size) {
   auto *link = static_cast<Link *>(context);
+  if (link->glink->channels[channel].received <= 4) link->logMessage("received", channel, data, size);
   if (!link->channels[channel].receive) return;
   auto *message = static_cast<Link::Message *>(IOMallocData(sizeof(Link::Message) + size));
   if (!message) { LOG("%s: no memory for a message", link->facts->name); return; }
@@ -168,6 +193,9 @@ void Link::runQueue(void *self, wait_result_t) {
 void Link::runLink(void *self, wait_result_t) {
   auto *link = static_cast<Link *>(self);
   bool told = false;
+  unsigned reports = 0;
+  uint32_t shown = 0;
+  uint64_t next = 0;
   for (;;) {
     // 有中断时很快处理；中断不来时每 20 毫秒也看一次
     pauseThread(&link->linkAwake, 20);
@@ -178,6 +206,10 @@ void Link::runLink(void *self, wait_result_t) {
     glink_poll(link->glink);
     const uint32_t broken = link->glink->broken, dropped = link->glink->dropped, last = link->glink->last;
     link->glink->dropped = 0;
+    if (link->verbose && reports < 24 && mach_absolute_time() >= next) {
+      clock_interval_to_deadline(5, kSecondScale, &next);
+      if (link->glink->commandsIn + link->glink->commandsOut != shown) { shown = link->glink->commandsIn + link->glink->commandsOut; reports++; link->logTraffic(); }
+    }
     IOLockUnlock(link->lock);
     if (dropped) LOG("%s: %u link commands dropped, last %u", link->facts->name, dropped, last);
     if (broken && !told) { told = true; LOG("%s: the link stopped, reason %u", link->facts->name, broken); }
@@ -244,6 +276,7 @@ bool dsp_send(DspChannel *channel, const void *data, size_t size) {
   for (unsigned waited = 0; !result && !link->failed && waited < (send.sent ? 5000u : 1000u); waited++) {
     IOLockLock(link->lock);
     result = glink_send_some(link->glink, channel->number, &send);
+    if (result > 0 && link->glink->channels[channel->number].sent <= 4) link->logMessage("sent", channel->number, send.data, size);
     IOLockUnlock(link->lock);
     if (!result) IOSleep(1);
   }
@@ -281,7 +314,64 @@ bool Link::openNetwork() {
   }, this);
   if (networkChannel) { network.remote = facts->node; qrtr_hello(&network); }
   IOLockUnlock(networkLock);
-  return networkChannel != nullptr;
+  if (!networkChannel) return false;
+  listen(statePort, processMessage, this);
+  // ADSP 里转发音频消息的程序先向应用处理器查询 avs/audio 在哪个进程里，再等那个进程就绪；在那以前收到的音频消息都丢掉，也不回答。
+  // SLPI 没有这项服务也能工作，所以不告诉它
+  if (facts->locator && listen(locatorPort, locate, this)) {
+    IOLockLock(networkLock);
+    qrtr_announce(&network, LOCATOR_SERVICE, LOCATOR_VERSION, locatorPort);
+    IOLockUnlock(networkLock);
+    LOG("%s: service locator offered", facts->name);
+  }
+  if (!startThread(runWatch, this)) LOG("%s: cannot watch its processes", facts->name);
+  return true;
+}
+
+// ---- 协处理器里的进程 ----
+
+// 这两个函数由消息线程调用，已经持有 networkLock，所以直接用 qrtr_send
+void Link::processMessage(void *self, const struct qrtr_packet *packet) {
+  auto *link = static_cast<Link *>(self);
+  struct qmi_message m;
+  uint8_t answer[PROCESS_MESSAGE];
+  if (!qmi_read(packet->data, packet->size, &m)) return;
+  if (m.kind == QMI_INDICATION)
+    if (const size_t bytes = process_acknowledge(answer, sizeof answer, m.transaction, &m)) qrtr_send(&link->network, packet->fromNode, packet->fromPort, statePort, answer, bytes);
+  const uint32_t state = process_state(&m);
+  if (state == PROCESS_UNKNOWN) { if (m.id == PROCESS_WATCH) LOG("%s: %s: state refused: %d", link->facts->name, link->facts->processes[0].name, qmi_result(&m)); return; }
+  LOG("%s: %s is %s (%08x)", link->facts->name, link->facts->processes[0].name, process_state_name(state), state);
+  __atomic_store_n(&link->processState, state, __ATOMIC_RELEASE);
+}
+void Link::locate(void *self, const struct qrtr_packet *packet) {
+  auto *link = static_cast<Link *>(self);
+  struct qmi_message m;
+  uint8_t answer[LOCATOR_MESSAGE];
+  char service[PROCESS_NAME + 1], reason[128];
+  if (!qmi_read(packet->data, packet->size, &m)) return;
+  process_text(&m, 1, service, sizeof service);
+  process_text(&m, 2, reason, sizeof reason);
+  const size_t bytes = process_locate(answer, sizeof answer, &m, link->facts->processes, 2);
+  const bool sent = bytes && qrtr_send(&link->network, packet->fromNode, packet->fromPort, locatorPort, answer, bytes);
+  LOG("%s: port %u asks the locator, message %x: %s %s, %s", link->facts->name, packet->fromPort, m.id, service, reason, sent ? "answered" : "NOT answered");
+}
+void Link::runWatch(void *self, wait_result_t) {
+  auto *link = static_cast<Link *>(self);
+  const char *name = link->facts->processes[0].name;
+  struct qrtr_service service = {};
+  uint8_t request[PROCESS_MESSAGE];
+  for (unsigned i = 0; i < 1000 && !link->findService(PROCESS_SERVICE, &service); i++) IOSleep(10);
+  if (!service.service) { LOG("%s: does not report the state of its processes", link->facts->name); return; }
+  for (unsigned i = 1; i <= 3 && !__atomic_load_n(&link->processState, __ATOMIC_ACQUIRE); i++) {
+    if (!link->sendTo(service, statePort, request, process_watch(request, sizeof request, i, name))) LOG("%s: cannot ask for the state of %s", link->facts->name, name);
+    IOSleep(1000);
+  }
+  if (!__atomic_load_n(&link->processState, __ATOMIC_ACQUIRE)) LOG("%s: %s: no state", link->facts->name, name);
+}
+unsigned Link::waitProcess(unsigned milliseconds) {
+  unsigned waited = 0;
+  for (; waited < milliseconds && !failed && __atomic_load_n(&processState, __ATOMIC_ACQUIRE) != PROCESS_UP; waited += 10) IOSleep(10);
+  return waited;
 }
 bool Link::listen(uint32_t number, void (*receive)(void *, const struct qrtr_packet *), void *context) {
   bool added = false;

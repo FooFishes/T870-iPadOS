@@ -1,6 +1,7 @@
 // 启动协处理器要碰的硬件：公共内存、处理器之间的中断、供电请求、安全世界。每一步都先写日志
 #pragma once
 #include "DspImage.h"
+#include "ProcessState.h"
 #include "SharedMemory.h"
 
 namespace dsp {
@@ -14,6 +15,8 @@ struct Facts {
   unsigned node;                       // 在消息网络里的编号
   bool sensorSupply;                   // 传感器的 1.8 V 供电由这颗处理器使用
   const uint8_t *firmware, *firmwareEnd;
+  struct process_domain processes[2];  // 它里面固定的进程，第一个是我们要用的，第二个是它的系统
+  bool locator;                        // 它要向我们查询服务在哪个进程里，见 DspLink.cpp
 };
 
 enum Signal : unsigned { signalLink = 0, signalState = 2 };   // GLINK 和 SMP2P 各用一个中断信号
