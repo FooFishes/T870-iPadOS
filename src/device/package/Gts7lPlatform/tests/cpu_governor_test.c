@@ -167,6 +167,20 @@ static void sustained(void) {
   CHECK(r.mhz < 1000);
 }
 
+// 借用大核的后台任务不超过交互档；同时有别的线程时不受限制
+static void borrowed(void) {
+  struct governor_domain d;
+  governor_init(&d, bigRows, COUNT(bigRows), 3, 1574, MS, 1000);
+  d.background = d.interactive;
+  uint64_t now = 1000;
+  governor_switch(&d, 0, GOVERNOR_LOW, now);
+  for (int i = 0; i < 100; i++) governor_check(&d, now += 2 * MS);
+  CHECK(d.mhz[d.row] == 1574);
+  governor_switch(&d, 1, GOVERNOR_NORMAL, now);
+  for (int i = 0; i < 20; i++) governor_check(&d, now += 2 * MS);
+  CHECK(d.row == d.rows - 1);
+}
+
 // 全部空闲以后应当很快停在最低档，不再要求定时器
 static void rest(void) {
   struct governor_domain d;
@@ -228,6 +242,7 @@ static void tables(void) {
 int main(void) {
   tables();
   rest();
+  borrowed();
   idle();
   scrolling();
   heavy();

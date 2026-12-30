@@ -12,7 +12,7 @@ unsigned governor_row(const uint16_t *table, unsigned rows, unsigned mhz) {
 void governor_init(struct governor_domain *d, const uint16_t *mhz, unsigned rows, unsigned cores, unsigned interactive, uint64_t millisecond, uint64_t now) {
   *d = (struct governor_domain){.rows = rows < GOVERNOR_ROWS ? rows : GOVERNOR_ROWS, .cores = cores < GOVERNOR_CORES ? cores : GOVERNOR_CORES};
   for (unsigned i = 0; i < d->rows; i++) d->mhz[i] = mhz[i];
-  d->row = d->rows - 1;
+  d->row = d->background = d->rows - 1;
   d->interactive = governor_row(d->mhz, d->rows, interactive);
   d->millisecond = millisecond;
   d->window = now;
@@ -70,6 +70,7 @@ uint64_t governor_check(struct governor_domain *d, uint64_t now) {
   }
   unsigned target = governor_row(d->mhz, d->rows, mhz);
   if (busiest == GOVERNOR_HIGH || now < d->touched) target = most(target, d->interactive);
+  if (busiest == GOVERNOR_LOW && target > d->background) target = d->background;
   if (target > top) target = top;
 
   if (target >= d->row) {

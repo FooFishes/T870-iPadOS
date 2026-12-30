@@ -26,6 +26,7 @@ struct governor_core {
 struct governor_domain {
   uint16_t mhz[GOVERNOR_ROWS];
   unsigned rows, cores, row, interactive;
+  unsigned background;          // 只有后台线程时最多用到哪一档。默认最高档
   unsigned reduced;             // 过热时最高档往下让几档
   uint64_t millisecond, window, hold, touched;
   struct governor_core core[GOVERNOR_CORES];
