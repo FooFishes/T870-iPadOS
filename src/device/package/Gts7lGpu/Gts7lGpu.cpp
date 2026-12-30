@@ -400,7 +400,7 @@ unsigned level;
 volatile int wantedReduction, testReduction;   // 温控要求的；启动参数要求的，只在测试时有，一分钟后恢复
 gpu_speed speed;                               // 只由 watch 所在的线程使用
 volatile bool speedFixed;                      // 图形核心没有启动，或者 GMU 停了：频率不能再改变
-volatile uint64_t speedTrusted;                // 到什么时候为止，可以认为降档已经生效。单位毫秒，和 milliseconds 一样
+uint64_t speedTrusted;                         // 到什么时候为止，可以认为降档已经生效。单位毫秒，和 milliseconds 一样
 
 // 档位 1 到 7 对应 305、400、441.6、490、525、587、670 MHz。本机芯片（Adreno650v3）的原厂驱动也用到 670
 unsigned fullSpeed() {
@@ -426,8 +426,9 @@ void followReduction() {
   // GMU 睡着时不问，下一秒再看。启动时已经要求它保持清醒，正常情况下一直是 0
   const uint64_t now = milliseconds();
   const char *what = gpu_speed_step(&speed, wanted, !windows[A650GpuWinGmu].read(GmuPowerState), now);
-  speedTrusted = gpu_speed_trusted_until(&speed, now);
-  const bool follows = now < speedTrusted;
+  const uint64_t until = gpu_speed_trusted_until(&speed, now);
+  __atomic_store_n(&speedTrusted, until, __ATOMIC_RELAXED);
+  const bool follows = now < until;
   if (what) LOG("speed %u -> %u, reduced by %d: %s, now %u, core clock %u kHz, error %x, failed %u times", before, wanted, fewer, what, speed.current, speed.khz,
                 speed.error, speed.tries);
   if (follows != followed) LOG("speed %u, wanted %u: %s", speed.current, wanted, follows ? "follows the temperature" : "too fast or not measured, the processor has to make up for it");
@@ -565,7 +566,7 @@ extern "C" int gts7l_gpu_reduce(int levels) {
 }
 
 // 要求的降档有没有生效。GMU 一直不答应、频率一直测不清，或者 watch 停住了，返回 false。任何线程都可以调用
-extern "C" bool gts7l_gpu_follows(void) { return milliseconds() < speedTrusted; }
+extern "C" bool gts7l_gpu_follows(void) { return milliseconds() < __atomic_load_n(&speedTrusted, __ATOMIC_RELAXED); }
 
 // 重启之前调用
 extern "C" void gts7l_gpu_stop(void) {

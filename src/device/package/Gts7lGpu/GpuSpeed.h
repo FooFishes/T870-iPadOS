@@ -20,6 +20,7 @@ enum {
   GPU_SPEED_PATIENCE = 10,    /* GMU 取走请求以后，最多等几秒 */
   /* 以下单位是毫秒 */
   GPU_SPEED_CHECK = 10000,    /* 没有测清时，隔多久再测 */
+  GPU_SPEED_AGAIN = 60000,    /* 测清以后也隔这么久再测一次：睡眠、复位或者别的程序的要求可能让频率自己变回去 */
   GPU_SPEED_GRACE = 3000,     /* 过了这么久还没有降下来，就要由处理器代偿 */
   GPU_SPEED_TRUST = 30000,    /* GMU 答应了却一直测不清，最多相信这么久 */
   GPU_SPEED_STALE = 5000,     /* 这么久没有调用 gpu_speed_step，以前的结论就不算数 */
@@ -36,7 +37,7 @@ struct gpu_speed {
   unsigned asked, silent;     /* 发出去还没有回答的档位，0 表示没有；等了几秒 */
   uint64_t behind;            /* 从什么时候起比要求的快，0 表示没有 */
   uint64_t unsure;            /* 从什么时候起，current 只是 GMU 说的，没有测清，0 表示测清了 */
-  uint64_t check;             /* 什么时候再测一次频率 */
+  uint64_t measured;          /* 上一次测频率的时间，0 表示还没有测过 */
   bool lost;                  /* 有一条请求没有等到回答，它仍可能突然生效，所以也要隔一阵测一次频率 */
   bool broken;                /* 消息队列的内容不对，不能再用 */
   uint32_t error;             /* 以下只用于日志：GMU 说的原因，最近一次测到的频率 */

@@ -17,7 +17,7 @@ static unsigned level_at(unsigned khz) {
 
 // 实测现在是哪一档，测清了就记下来。连续两次一致才算，返回 0 表示测不清
 static unsigned measure(struct gpu_speed *s, uint64_t now) {
-  s->check = now + GPU_SPEED_CHECK;
+  s->measured = now;
   s->khz = s->clock();
   const unsigned level = level_at(s->khz);
   if (!level || level != level_at(s->clock())) return 0;
@@ -88,7 +88,7 @@ static const char *follow(struct gpu_speed *s, unsigned wanted, bool awake, uint
   }
   if (!awake) return NULL;
   if (s->asked) return collect(s, now);
-  if ((s->lost || s->unsure) && now >= s->check) {
+  if (now - s->measured >= (s->lost || s->unsure ? GPU_SPEED_CHECK : GPU_SPEED_AGAIN)) {
     const bool unsure = s->unsure;
     if (measure(s, now) && unsure && s->current != wanted) return failed(s, "the clock did not change although the GMU agreed");
   }

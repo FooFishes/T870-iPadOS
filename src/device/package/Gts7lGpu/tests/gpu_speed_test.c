@@ -176,7 +176,12 @@ static void unconfirmed(void) {
     check(gmu.level == goal && speed.current == goal, "能测以后发现没有变，重新请求");
     const unsigned enough = gmu.measurements;
     for (unsigned i = 0; i < 600; i++) second(80);
-    check(gmu.measurements == enough, "核实以后不再测");
+    check(gmu.measurements > enough && gmu.measurements <= enough + 2 * 11, "核实以后一分钟才测一次");
+    // 频率自己变回去了，没有人告诉我们
+    const unsigned asked = gmu.requests;
+    gmu.level = 7;
+    for (unsigned i = 0; i < 65; i++) second(80);
+    check(gmu.level == goal && speed.current == goal && gmu.requests == asked + 1, "一分钟左右发现并改回来");
   }
   // 一直测不了：不能长期当作已经降下来，温度再高时处理器也要降
   boot();
