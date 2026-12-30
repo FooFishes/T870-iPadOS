@@ -184,6 +184,12 @@ int main(void) {
   check(!gpu_ring_packet(&ring, total, GPU_OP_NOP, 0, 0) && !gpu_ring_packet(&ring, 0, 0x80, 0, 0) && !gpu_ring_packet(&ring, 0, 0, 0, 0x4000), "参数检查");
   ring.fence = 0xffffffffu; reader = ring.next;
   check(gpu_ring_fence(&ring, reader) == 1, "编号回绕时跳过 0");
+  for (unsigned full = 1; full <= 7; full++)
+    for (int fewer = -3; fewer < 20; fewer++) {
+      const unsigned speed = gpu_reduced_speed(full, fewer);
+      check(speed >= 1 && speed <= full && (fewer <= 0 ? speed == full : fewer >= (int)full - 1 ? speed == 1 : speed == full - fewer), "降低档位");
+    }
+  check(gpu_reduced_speed(7, 0x7fffffff) == 1 && gpu_reduced_speed(7, -0x7fffffff - 1) == 7, "超出范围的档位");
   printf("%s：%u 项检查，%u 项失败\n", failures ? "FAIL" : "PASS", checks, failures);
   return failures != 0;
 }

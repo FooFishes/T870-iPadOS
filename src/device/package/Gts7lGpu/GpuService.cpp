@@ -218,14 +218,15 @@ unsigned coreKilohertz() {
 }
 }  // namespace
 
+unsigned gpu_service_clock() { return coreKilohertz(); }
 unsigned gpu_service_halt() { return gpu_core_halt_bus(&coreIo, delay); }
 
-void gpu_service_log(const char *when) {
 void gpu_service_give_up() {
   interruptsOn = false;
   LOG("the GPU is not used, bus %x", gpu_core_stop(&coreIo, delay));
 }
 
+void gpu_service_log(const char *when) {
   LOG("%s: read %x write %x, status %08x %08x, interrupts %08x, cp fault %08x interrupts %08x protect %08x status1 %08x, ib %08x%08x %x", when,
       readRegister(GPU_CP_RB_RPTR), readRegister(GPU_CP_RB_WPTR), readRegister(GPU_RBBM_STATUS), readRegister(GPU_RBBM_STATUS3),
       readRegister(GPU_RBBM_INT_0_STATUS), readRegister(GPU_CP_HW_FAULT), readRegister(GPU_CP_INTERRUPT_STATUS), readRegister(GPU_CP_PROTECT_STATUS),

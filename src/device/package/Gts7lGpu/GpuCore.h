@@ -67,6 +67,10 @@ unsigned gpu_core_stop(const struct gpu_io *io, void (*delay)(void *cookie, unsi
 /* 停下命令处理器和总线，再复位图形核心。返回 0 表示总线确认过没有在途的访问，之后从 gpu_core_setup 重新开始。
    返回其他值表示复位以后总线仍然没有回应：不能证明旧的访问已经结束，图形核心保持停止，它用过的内存都不能再动 */
 unsigned gpu_core_reset(const struct gpu_io *io, void (*delay)(void *cookie, unsigned us));
+/* 比 full 低 fewer 档，最低是 1 档（0 档是关闭）。fewer 不大于 0 时就是 full */
+static inline unsigned gpu_reduced_speed(unsigned full, int fewer) {
+  return fewer <= 0 ? full : (unsigned)fewer < full ? full - (unsigned)fewer : 1;
+}
 /* 写入微码、环形缓冲区的地址并启动命令处理器 */
 void gpu_core_start(const struct gpu_io *io, const struct gpu_ring *ring, uint64_t microcode);
 /* 把命令放进环形缓冲区，不通知 GPU。空间不足或参数不对时返回 0，什么也不写。read_pointer 是 CP 当前读到的位置 */

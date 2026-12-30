@@ -24,6 +24,8 @@ bool gpu_service_test_coherence();
 void gpu_service_give_up();
 // 定时调用，打印中断里记下的错误
 void gpu_service_tick();
+// 实测图形核心现在的频率，千赫兹。要用 2 毫秒
+unsigned gpu_service_clock();
 // 停下图形核心的总线，返回没有回应的步骤
 unsigned gpu_service_halt();
 // 故意让 GPU 停在一条永远等不到的命令上，再复位并确认它能继续工作。只用于测试
