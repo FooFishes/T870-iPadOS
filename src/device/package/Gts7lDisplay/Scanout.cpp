@@ -20,6 +20,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include "../Common/Registers.h"
+#include "Handoff.h"
 #include "NativeDpuBackend.h"
 #include "NativeGOPWire.h"
 
@@ -45,6 +46,7 @@ void gts7l_scanout_start(uint64_t base, uint64_t rowBytes, uint64_t rows);
 void gts7l_scanout_show_first(void);
 void gts7l_scanout_report(void);
 uint64_t gts7l_scanout_offset(void);
+bool gts7l_scanout_reading(uint64_t address);
 }
 
 namespace {
@@ -73,7 +75,10 @@ uint32_t addresses[pipeCount];      // 显示第一块时各管道的取数地�
 uint32_t path, flushBits;
 IOLock *lock;
 uint64_t shown;                     // 最近一次提交的画面的地址
-volatile uint64_t flips, waits, waitTicks, longestWait, stuck, tooLate;
+uint64_t before[2];                 // 它生效之前还可能在屏幕上的画面，0 表示没有
+IODeviceMemory *both;               // 两帧，交给插件
+handoff::Turn turn;
+volatile uint64_t flips, waits, waitTicks, longestWait, stuck, tooLate, outdated;
 
 uint64_t microseconds(uint64_t ticks) {
   uint64_t ns;
@@ -120,6 +125,12 @@ bool pending() { return dpu.read(path + kPathFlush) & flushBits; }
 // 从下一次刷新起显示这个地址的画面，row 是一行的字节数
 void show(uint64_t frame, uint64_t row) {
   IOLockLock(lock);
+  if (pending()) {
+    before[1] = shown;              // 上一次提交还没生效就被替换，它也可能正好在这时生效
+  } else {
+    before[0] = shown;
+    before[1] = 0;
+  }
   for (uint32_t i = 0; i < pipeCount; i++) {
     if (!addresses[i]) continue;
     dpu.write(pipes[i].base + kPipeAddress, static_cast<uint32_t>(frame + (addresses[i] - firstFrame)));
@@ -135,17 +146,17 @@ void showCopy(uint32_t which) {
   if (const uint64_t frame = firstFrame + which * frameBytes; frame != shown) show(frame, firstRow);
 }
 
-// 上一次切换生效之前，GPU 要写的那块还在屏幕上
-void waitForTurn(uint32_t target) {
-  if (!pending()) return;
+// 上一次切换生效之前，GPU 要写的那块还在屏幕上。返回 false 表示一直没有生效，那块内存不能写
+bool waitForTurn() {
+  if (!pending()) return true;
   const uint64_t began = mach_absolute_time();
-  unsigned tries = 0;
-  while (pending() && ++tries < 40) IODelay(500);
+  const bool taken = handoff::flipTaken(pending, [](unsigned us) { IODelay(us); }, [](unsigned ms) { IOSleep(ms); });
   const uint64_t took = mach_absolute_time() - began;
   __atomic_fetch_add(&waits, 1, __ATOMIC_RELAXED);
   __atomic_fetch_add(&waitTicks, took, __ATOMIC_RELAXED);
   if (took > longestWait) longestWait = took;
-  if (tries >= 40) __atomic_fetch_add(&stuck, 1, __ATOMIC_RELAXED);
+  if (!taken) __atomic_fetch_add(&stuck, 1, __ATOMIC_RELAXED);
+  return taken;
 }
 
 // ---- 直接显示 ----
@@ -158,9 +169,15 @@ bool backendStart(void *, uint32_t width, uint32_t height, uint32_t) {
 // 组件只交来铺满屏幕的一层 BGRA。回到引导程序的内存时也走这里。
 // 系统的画面带透明度，不用处理：引导程序把混合器设成了固定的不透明（读到的混合方式是 0x400，透明度 0x00ff0000）
 bool backendPresent(void *, const native_dpu::LayerDesc *layer, uint32_t count, bool, uint64_t *) {
-  if (count != 1 || !layer->active || layer->format != native_dpu::kFmtBgra8 || layer->ubwc.active || !layer->stride || layer->stride > 0xffff) {
-    LOG("unexpected layer: %u, format %08x stride %u", count, layer->format, layer->stride);
-    return true;    // 保持原来的画面。返回 false 组件会按别的芯片的位置写寄存器
+  turn.cancel();
+  if (count != 1 || !layer || !layer->active || layer->format != native_dpu::kFmtBgra8 || layer->ubwc.active || !layer->stride || layer->stride > 0xffff) {
+    static uint32_t times;
+    if (times++; !(times & (times - 1)))
+      LOG("unexpected layer: %u, format %08x stride %u (%u times)", count, count && layer ? layer->format : 0, count && layer ? layer->stride : 0, times);
+    // 返回 false 组件会按别的芯片的位置写寄存器，所以只能说接受了。组件以为原来的画面不再显示，随后会把那块内存还给系统，
+    // 因此不能停在原来的画面上，要换到引导程序留下的内存，它一直有效
+    show(firstFrame, firstRow);
+    return true;
   }
   show(layer->iova, layer->stride);
   if (layer->iova != firstFrame) gts7l_display_frame_shown();
@@ -247,7 +264,10 @@ void gts7l_scanout_start(uint64_t base, uint64_t rowBytes, uint64_t rows) {
   lock = IOLockAlloc();
   const bool found = lock && findPath();
   if (found) gts7l_color_start(dpu.base, path);
-  const bool ready = found && startRefresh();
+  // 先准备好交给插件的两帧。插件看映射有多长来决定写哪一块，运行中才发现建不出来，两边就会各写各的
+  if (found) both = IODeviceMemory::withRange(firstFrame, 2 * frameBytes);
+  if (found && !both) LOG("not used: no memory for two frames");
+  const bool ready = both && startRefresh();
   active = ready && mode >= 2;
   direct = active && mode == 3 && startDirect();
   LOG("%s, frames at %llx and %llx, path %x, pipes %x", direct ? "direct" : active ? "two frames" : "one frame", firstFrame, firstFrame + frameBytes, path,
@@ -255,7 +275,20 @@ void gts7l_scanout_start(uint64_t base, uint64_t rowBytes, uint64_t rows) {
 }
 
 // CPU 复制的画面和启动日志都写在第一块
-void gts7l_scanout_show_first(void) { if (active) showCopy(0); }
+void gts7l_scanout_show_first(void) {
+  if (!active) return;
+  turn.cancel();
+  showCopy(0);
+}
+
+// 屏幕上现在是不是这块画面，包括已经被替换但新的还没生效
+bool gts7l_scanout_reading(uint64_t address) {
+  if (!active || !address) return false;
+  IOLockLock(lock);
+  const bool reading = address == shown || ((address == before[0] || address == before[1]) && pending());
+  IOLockUnlock(lock);
+  return reading;
+}
 
 // 截图用：正在显示的画面离第一块多远
 uint64_t gts7l_scanout_offset(void) {
@@ -276,8 +309,8 @@ void gts7l_scanout_report(void) {
   longestWait = 0;
   uint32_t address = 0;
   for (uint32_t i = 0; i < pipeCount && !address; i++) if (addresses[i]) address = dpu.read(pipes[i].base + kPipeAddress);
-  LOG("%llu flips, %llu waits of %llu us, longest %llu us; %llu never took effect, %llu late refresh calls; address %08x", f - seenFlips, w - seenWaits,
-      w > seenWaits ? microseconds(t - seenTicks) / (w - seenWaits) : 0, microseconds(longest), stuck, tooLate, address);
+  LOG("%llu flips, %llu waits of %llu us, longest %llu us; %llu never took effect, %llu late refresh calls, %llu outdated; address %08x",
+      f - seenFlips, w - seenWaits, w > seenWaits ? microseconds(t - seenTicks) / (w - seenWaits) : 0, microseconds(longest), stuck, tooLate, outdated, address);
   seenFlips = f, seenWaits = w, seenTicks = t;
   if (!direct) return;
   static uint32_t seen[14];
@@ -295,9 +328,8 @@ void gts7l_scanout_report(void) {
 IOMemoryDescriptor *native_gop_handoff_memory(void) {
   IOMemoryDescriptor *one = component_gop_handoff_memory();
   if (!one || !active) return one;
-  IODeviceMemory *both = IODeviceMemory::withRange(firstFrame, 2 * frameBytes);
-  if (!both) return one;
   one->release();
+  both->retain();
   return both;
 }
 
@@ -305,13 +337,26 @@ IOReturn native_gop_handoff_call(uint32_t method, task_t task, const void *in, s
   if (active && method == NGP_METHOD_COMPLETE_SWAP && in && inSize == sizeof(NGPComplete)) {
     NGPComplete done;
     memcpy(&done, in, sizeof(done));
-    if (!done.status) showCopy(done.sequence & 1);
+    // 组件放弃的一帧，插件之后仍可能说画完了。那时屏幕已经是更新的画面，不能换回去
+    if (turn.finish(done.sequence)) {
+      if (!done.status) showCopy(done.sequence & 1);
+    } else {
+      __atomic_fetch_add(&outdated, 1, __ATOMIC_RELAXED);
+    }
   }
   const IOReturn status = component_gop_handoff_call(method, task, in, inSize, out, outSize);
   if (active && method == NGP_METHOD_WAIT_SWAP && status == kIOReturnSuccess) {
     NGPSwap swap;
     memcpy(&swap, out, sizeof(swap));
-    waitForTurn(swap.sequence & 1);
+    if (!waitForTurn()) {
+      // 上一次切换没有生效，插件要写的那块可能还在屏幕上。这一帧算作失败，组件下一帧改由 CPU 复制；对插件说没有等到，它会接着等
+      const NGPComplete failed = {swap.sequence, static_cast<uint32_t>(kIOReturnTimeout), 0};
+      const IOReturn returned = component_gop_handoff_call(NGP_METHOD_COMPLETE_SWAP, task, &failed, sizeof(failed), nullptr, 0);
+      if (const uint64_t n = stuck; !(n & (n - 1))) LOG("a flip did not take effect, frame %llu given back (%x), %llu so far", swap.sequence, returned, n);
+      memset(out, 0, outSize);
+      return kIOReturnTimeout;
+    }
+    turn.deliver(swap.sequence);
   }
   return status;
 }
