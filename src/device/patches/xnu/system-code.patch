@@ -1,0 +1,75 @@
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -7749,6 +7749,54 @@
+ 	return FALSE;
+ }
+ 
++/*
++ * Small changes to system code that only fits the screen sizes Apple ships. The signature of a page is checked against
++ * its original contents, so a change is taken back before the check and made again once the page has passed.
++ * All words of an entry must match; the first two are only there to recognise the place.
++ */
++static const struct {
++	const char *what;
++	uint32_t at;    /* in the page */
++	uint32_t from[8], to[8];
++} gts7l_code[] = {
++	/*
++	 * UIKit takes every screen that is more than 1210 points high for the 12.9-inch iPad and moves the keyboard to the
++	 * right by 16 points. This one has 1280 but is only 800 wide. Compare with the next larger constant of that page
++	 * (4500) instead, so that the keyboard is fitted to the width, as on an iPad Air.
++	 */
++	{ "keyboard width", 0x3460,
++	  { 0x52800033, 0x14000007, 0xfd471500, 0x1e6021a0, 0x1a9fd7e9, 0x1e6c21a0, 0x1a9fd7ea, 0x0a0a0133 },
++	  { 0x52800033, 0x14000007, 0xfd450900, 0x1e6021a0, 0x1a9fd7e9, 0x1e6c21a0, 0x1a9fd7ea, 0x0a0a0133 } },
++	{ "keyboard height", 0x3480,
++	  { 0xf9400ffb, 0xfd471508, 0x1e6821a0, 0x1a9fd7f5, 0x1e6d2160, 0x1a9f57f6, 0xf1000b7f, 0xf0008468 },
++	  { 0xf9400ffb, 0xfd450908, 0x1e6821a0, 0x1a9fd7f5, 0x1e6d2160, 0x1a9f57f6, 0xf1000b7f, 0xf0008468 } },
++};
++
++static void
++gts7l_adjust_code(vm_page_t page, bool change)
++{
++	static uint32_t reported;
++	uint8_t *contents = (uint8_t *)phystokv(ptoa(VM_PAGE_GET_PHYS_PAGE(page)));
++	bool changed = false;
++
++	for (uint32_t i = 0; i < sizeof(gts7l_code) / sizeof(gts7l_code[0]); i++) {
++		uint32_t *words = (uint32_t *)(void *)(contents + gts7l_code[i].at);
++		const uint32_t *from = change ? gts7l_code[i].from : gts7l_code[i].to, *to = change ? gts7l_code[i].to : gts7l_code[i].from;
++
++		if (words[0] != from[0] || memcmp(words, from, sizeof(gts7l_code[i].from)) != 0) {
++			continue;
++		}
++		memcpy(words, to, sizeof(gts7l_code[i].to));
++		changed = true;
++		if (change && !(os_atomic_or_orig(&reported, 1u << i, relaxed) & 1u << i)) {
++			printf("gts7l: changed system code: %s\n", gts7l_code[i].what);
++		}
++	}
++	if (changed) {
++		pmap_sync_page_data_phys(VM_PAGE_GET_PHYS_PAGE(page));
++	}
++}
++
+ void
+ vm_page_validate_cs_mapped_slow(
+ 	vm_page_t       page,
+@@ -7785,6 +7833,7 @@
+ 	validated = 0;
+ 	tainted = 0;
+ 	nx = 0;
++	gts7l_adjust_code(page, false);
+ 	cs_validate_page(vnode,
+ 	    pager,
+ 	    mo_offset,
+@@ -7792,6 +7841,9 @@
+ 	    &validated,
+ 	    &tainted,
+ 	    &nx);
++	if (validated == VMP_CS_ALL_TRUE && tainted == VMP_CS_ALL_FALSE) {
++		gts7l_adjust_code(page, true);
++	}
+ 
+ 	page->vmp_cs_validated |= validated;
+ 	page->vmp_cs_tainted |= tainted;
