@@ -1,6 +1,6 @@
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -13580,6 +13580,45 @@
+@@ -13580,6 +13580,47 @@
  	return error;
  }
  
@@ -18,6 +18,7 @@
 +void
 +gts7l_shown_add(const char *source, const char *point)
 +{
++	/* The answer replaces the path in the caller's buffer, so it must not be longer. */
 +	for (size_t i = 0; i < 4 && strlen(point) <= strlen(source); i++) {
 +		if (gts7l_shown[i].source == NULL) {
 +			gts7l_shown[i].point = point;
@@ -25,6 +26,7 @@
 +			return;
 +		}
 +	}
++	printf("gts7l: %s keeps its path below /private/var, programs inside will not find their own files\n", point);
 +}
 +
 +/* length counts the terminating NUL. The new path is never longer than the old one. */
@@ -46,7 +48,7 @@
  int
  fsgetpath_internal(vfs_context_t ctx, int volfs_id, uint64_t objid,
      vm_size_t bufsize, caddr_t buf, uint32_t options, int *pathlen)
-@@ -13687,6 +13726,8 @@
+@@ -13687,6 +13728,8 @@
  		goto out;
  	}
  

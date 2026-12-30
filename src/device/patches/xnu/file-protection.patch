@@ -8,16 +8,21 @@
  #include <sys/ubc_internal.h>
  
  #include <kern/kern_types.h>
-@@ -4357,6 +4358,16 @@
+@@ -4357,6 +4358,21 @@
  		VATTR_SET(&va, va_dataprotect_class, tmp);
  
  		error = VNOP_SETATTR(vp, &va, ctx);
 +		/*
 +		 * The data volume of this device is not encrypted, and APFS refuses the classes that need the user's keys.
 +		 * SpringBoard then leaves its pictures of the apps empty, and the cards of the app switcher are white.
-+		 * Fall back to the class every new file gets.
++		 * Fall back to the class every new file gets. F_GETPROTECTIONCLASS keeps reporting the class a file really has.
 +		 */
 +		if (error == EPERM && (tmp == PROTECTION_CLASS_A || tmp == PROTECTION_CLASS_B)) {
++			static bool told = false;
++			if (!told) {
++				told = true;
++				printf("gts7l: files that ask for protection while locked get none, the data volume is not encrypted\n");
++			}
 +			VATTR_INIT(&va);
 +			VATTR_SET(&va, va_dataprotect_class, PROTECTION_CLASS_C);
 +			error = VNOP_SETATTR(vp, &va, ctx);
