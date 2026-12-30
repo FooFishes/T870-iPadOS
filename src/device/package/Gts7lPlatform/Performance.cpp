@@ -21,6 +21,8 @@ extern "C" {
 int cpu_number(void);
 unsigned int cpu_broadcast_xcall_simple(boolean_t self, void (*function)(void *), void *argument);
 void FlushPoU_Dcache(void);   // osfmk/arm64/caches_asm.s
+void dcache_incoherent_io_flush64(addr64_t pa, unsigned int count, unsigned int remaining, unsigned int *result);   // osfmk/arm/caches.c
+void dcache_incoherent_io_store64(addr64_t pa, unsigned int count, unsigned int remaining, unsigned int *result);
 extern bool idle_cache_flush;  // idle-cache-flush.patch，启动参数 gts7l-idle-flush
 int kernel_sysctlbyname(const char *name, void *old, size_t *size, void *value, size_t length);   // bsd/sys/sysctl.h
 }
@@ -355,6 +357,17 @@ unsigned setting(const char *name) {
   return kernel_sysctlbyname(name, &value, &size, nullptr, 0) == 0 ? static_cast<unsigned>(value) : 0;
 }
 
+// 设备读写的内存必须按地址清缓存。内核原来对大块内存改为清空整个缓存，那只对当前核心有效，见 dma-clean-by-address.patch。
+// 这里只清一行，但声明后面还有 64 MiB；结果不为 0 说明内核走了清空整个缓存的路
+void checkDmaClean() {
+  alignas(64) static uint8_t line[64];
+  const addr64_t physical = ml_vtophys(reinterpret_cast<vm_offset_t>(line));
+  unsigned flush = 0, store = 0;
+  dcache_incoherent_io_flush64(physical, sizeof(line), 64u << 20, &flush);
+  dcache_incoherent_io_store64(physical, sizeof(line), 64u << 20, &store);
+  LOG("large DMA buffers: flush %s, store %s", flush ? "only empties this core" : "by address", store ? "only empties this core" : "by address");
+}
+
 void logTopology() {
   const ml_topology_info_t *topology = ml_get_topology_info();
   for (unsigned i = 0; i < topology->num_clusters; i++) {
@@ -441,7 +454,7 @@ extern "C" void gts7l_performance_start(void) {
   LOG("running cores %02x", runningCores);
   logTopology();
   PE_parse_boot_argn("gts7l-placement", &period, sizeof(period));
-  if (period) logIdleCost();
+  if (period) { logIdleCost(); checkDmaClean(); }
   const bool govern = startGovernor();
   if (!govern && !period) return shareCores();
   // 一直空闲的核心没有回调，先当作空闲

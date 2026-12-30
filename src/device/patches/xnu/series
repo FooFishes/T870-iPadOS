@@ -17,3 +17,4 @@ system-code.patch
 file-protection.patch
 memory-holes.patch
 idle-cache-flush.patch
+dma-clean-by-address.patch

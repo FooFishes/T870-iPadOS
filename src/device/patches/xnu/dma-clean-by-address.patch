@@ -1,0 +1,17 @@
+diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -389,6 +389,13 @@
+ 		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_dsize;
+ 	}
+ 
++	/*
++	 * From this size on, DMA maintenance empties the caches by set and way and skips the addresses. That
++	 * only reaches the calling core: dirty lines in the L1 and L2 of the other cores stay there, and the
++	 * device reads old memory. 0 turns it off, so every size is cleaned by address, which reaches all cores.
++	 */
++	cpuid_cache_info_p->c_bulksize_op = 0;
++
+ 	if (cpuid_cache_info_p->c_unified == 0) {
+ 		machine_write_csselr(CSSELR_L1, CSSELR_INSTR);
+ 		arm_cache_ccsidr_info.value = machine_read_ccsidr();
