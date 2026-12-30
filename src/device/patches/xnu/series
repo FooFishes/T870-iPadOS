@@ -10,3 +10,4 @@ normal-uncached-surfaces.patch
 gpu-programs.patch
 memory-limits.patch
 mount-root-identity.patch
+shown-file-paths.patch

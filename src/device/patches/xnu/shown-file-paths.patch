@@ -1,0 +1,57 @@
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -13580,6 +13580,45 @@
+ 	return error;
+ }
+ 
++/*
++ * Folders of the system volume that gts7l_show (kern_exec.c) shows elsewhere. They carry the number of that volume, so a
++ * file inside is also found by number, at its real place: below /private/var, which the data volume covers. dyld asks
++ * that way where a program is, and a program started from there does not find its own bundle. Answer with the place
++ * where the folder is shown. Written only while launchd is being loaded.
++ */
++static struct {
++	const char *source, *point;
++} gts7l_shown[4];
++
++void gts7l_shown_add(const char *source, const char *point);
++void
++gts7l_shown_add(const char *source, const char *point)
++{
++	for (size_t i = 0; i < 4 && strlen(point) <= strlen(source); i++) {
++		if (gts7l_shown[i].source == NULL) {
++			gts7l_shown[i].point = point;
++			gts7l_shown[i].source = source;
++			return;
++		}
++	}
++}
++
++/* length counts the terminating NUL. The new path is never longer than the old one. */
++static void
++gts7l_shown_path(char *path, int *length)
++{
++	for (size_t i = 0; i < 4 && gts7l_shown[i].source != NULL; i++) {
++		const size_t from = strlen(gts7l_shown[i].source), to = strlen(gts7l_shown[i].point);
++
++		if (*length > (int)from && strncmp(path, gts7l_shown[i].source, from) == 0 && (path[from] == '/' || path[from] == '\0')) {
++			memcpy(path, gts7l_shown[i].point, to);
++			memmove(path + to, path + from, (size_t)*length - from);
++			*length -= (int)(from - to);
++			return;
++		}
++	}
++}
++
+ int
+ fsgetpath_internal(vfs_context_t ctx, int volfs_id, uint64_t objid,
+     vm_size_t bufsize, caddr_t buf, uint32_t options, int *pathlen)
+@@ -13687,6 +13726,8 @@
+ 		goto out;
+ 	}
+ 
++	gts7l_shown_path(buf, &length);
++
+ 	AUDIT_ARG(text, buf);
+ 
+ 	if (kdebug_debugid_enabled(VFS_LOOKUP) && length > 0) {
