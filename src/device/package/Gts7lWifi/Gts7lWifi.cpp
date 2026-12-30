@@ -51,6 +51,7 @@ constexpr uint32_t messageInterrupt = 32 + 141;                        // PCIe �
 IOBufferMemoryDescriptor *windowMemory, *tableMemory;
 struct wifi_window window;
 IOSimpleLock *windowLock;
+uint64_t longestHeld;                                                  // 找空位时关着中断，这是最长的一次，计数器的读数
 unsigned mode;
 SmmuBank bank;                                                         // 网卡用的映射表
 
@@ -180,7 +181,9 @@ void release(void *pointer) {
 
 void *takeShared(size_t bytes, uint64_t *bus) {
   const IOInterruptState state = IOSimpleLockLockDisableInterrupt(windowLock);
+  const uint64_t start = mach_absolute_time();
   const int64_t unit = wifi_window_take(&window, bytes);
+  longestHeld = max(longestHeld, mach_absolute_time() - start);
   IOSimpleLockUnlockEnableInterrupt(windowLock, state);
   if (unit < 0) { LOG("no shared memory for %zu bytes, %u KiB in use", bytes, window.used); return nullptr; }
   uint8_t *address = window.base + unit * WIFI_UNIT;
@@ -306,8 +309,10 @@ void scanned() {
     }
     if (now >= nextReport) {
       nextReport = now + 20000;
-      LOG("stage %u, %u scans, %u networks, %u frames, error %d, shared memory %u KiB (most %u), %llu interrupts, %llu rounds", stage, nw_wifi_stats.scans,
-          nw_wifi_stats.bss_seen, nw_wifi_stats.frames, nw_wifi_stats.last_err, window.used, window.most, armcpu_spi_count(messageInterrupt), rounds);
+      uint64_t held;
+      absolutetime_to_nanoseconds(longestHeld, &held);
+      LOG("stage %u, %u scans, %u networks, %u frames, error %d, shared memory %u KiB (most %u, longest search %llu us), %llu interrupts, %llu rounds", stage, nw_wifi_stats.scans,
+          nw_wifi_stats.bss_seen, nw_wifi_stats.frames, nw_wifi_stats.last_err, window.used, window.most, held / 1000, armcpu_spi_count(messageInterrupt), rounds);
       if (stage < ready) { pcie::logErrors(); logFaults(); }
     }
     if (mode == 2 && stage == ready && now >= nextScan) {
