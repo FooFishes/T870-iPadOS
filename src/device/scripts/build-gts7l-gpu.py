@@ -157,7 +157,7 @@ def main():
         check_object(target.read_bytes(), target.name)
         return target
 
-    sources = [SOURCE / f'{name}.c' for name in ('GpuStreams', 'GpuCore', 'SecureFirmware')] + [folders[name] / f'{file}.c' for name, files in KITS.items() for file in files]
+    sources = [SOURCE / f'{name}.c' for name in ('GpuStreams', 'GpuCore', 'GpuSpeed', 'SecureFirmware')] + [folders[name] / f'{file}.c' for name, files in KITS.items() for file in files]
     with ThreadPoolExecutor(8) as pool:
         jobs = [pool.submit(cpp, path) for path in [*(SOURCE / f'{name}.cpp' for name in OWN), *(driver / f'{name}.cpp' for name in SHARED)]]
         jobs += [pool.submit(c, path) for path in sources]

@@ -259,12 +259,13 @@ void Gts7lBacklight::work() {
   }
 }
 
-// 熄屏时关掉背光，亮屏时恢复成系统请求的亮度
+// 熄屏时关掉背光，有画面时恢复成系统请求的亮度
 void Gts7lBacklight::setPower(bool on) {
   IOLockLock(lock);
   const unsigned failed = state.failures;
-  if (state.power(microseconds(), on)) {
+  if (state.power(on)) {
     LOG("screen %s, brightness %u", on ? "on" : "off", state.target);
+    if (on && state.early) LOG("%u brightness requests came before the picture, the first one %llu ms before", state.early, (microseconds() - state.earlySince) / 1000);
     if (failed) LOG("trying again after %u failures", failed);
     changed();
   }
@@ -286,8 +287,7 @@ IOReturn Gts7lBacklight::setProperties(OSObject *properties) {
     if (show) LOG("request %llu: brightness %lld%s, fade %llu ms, now %u, %llu sent", requests, inNits ? value >> 16 : value, inNits ? " nits" : "", length / 1000, state.panel,
                   sent);
     asked = value;
-    if (state.request(microseconds(), inNits ? backlight_level_for_nits(value) : backlight_level(value), min(length, longestFade)))
-      LOG("screen on, asked for brightness %u", state.target);
+    state.request(microseconds(), inNits ? backlight_level_for_nits(value) : backlight_level(value), min(length, longestFade));
     changed();
   } else if (show) {
     // 其他属性只是附带的信息，不产生效果
