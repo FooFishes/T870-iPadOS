@@ -103,10 +103,19 @@ unsigned long FigCaptureStreamGetClassID(void);
 
 CMClockRef CMClockGetHostTimeClock(void);
 CMTime CMClockMakeHostTimeFromSystemUnits(uint64_t);
+CMTime CMTimeMakeFromDictionary(CFDictionaryRef);
 void CMSetAttachment(CFTypeRef target, CFStringRef key, CFTypeRef value, uint32_t mode);
 enum { kCMAttachmentMode_ShouldNotPropagate = 0, kCMAttachmentMode_ShouldPropagate = 1 };
 OSStatus CMVideoFormatDescriptionCreate(CFAllocatorRef, uint32_t type, int32_t width, int32_t height, CFDictionaryRef, CMFormatDescriptionRef *);
 CFTypeRef CMSampleBufferGetImageBuffer(CMSampleBufferRef);
+CFTypeRef CMSampleBufferGetDataBuffer(CMSampleBufferRef);
+CMTime CMSampleBufferGetPresentationTimeStamp(CMSampleBufferRef);
+CFIndex CMSampleBufferGetNumSamples(CMSampleBufferRef);
+size_t CMSampleBufferGetTotalSampleSize(CMSampleBufferRef);
+CMFormatDescriptionRef CMSampleBufferGetFormatDescription(CMSampleBufferRef);
+uint32_t CMFormatDescriptionGetMediaType(CMFormatDescriptionRef);
+typedef struct { double rate; uint32_t format, flags, packet_bytes, packet_frames, frame_bytes, channels, bits, reserved; } AudioStreamBasicDescription;
+const AudioStreamBasicDescription *CMAudioFormatDescriptionGetStreamBasicDescription(CMFormatDescriptionRef);
 CFTypeRef CMGetAttachment(CFTypeRef target, CFStringRef key, uint32_t *mode);      // 不增加引用
 
 typedef const struct __IOSurface *IOSurfaceRef;

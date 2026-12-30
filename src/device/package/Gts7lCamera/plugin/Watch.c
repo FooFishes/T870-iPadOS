@@ -5,6 +5,7 @@
 #include "Encoder.h"
 #include "Link.h"
 #include "Metal.h"
+#include "Movie.h"
 #include "Objc.h"
 #include "Photo.h"
 #include "Values.h"
@@ -99,6 +100,7 @@ void watch_start(void) {
     codecs_start();
     encoder_start();
     photo_start();
+    movie_start();
     link_log("watching CMCapture%s", method ? "" : ", its camera node was not found");
   }
   pthread_mutex_unlock(&lock);

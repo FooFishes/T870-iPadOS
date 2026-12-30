@@ -17,3 +17,13 @@ void *method_setImplementation(const void *method, void *code);
 
 // 没有参数的方法。对象为空时返回空
 static inline object send(object target, const char *name) { return target ? ((object (*)(object, selector))objc_msgSend)(target, sel_registerName(name)) : NULL; }
+
+// 换掉一个类自己的方法，old 得到原来的。找不到时返回假，什么也不改
+static inline bool replace_method(const char *class_name, const char *name, void *code, void **old) {
+  object class = objc_getClass(class_name);
+  const void *method = class ? class_getInstanceMethod(class, sel_registerName(name)) : NULL;
+  if (!method) return false;
+  *old = method_getImplementation(method);
+  method_setImplementation(method, code);
+  return true;
+}

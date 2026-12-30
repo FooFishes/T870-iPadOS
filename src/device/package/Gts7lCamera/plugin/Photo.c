@@ -51,17 +51,8 @@ static void show_photo(object self, selector name, CMSampleBufferRef photo, obje
   deliver(self, name, photo, input);
 }
 
-static bool replace(const char *class_name, const char *name, void *code, void **old) {
-  object class = objc_getClass(class_name);
-  const void *method = class ? class_getInstanceMethod(class, sel_registerName(name)) : NULL;
-  if (!method) return false;
-  *old = method_getImplementation(method);
-  method_setImplementation(method, code);
-  return true;
-}
-
 void photo_start(void) {
-  const bool wanted = replace("BWStillImageCoordinatorNode", "captureStillImageNowWithSettings:", (void *)show_request, (void **)&capture);
-  const bool given = replace("BWStillImageSampleBufferSinkNode", "renderSampleBuffer:forInput:", (void *)show_photo, (void **)&deliver);
+  const bool wanted = replace_method("BWStillImageCoordinatorNode", "captureStillImageNowWithSettings:", (void *)show_request, (void **)&capture);
+  const bool given = replace_method("BWStillImageSampleBufferSinkNode", "renderSampleBuffer:forInput:", (void *)show_photo, (void **)&deliver);
   if (!wanted || !given) link_log("photos will not be logged (%d, %d)", wanted, given);
 }
