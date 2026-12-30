@@ -171,6 +171,11 @@ struct raw_summary raw_look(const uint8_t *data, uint32_t width, uint32_t height
   return s;
 }
 
+uint32_t frame_lines_for(uint32_t lines_30, uint32_t rate) {
+  const uint64_t most = lines_30 > 0x7fff ? 0xffff : 2 * lines_30, lines = rate ? (lines_30 * 30000ull + rate / 2) / rate : lines_30;
+  return lines < lines_30 ? lines_30 : (uint32_t)(lines > most ? most : lines);
+}
+
 uint32_t exposure_limit(uint32_t lines, uint32_t frame_lines, uint32_t margin) {
   const uint32_t most = frame_lines > margin ? frame_lines - margin : 1;
   return !lines ? 1 : lines > most ? most : lines;

@@ -71,6 +71,8 @@ uint32_t received_row(const uint8_t *data, uint32_t width, uint32_t height, uint
 struct raw_summary { uint16_t mean[4], low, high, detail; };
 struct raw_summary raw_look(const uint8_t *data, uint32_t width, uint32_t height, uint32_t row);
 
+// 一帧的总行数，由它决定帧率。rate 是每千秒多少帧；lines_30 是每秒 30 帧时的，最多加倍，也就是最低 15 帧
+uint32_t frame_lines_for(uint32_t lines_30, uint32_t rate);
 // 曝光不能超过一帧的行数，也不能是 0
 uint32_t exposure_limit(uint32_t lines, uint32_t frame_lines, uint32_t margin);
 #ifdef __cplusplus

@@ -5,4 +5,6 @@
 #include "Apple.h"
 
 enum notice { NOTICE_NO_FRAMES, NOTICE_PHOTO_FAILED };
-void notify(CMBaseObjectRef stream, enum notice what);       // 在别的线程上发出，可以在任何地方调用
+// 在别的线程上按顺序发出，可以在任何地方调用。number：断流时是哪一次采集，照片失败时是第几张。
+// 等到要发的时候，应用可能已经重新开始采集。迟到的断流通知会使系统放弃好好的新采集，所以发出之前再核对一次，过期的不发
+void notify(CMBaseObjectRef stream, enum notice what, uint32_t number);

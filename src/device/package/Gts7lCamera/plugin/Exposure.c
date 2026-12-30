@@ -24,7 +24,7 @@ void exposure_setup(struct exposure *e, const struct camera_stream *s) {
 void exposure_slowest(struct exposure *e, uint32_t rate) {
   const struct camera_stream *s = &e->limits;
   const uint32_t margin = s->frame_lines > s->exposure_max ? s->frame_lines - s->exposure_max : 0;
-  e->longest = rate && rate < 30 ? s->frame_lines * 30 / (rate < 15 ? 15 : rate) - margin : s->exposure_max;
+  e->longest = rate && rate < 30000 ? (uint32_t)(s->frame_lines * 30000ull / (rate < 15000 ? 15000 : rate)) - margin : s->exposure_max;
 }
 
 struct develop_gains exposure_gains(const struct exposure *e) {

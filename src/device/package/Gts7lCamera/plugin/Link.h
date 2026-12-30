@@ -14,5 +14,6 @@ int link_start(uint32_t stream, uint32_t *number);
 void link_stop(uint32_t number);
 enum { LINK_NOTHING_YET = (int)0xe00002d6 };   // kIOReturnTimeout。其他错误都表示不会再有画面
 int link_wait(uint32_t number, struct camera_frame *frame);
-void link_exposure(uint32_t number, uint32_t lines, uint32_t gain);
+void link_done(uint32_t number);               // 读完了这一帧。采集停止之后也要归还，否则下一次采集不能开始
+void link_exposure(uint32_t number, uint32_t lines, uint32_t gain, uint32_t rate);
 const uint8_t *link_buffer(uint32_t index);

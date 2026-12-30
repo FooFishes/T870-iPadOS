@@ -91,9 +91,13 @@ int link_wait(uint32_t number, struct camera_frame *frame) {
   size_t size = sizeof(*frame);
   return IOConnectCallMethod(connection, CAMERA_WAIT, &value, 1, NULL, 0, NULL, NULL, frame, &size);
 }
-void link_exposure(uint32_t number, uint32_t lines, uint32_t gain) {
-  const uint64_t values[3] = {number, lines, gain};
-  IOConnectCallMethod(connection, CAMERA_EXPOSURE, values, 3, NULL, 0, NULL, NULL, NULL, NULL);
+void link_done(uint32_t number) {
+  const uint64_t value = number;
+  IOConnectCallMethod(connection, CAMERA_DONE, &value, 1, NULL, 0, NULL, NULL, NULL, NULL);
+}
+void link_exposure(uint32_t number, uint32_t lines, uint32_t gain, uint32_t rate) {
+  const uint64_t values[4] = {number, lines, gain, rate};
+  IOConnectCallMethod(connection, CAMERA_EXPOSURE, values, 4, NULL, 0, NULL, NULL, NULL, NULL);
 }
 
 // 内核在 CAMERA_START 之后才有缓冲区，第一次用到时再映射

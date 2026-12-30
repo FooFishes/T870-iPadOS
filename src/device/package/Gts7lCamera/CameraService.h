@@ -12,7 +12,7 @@ struct CameraSource {
   // buffers 分配之后不再改变，所以可以长期映射给硬件。返回之后随时可以调用 camera_frame_done
   IOReturn (*start)(uint32_t stream, IOBufferMemoryDescriptor *const buffers[CAMERA_BUFFERS]);
   void (*stop)();                                    // 返回之后不再写缓冲区
-  void (*exposure)(uint32_t lines, uint32_t gain);
+  void (*exposure)(uint32_t lines, uint32_t gain, uint32_t rate);        // rate：每千秒多少帧
 };
 
 bool camera_publish(const CameraSource *source);     // 一个镜头也没有时不登记，返回假。失败时什么也不留下，可以再试

@@ -23,3 +23,11 @@ void turn_stopped(struct turns *t) { t->phase = TURN_FREE; }
 bool turn_running(const struct turns *t, const void *owner, uint32_t number) {
   return t->phase == TURN_RUNNING && t->owner == owner && t->number == number;
 }
+
+void lease_give(struct lease *l, const void *owner, uint32_t number, int buffer) { *l = (struct lease){owner, number, buffer}; }
+
+bool lease_return(struct lease *l, const void *owner, uint32_t number) {
+  if (!l->number || l->owner != owner || (number && number != l->number)) return false;
+  *l = (struct lease){0};
+  return true;
+}

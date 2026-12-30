@@ -233,6 +233,10 @@ int main(void) {
   CHECK(frame_done(&q) == 0 && q.writing == 1 && q.next == -1);
   q.next = 3;
   CHECK(frame_done(&q) == 1 && q.writing == 3);
+  // 每秒 30、15、24、25、29.97、20 帧；太高和太低的都收在范围里
+  CHECK(frame_lines_for(2530, 30000) == 2530 && frame_lines_for(2530, 15000) == 5060 && frame_lines_for(2530, 24000) == 3163 && frame_lines_for(2530, 25000) == 3036);
+  CHECK(frame_lines_for(2530, 29970) == 2533 && frame_lines_for(2530, 20000) == 3795 && frame_lines_for(2530, 60000) == 2530 && frame_lines_for(2530, 1000) == 5060);
+  CHECK(frame_lines_for(2530, 0) == 2530 && frame_lines_for(40000, 1) == 0xffff);
   CHECK(exposure_limit(0, 2530, 6) == 1 && exposure_limit(9000, 2530, 6) == 2524 && exposure_limit(100, 2530, 6) == 100);
 
   enum { width = 1296, height = 972, plain = width / 4 * 5, padded = (plain + 15) / 16 * 16 };
