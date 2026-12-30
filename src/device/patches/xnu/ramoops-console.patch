@@ -12,7 +12,7 @@
  kern_return_t serial_irq_enable(serial_device_t device);
 --- a/pexpert/arm/pe_serial.c
 +++ b/pexpert/arm/pe_serial.c
-@@ -740,6 +740,220 @@
+@@ -740,6 +740,227 @@
  	const char *str,
  	struct pe_serial_functions *fns);
  
@@ -199,12 +199,17 @@
 +ramoops_newest(uint8_t *bytes, size_t room)
 +{
 +	const uint64_t sent = __atomic_load_n(&ramoops_sent, __ATOMIC_ACQUIRE);
-+	uint32_t start, count;
++	uint32_t start, count = ramoops_capacity;
 +
 +	if (ramoops_zone == NULL || (start = ramoops_zone->start) >= ramoops_capacity) {
 +		return 0;
 +	}
-+	count = (uint32_t)MIN(MIN(sent, room), ramoops_capacity);
++	if (count > room) {
++		count = (uint32_t)room;
++	}
++	if (count > sent) {
++		count = (uint32_t)sent;
++	}
 +	for (uint32_t i = 0, at = (start + (ramoops_capacity - count)) % ramoops_capacity; i < count; i++) {
 +		bytes[i] = ramoops_zone->data[at];
 +		at = (at + 1 == ramoops_capacity) ? 0 : at + 1;
@@ -216,8 +221,10 @@
 +size_t
 +ramoops_oldest(const uint8_t **bytes)
 +{
++	const uint64_t sent = __atomic_load_n(&ramoops_sent, __ATOMIC_ACQUIRE);
++
 +	*bytes = ramoops_head;
-+	return (size_t)MIN(__atomic_load_n(&ramoops_sent, __ATOMIC_ACQUIRE), sizeof(ramoops_head));
++	return sent < sizeof(ramoops_head) ? (size_t)sent : sizeof(ramoops_head);
 +}
 +
 +/* The display driver calls this when it takes the framebuffer over. */
@@ -233,7 +240,7 @@
  static void
  register_serial_functions(struct pe_serial_functions *fns)
  {
-@@ -819,11 +1033,15 @@
+@@ -819,11 +1040,15 @@
  		return gPESF != NULL;
  	}
  
