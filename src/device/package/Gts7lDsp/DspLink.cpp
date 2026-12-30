@@ -72,6 +72,22 @@ void Link::logCrash() {
   line[n] = 0;
   LOG("%s: crash reason: %s", facts->name, n ? line : "(empty)");
 }
+// 没有就绪时，看它在公共内存里建了什么，可以知道启动走到了哪里
+void Link::logItems() {
+  char line[200];
+  const unsigned hosts[2] = {facts->host, SMEM_GLOBAL};
+  for (const unsigned host : hosts) {
+    int at = 0;
+    for (unsigned item = 0; item < shared.items; item++) {
+      uint32_t offset, size;
+      if (!smem_find(&shared, host, item, &offset, &size)) continue;
+      at += snprintf(line + at, sizeof line - at, " %u:%u", item, size);
+      if (at > 180) { LOG("%s: items with %x:%s", facts->name, host, line); at = 0; }
+    }
+    if (at) LOG("%s: items with %x:%s", facts->name, host, line);
+  }
+  if (stateIn) LOG("%s: its state block: %08x %08x %08x %08x %08x", facts->name, stateIn[0], stateIn[1], stateIn[2], stateIn[3], stateIn[4]);
+}
 void Link::checkState() {
   uint32_t state = 0;
   if (stateIn && stateOut && smp2p_answer_restart(stateOut, stateIn)) kick(facts->client, signalState);
@@ -87,10 +103,11 @@ bool Link::waitReady(unsigned milliseconds) {
   for (unsigned i = 0; i < milliseconds; i += 10) {
     if (running(&state)) break;
     if (state & SMP2P_FATAL) break;
+    if (i == 500) logItems();
     IOSleep(10);
   }
   checkState();
-  if (!(state & SMP2P_READY) || state & SMP2P_FATAL) { LOG("%s: not ready after %u ms, state %x", facts->name, milliseconds, state); logCrash(); return false; }
+  if (!(state & SMP2P_READY) || state & SMP2P_FATAL) { LOG("%s: not ready after %u ms, state %x", facts->name, milliseconds, state); logCrash(); logItems(); return false; }
   // 处理器自己提出供电请求之后，我们的就可以撤销
   for (unsigned i = 0; i < 2000 && !(state & SMP2P_HANDOVER); i += 10) { IOSleep(10); running(&state); }
   checkState();

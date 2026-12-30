@@ -39,6 +39,7 @@ struct Link {
   bool waitReady(unsigned milliseconds);
   bool running(uint32_t *state);      // 是否已经在运行
   void logCrash();
+  void logItems();
   bool openGlink();
   DspChannel *open(const char *name, const struct glink_need *need, unsigned groups, DspReceive receive, void *context);
   bool openNetwork();
