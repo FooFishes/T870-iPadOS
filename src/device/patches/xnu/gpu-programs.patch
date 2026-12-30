@@ -1,0 +1,22 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4349,10 +4349,17 @@
+ 		while (at[length] && at[length] != ',') {
+ 			++length;
+ 		}
++		/* The first entry that fits decides. "*" fits every process, and "-name" leaves that process to the sandbox. */
++		const bool refused = at[0] == '-';
++		at += refused;
++		length -= refused;
++		if (length == 1 && at[0] == '*') {
++			return !refused;
++		}
+ 		/* A process name holds 16 characters, so a longer entry is compared by its first 16. */
+ 		if (length && 0 == strncmp(name, at, length < sizeof(name) - 1 ? length : sizeof(name) - 1)
+ 		    && (length >= sizeof(name) - 1 || name[length] == 0)) {
+-			return true;
++			return !refused;
+ 		}
+ 		at += length + (at[length] == ',' ? 1 : 0);
+ 	}

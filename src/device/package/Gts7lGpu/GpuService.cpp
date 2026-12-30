@@ -470,10 +470,10 @@ bool gpu_service_publish_metal() {
   IOService *provider = native_adreno_published_service(), *accelerator = provider ? native_adreno_accelerator_allocate() : nullptr;
   OSDictionary *properties = OSDictionary::withCapacity(3);
   bool ok = accelerator && properties;
-  // 原版沙盒规则里没有这个驱动，只有名单里的进程能打开 GPU（内核补丁 zzw-native-adreno-sandbox-grant.patch，名称比较前 16 个字符）。
-  // 这里是绘制界面要用到的进程；mediaserverd 暂不列入。启动参数 gts7l-gpu-clients 可以换成别的名单
-  static char clients[256] = "backboardd,SpringBoard,WidgetRenderer_Default,PhotosPosterProvider,CollectionsPoster,PosterBoard,iconservicesagent,Preferences,"
-                             "MobileSlideShow,com.apple.WebKit.GPU,MobileSafari";
+  // 原版沙盒规则里没有这个驱动，由名单决定谁能打开 GPU（内核补丁 zzw-native-adreno-sandbox-grant.patch 和 gpu-programs.patch，
+  // 名称比较前 16 个字符）。原版系统允许所有程序使用 GPU，这里也一样；mediaserverd 用到插件不支持的格式，会反复崩溃，暂时排除。
+  // 启动参数 gts7l-gpu-clients 可以换成别的名单
+  static char clients[256] = "-mediaserverd,*";
   PE_parse_boot_argn("gts7l-gpu-clients", clients, sizeof clients);
   const char *const values[][2] = {{"MetalPluginName", "NativeAdrenoMetal"}, {"MetalPluginClassName", "NativeAdrenoMetalDevice"},
                                    {"NativeSandboxGrantProcess", clients}};
