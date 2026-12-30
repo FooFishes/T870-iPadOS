@@ -92,23 +92,6 @@ int main(void) {
   }
   struct double_tap d = {0};
   CHECK(!touch_double_tap(&d, c, 2, 1000) && !touch_double_tap(&d, c, 0, 1050) && !touch_double_tap(&d, c, 1, 1200) && !touch_double_tap(&d, c, 0, 1250));
-  // 方向：每次只置一位，四个方向各不相同，转四次回到原处；描述符正好描述 1 字节
-  for (unsigned q = 0; q < 8; q++) {
-    const uint8_t now = facing_report(q);
-    CHECK(now && !(now & (now - 1)) && !(now & 0xE1) && now == facing_report(q + 4));
-    for (unsigned other = q + 1; other < q + 4; other++) CHECK(now != facing_report(other));
-  }
-  int depth = 0, bits = 0, size = 0, number = 0;
-  for (size_t i = 0; i < facing_descriptor_size; i += 1 + (facing_descriptor[i] & 3)) {
-    // 最后一项（结束集合）没有数据，后面也没有字节可读
-    const uint8_t item = facing_descriptor[i] & 0xfc, value = facing_descriptor[i] & 3 ? facing_descriptor[i + 1] : 0;
-    if (item == 0xa0) depth++;
-    if (item == 0xc0) depth--;
-    if (item == 0x74) size = value;
-    if (item == 0x94) number = value;
-    if (item == 0x80) bits += size * number;
-  }
-  CHECK(!depth && bits == 8);
   printf("%s：%d 项检查，%d 项失败\n", failures ? "FAIL" : "PASS", checks, failures);
   return failures != 0;
 }

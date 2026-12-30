@@ -1,6 +1,6 @@
 // SM-T870 的触摸屏驱动：从 NT36523 读出手指数据，作为内置触摸屏交给 iPadOS。
 //
-// 向系统发布三个 HID 设备，触摸屏、按键和设备方向，由系统自带的 IOHIDEventDriver 解释（描述符见 TouchReport.h）。
+// 向系统发布两个 HID 设备，触摸屏和按键，由系统自带的 IOHIDEventDriver 解释（描述符见 TouchReport.h）。
 // 系统没有给这类内置触摸屏的匹配项，这里补一条。边缘手势需要的标记见 EdgeMarker。
 //
 // 启动参数
@@ -55,6 +55,7 @@ extern "C" void gts7l_pen_stroke(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t
 extern "C" void gts7l_pen_button(uint32_t x, uint32_t y);
 extern "C" void gts7l_pen_hover(bool on);
 extern "C" void gts7l_cover(bool closed);
+extern "C" void gts7l_motion_turn(void);             // Gts7lMotion，没有加速度计时转 90 度
 extern "C" uintptr_t gts7l_event_driver_vtable[];   // IOHIDEventDriver 的虚函数表，由构建脚本绑定
 
 // ---- 交给系统的设备 ----
@@ -123,9 +124,8 @@ OSDefineMetaClassAndStructors(Gts7lTouchController, IOService)
 
 namespace {
 constexpr Gts7lHidPanel::Kind screenKind = {"Tab S7 Touch Screen", touch_descriptor, &touch_descriptor_size, TOUCH_REPORT_SIZE},
-  buttonsKind = {"Tab S7 Buttons", button_descriptor, &button_descriptor_size, 1},
-  facingKind = {"Tab S7 Orientation", facing_descriptor, &facing_descriptor_size, 1};
-Gts7lHidPanel *screen, *buttons, *facing;
+  buttonsKind = {"Tab S7 Buttons", button_descriptor, &button_descriptor_size, 1};
+Gts7lHidPanel *screen, *buttons;
 struct touch_tracker tracker;
 struct palm_filter palms;
 struct double_tap taps;
@@ -225,22 +225,10 @@ void demonstrate() {
 
 }  // namespace
 
-namespace {
-// 真正的加速度计由 SLPI 处理器管理，那颗处理器还没有启动。目前同时按下两个音量键转 90 度
-void turn() {
-  static unsigned quarter;
-  const uint8_t none = 0, now = facing_report(++quarter);
-  if (!facing) return;
-  facing->send(&none, 1);
-  facing->send(&now, 1);
-  LOG("turned to %u degrees", (quarter & 3) * 90);
-}
-}  // namespace
-
 extern "C" void gts7l_buttons(uint8_t pressed) {
   constexpr uint8_t both = BUTTON_VOLUME_UP | BUTTON_VOLUME_DOWN;
   static uint8_t before;
-  if ((pressed & both) == both && (before & both) != both) turn();
+  if ((pressed & both) == both && (before & both) != both) gts7l_motion_turn();
   before = pressed;
   if (buttons) buttons->send(&pressed, 1);
 }
@@ -396,8 +384,7 @@ bool publish() {
   if (!controller) return false;
   screen = Gts7lHidPanel::publish(controller, screenKind);
   buttons = Gts7lHidPanel::publish(controller, buttonsKind);
-  facing = Gts7lHidPanel::publish(controller, facingKind);
-  LOG("touch screen %s, buttons %s, orientation %s", screen ? "published" : "FAILED", buttons ? "published" : "FAILED", facing ? "published" : "FAILED");
+  LOG("touch screen %s, buttons %s", screen ? "published" : "FAILED", buttons ? "published" : "FAILED");
   return screen && buttons;
 }
 
