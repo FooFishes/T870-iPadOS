@@ -8,7 +8,8 @@
 //   开头是 “restart type …”    内核自己重启的，后面是 panic 信息和控制台日志
 //   开头是 “no record”         没有经过内核就停了，也就是硬件复位或断电
 // 每次开机把上一次的记录存成普通文件 /private/var/gts7l-last.txt，确实写进磁盘以后才清掉。在那之前又重启时，两条都留着（LastRecord.h）。
-// 最后记录只装得下最近几分钟，启动阶段的日志会被后来的挤掉，所以开机一分钟时把那时的控制台另存一份 /private/var/gts7l-start.txt。
+// 最后记录只装得下最近几分钟，启动阶段的日志会被后来的挤掉。控制台补丁把这次开机最早的 256 KiB 另外留在内存里，
+// 开机一分钟以后存成 /private/var/gts7l-start.txt；数据卷挂载得晚、写得慢都不影响它的内容。两份日志都不含上一次开机的部分。
 //
 // 启动参数
 //   gts7l-last=1        启用
@@ -20,7 +21,8 @@
 extern "C" {
 #include <kern/thread.h>
 #include <sys/proc.h>
-vm_offset_t ml_io_map_wcomb (vm_offset_t physical, vm_size_t size);
+size_t ramoops_newest (uint8_t *bytes, size_t room);   // patches/xnu/ramoops-console.patch，这次开机最新的日志，最多 room 字节
+size_t ramoops_oldest (const uint8_t **bytes);         // 同上，这次开机最早的日志，一直在内存里
 extern char  *debug_buf_base, *debug_buf_ptr;  // osfmk/kern/debug.h，panic 信息
 size_t gts7l_ufs_record_size (void);
 bool   gts7l_ufs_record_read (void *bytes);
@@ -30,13 +32,6 @@ bool   gts7l_ufs_record_write (void (*fill)(uint8_t *bytes, size_t length), bool
 #define LOG(format, ...) IOLog ("Gts7lPlatform: " format "\n", ##__VA_ARGS__)
 
 namespace {
-struct Console {  // 与 patches/xnu/ramoops-console.patch 相同
-  uint32_t  signature, start, size;
-  uint8_t   data[];
-};
-
-const volatile Console  *console;
-uint32_t                capacity;
 struct last_gate        turn;
 bool                    unsaved;          // 前一半还放着上一次的记录，没有存成文件。两个线程都会用，只用原子操作
 unsigned                restartType;
@@ -55,16 +50,6 @@ void empty (uint8_t *bytes, size_t length)
   memset (bytes, '\n', length);
   const int  used = scnprintf (reinterpret_cast<char *> (bytes), length, "no record, boot %llx", mach_absolute_time ());
   bytes[used] = '\n';
-}
-
-// 控制台最后的内容，最多 room 字节。返回复制了多少
-size_t copyConsole (uint8_t *bytes, size_t room)
-{
-  if (!console || console->start >= capacity || console->size > capacity) { return 0; }
-  uint32_t  want = console->size, start = console->start;
-  if (want > room) { want = static_cast<uint32_t> (room); }
-  for (uint32_t i = 0, at = (start + capacity - want) % capacity; i < want; i++, at = at + 1 == capacity ? 0 : at + 1) { bytes[i] = console->data[at]; }
-  return want;
 }
 
 // 存成普通文件。数据分区由 launchd 启动前的补丁挂载，之前打不开这个文件
@@ -87,10 +72,11 @@ bool save (const uint8_t *bytes, size_t length)
   return !error;
 }
 
-void saveStart (uint8_t *bytes, size_t size)
+void saveStart ()
 {
   if (const unsigned now = seconds (); now < 60) { IOSleep ((60 - now) * 1000); }
-  const size_t  length = copyConsole (bytes, size);
+  const uint8_t  *bytes;
+  const size_t   length = ramoops_oldest (&bytes);
   if (length == 0) { return; }
   const int  error = write ("/private/var/gts7l-start.txt", bytes, length);
   LOG ("log of the start %s, %lu bytes (%d)", error ? "NOT saved" : "saved", length, error);
@@ -135,8 +121,8 @@ void prepare (void *mode, wait_result_t)
     IOSleep (10000);
     panic ("gts7l-last=2: test");
   }
-  saveStart (bytes, size);
   IOFreeData (bytes, 3 * size);
+  saveStart ();
 }
 
 // 前一半若还有上一次的记录，原样留着：这块内存只有这里和 copySource 会改
@@ -159,7 +145,7 @@ void fill (uint8_t *bytes, size_t length)
   used += panicked;
   used += scnprintf (text + used, length - used, LAST_CONSOLE);
 
-  used += copyConsole (bytes + used, length - used);
+  used += ramoops_newest (bytes + used, length - used);
   memset (bytes + used, '\n', length - used);
 }
 }
@@ -193,14 +179,8 @@ extern "C" void gts7l_last_write (unsigned type, const char *cause, const char *
 
 extern "C" void gts7l_last_start (void)
 {
-  uint32_t  mode = 0, size = 0x40000;
-  uint64_t  base = 0;
+  uint32_t  mode = 0;
   if (!PE_parse_boot_argn ("gts7l-last", &mode, sizeof (mode)) || !mode) { return; }
-  if (PE_parse_boot_argn ("ramoops", &base, sizeof (base)) && base) {
-    PE_parse_boot_argn ("ramoops-size", &size, sizeof (size));
-    console = reinterpret_cast<const volatile Console *> (ml_io_map_wcomb (base, size));
-    capacity = size - static_cast<uint32_t> (sizeof (Console));
-  }
   thread_t  thread;
   if (kernel_thread_start (prepare, reinterpret_cast<void *> (static_cast<uintptr_t> (mode == 2)), &thread) == KERN_SUCCESS) { thread_deallocate (thread); }
 }

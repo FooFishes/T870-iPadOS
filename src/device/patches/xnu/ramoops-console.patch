@@ -12,7 +12,7 @@
  kern_return_t serial_irq_enable(serial_device_t device);
 --- a/pexpert/arm/pe_serial.c
 +++ b/pexpert/arm/pe_serial.c
-@@ -740,6 +740,184 @@
+@@ -740,6 +740,220 @@
  	const char *str,
  	struct pe_serial_functions *fns);
  
@@ -43,6 +43,8 @@
 +
 +static volatile struct ramoops_zone *ramoops_zone;
 +static uint32_t ramoops_capacity;
++static uint8_t  ramoops_head[0x40000];  /* the first output of this start, which the zone overwrites later */
++static uint64_t ramoops_sent;           /* bytes written by this start; the zone may still hold older ones before them */
 +static volatile uint32_t *ramoops_pixels;
 +static uint32_t ramoops_stride, ramoops_width, ramoops_columns, ramoops_rows;
 +static uint32_t ramoops_column, ramoops_row;
@@ -118,6 +120,10 @@
 +		ramoops_zone->size = ramoops_zone->size + 1;
 +	}
 +	__builtin_arm_dsb(DSB_SY);
++	if (ramoops_sent < sizeof(ramoops_head)) {
++		ramoops_head[ramoops_sent] = c;
++	}
++	__atomic_store_n(&ramoops_sent, ramoops_sent + 1, __ATOMIC_RELEASE);
 +
 +	if (ramoops_pixels != NULL && !ramoops_screen_released) {
 +		ramoops_draw(c);
@@ -184,6 +190,36 @@
 +	return true;
 +}
 +
++/*
++ * For the driver that saves the log in the flash. Both return only what this start wrote: the newest bytes, up to
++ * room of them, and the first ones, which stay in memory and never change.
++ */
++size_t ramoops_newest(uint8_t *bytes, size_t room);
++size_t
++ramoops_newest(uint8_t *bytes, size_t room)
++{
++	const uint64_t sent = __atomic_load_n(&ramoops_sent, __ATOMIC_ACQUIRE);
++	uint32_t start, count;
++
++	if (ramoops_zone == NULL || (start = ramoops_zone->start) >= ramoops_capacity) {
++		return 0;
++	}
++	count = (uint32_t)MIN(MIN(sent, room), ramoops_capacity);
++	for (uint32_t i = 0, at = (start + (ramoops_capacity - count)) % ramoops_capacity; i < count; i++) {
++		bytes[i] = ramoops_zone->data[at];
++		at = (at + 1 == ramoops_capacity) ? 0 : at + 1;
++	}
++	return count;
++}
++
++size_t ramoops_oldest(const uint8_t **bytes);
++size_t
++ramoops_oldest(const uint8_t **bytes)
++{
++	*bytes = ramoops_head;
++	return (size_t)MIN(__atomic_load_n(&ramoops_sent, __ATOMIC_ACQUIRE), sizeof(ramoops_head));
++}
++
 +/* The display driver calls this when it takes the framebuffer over. */
 +void ramoops_release_screen(void);
 +void
@@ -197,7 +233,7 @@
  static void
  register_serial_functions(struct pe_serial_functions *fns)
  {
-@@ -819,11 +997,15 @@
+@@ -819,11 +1033,15 @@
  		return gPESF != NULL;
  	}
  

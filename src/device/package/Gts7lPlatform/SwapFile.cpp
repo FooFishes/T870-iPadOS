@@ -7,7 +7,8 @@
 //   gts7l-swap=1            启用。要同时有 kern.swap_all_apps=1 和 vm_compressor=4，内核才会使用交换文件
 //   gts7l-swap-test=<MiB>   只用于测试：从空闲内存里拿走这么多，两分钟以后还回去，等于换成一台内存更小的平板。
 //                           iPadOS 只换出应用的内存（kern.swap_all_apps），驱动自己占的内存从来不换出，
-//                           所以这期间要打开几个应用。每 10 秒写出从测试开始起换出、换入了多少页；一直是 0 就是没有用到交换文件
+//                           所以这期间要打开几个应用。每 10 秒写出从测试开始起换出、换入了多少页；一直是 0 就是没有用到交换文件。
+//                           它只说明交换文件有没有用到，不能说明换回来的数据对不对，也不能说明用起来卡不卡
 //   gts7l-swap-test-at=<秒> 开机多久以后开始测试，默认 90
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
@@ -25,6 +26,8 @@ void             vm_page_release (struct vm_page *page, boolean_t queuesLocked);
 void             gts7l_swap_start (void);
 }
 
+constexpr unsigned  perMiB = (1u << 20) / PAGE_MAX_SIZE;
+
 static bool HaveSwapFolder ()
 {
   vnode_t        folder  = nullptr;
@@ -35,26 +38,28 @@ static bool HaveSwapFolder ()
   return writable;
 }
 
-static void ReportSwap (unsigned taken)
+static void ReportSwap (unsigned taken)   // 页数
 {
   static uint64_t         outBefore, inBefore;
-  static bool             counting;
+  static unsigned         calls, countingFrom;     // 从第几次起有数，0 表示一直读不到
   vm_statistics64_data_t  now = {};
   mach_msg_type_number_t  size = HOST_VM_INFO64_COUNT;
+  calls++;
   if (vm_stats (&now, &size) != KERN_SUCCESS) { IOLog ("Gts7lPlatform: swap test: the counters cannot be read\n"); return; }
-  if (!counting) {
-    counting = true;
+  if (!countingFrom) {
+    countingFrom = calls;
     outBefore = now.swapouts;
     inBefore = now.swapins;
     IOLog ("Gts7lPlatform: swap test: begins, %llu pages were swapped out and %llu in before\n", outBefore, inBefore);
   }
-  IOLog ("Gts7lPlatform: swap test: %u MiB taken, %u free; %llu pages swapped out and %llu in since the test began; %u pages and %u segments may be swapped out\n",
-         taken, static_cast<unsigned> (ptoa_64 (vm_page_free_count) >> 20), now.swapouts - outBefore, now.swapins - inBefore, vm_page_donate_count, c_late_swapout_count);
+  IOLog ("Gts7lPlatform: swap test: %u pages (%u MiB) taken, %u MiB free; %llu pages swapped out and %llu in since the test began%s; %u pages and %u segments may be swapped out\n",
+         taken, taken / perMiB, static_cast<unsigned> (ptoa_64 (vm_page_free_count) >> 20), now.swapouts - outBefore, now.swapins - inBefore,
+         countingFrom > 1 ? " or later, the first counts could not be read" : "", vm_page_donate_count, c_late_swapout_count);
 }
 
 static void TestSwap (void *, wait_result_t)
 {
-  constexpr unsigned  perMiB = (1u << 20) / PAGE_MAX_SIZE;
+  constexpr unsigned  most = 64 * perMiB;      // 每 0.1 秒最多拿这么多，不长时间占住一个核心
   unsigned            wanted = 0, at = 90, taken = 0;
   PE_parse_boot_argn ("gts7l-swap-test", &wanted, sizeof (wanted));
   PE_parse_boot_argn ("gts7l-swap-test-at", &at, sizeof (at));
@@ -67,13 +72,14 @@ static void TestSwap (void *, wait_result_t)
   ReportSwap (0);
   for (unsigned tenth = 1; tenth <= 1200; tenth++) {
     // 拿到刚好低于 vm_page_free_min 为止：这时内核会叫醒回收线程，腾出来以后再接着拿。别人始终还有保留的页可用
-    while ((taken < wanted) && (vm_page_free_count >= vm_page_free_min) && ((pages[taken] = vm_page_grab ()) != nullptr)) { taken++; }
+    const unsigned  stop = min (wanted, taken + most);
+    while ((taken < stop) && (vm_page_free_count >= vm_page_free_min) && ((pages[taken] = vm_page_grab ()) != nullptr)) { taken++; }
     IOSleep (100);
-    if (tenth % 100 == 0) { ReportSwap (taken / perMiB); }
+    if (tenth % 100 == 0) { ReportSwap (taken); }
   }
   for (unsigned i = 0; i < taken; i++) { vm_page_release (pages[i], false); }
   IODelete (pages, struct vm_page *, wanted);
-  IOLog ("Gts7lPlatform: swap test: finished, the memory is given back\n");
+  IOLog ("Gts7lPlatform: swap test: %s, %u of %u pages were taken and are given back\n", taken ? "finished" : "NOT run, no memory was free", taken, wanted);
   ReportSwap (0);
 }
 
