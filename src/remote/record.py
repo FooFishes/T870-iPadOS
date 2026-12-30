@@ -4,6 +4,7 @@
   record.py 输出文件
 
 开头是 “restart type …” 时，后面是 panic 信息和控制台日志；“no record” 表示没有经过内核就停了，也就是硬件复位或断电。
+更早的一条还没有存成普通文件时，区域里有两条（Gts7lPlatform/LastRecord.h），新的在后一半，这里把它放到前面。
 日志里可能有设备信息，只留在本机。
 """
 import base64
@@ -36,9 +37,19 @@ def read():
     sys.exit('没有取到记录')
 
 
+def arrange(data):
+    half = len(data) // 2
+    older, newer = data[:half].rstrip(b'\n'), data[half:].rstrip(b'\n')
+    if newer.startswith(b'later restart type '):
+        return newer.removeprefix(b'later ') + b'\n---- earlier record, not saved to a file yet\n' + older + b'\n'
+    if older.startswith(b'restart type ') and newer.startswith(b'no record, boot '):   # 这次开机没有留下记录
+        return newer + b'\n---- earlier record, not saved to a file yet\n' + older + b'\n'
+    return data.rstrip(b'\n') + b'\n'
+
+
 if __name__ == '__main__':
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    text = read().rstrip(b'\n') + b'\n'
+    text = arrange(read())
     pathlib.Path(sys.argv[1]).write_bytes(text)
     print(text.split(b'\n', 1)[0][:200].decode(errors='replace'))

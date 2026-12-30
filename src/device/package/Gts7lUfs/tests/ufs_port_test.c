@@ -28,6 +28,7 @@ static struct model {
   uint64_t clock;
   uint64_t delay;             // 每条命令的用时，微秒
   bool stuck[2];              // 这个槽的请求永远不完成
+  bool no_result[2];          // 门铃清了，但完成状态没有写回
   unsigned answer_busy, answer_abort, answer_attention, never_ready;
   unsigned rings[2], completed, violations, flushes;
   struct flight flight[2];
@@ -71,7 +72,7 @@ static void complete(unsigned slot) {
   memset(r, 0, UFS_RESPONSE_SIZE);
   r[0] = upiu[0] ? 0x21 : 0x20; r[2] = upiu[2]; r[3] = upiu[3]; r[7] = status;
   if (sense) { r[11] = 20; r[33] = 18; r[34] = 0x70; r[36] = sense; }
-  page0[32 * slot + 8] = 0;
+  if (!m.no_result[slot]) page0[32 * slot + 8] = 0;
   f->busy = false;
   m.completed++;
   __atomic_and_fetch(&m.regs[UFS_REG_UTRLDBR / 4], ~(1u << slot), __ATOMIC_SEQ_CST);
@@ -193,6 +194,19 @@ static void test_timeout_keeps_memory(void) {
   CHECK(!m.violations && disk[300][0] == 0x51 && !disk[400][0]);
 }
 
+// 门铃清了，完成状态仍是发出时的初值：说不清内存归谁，和没有等到结果一样处理
+static void test_no_result(void) {
+  fresh();
+  m.no_result[0] = true;
+  CHECK(write_blocks(300, 2, 0x51) == UFS_PENDING && ufs_port_lost(&port) && !(m.regs[UFS_REG_UTRLRSR / 4] & 1) && !port.fault.doorbell);
+  m.no_result[0] = false;
+  CHECK(write_blocks(400, 1, 0x67) == UFS_HOST_ERROR && data0[0] == 0x51 && m.rings[0] == 1 && !disk[400][0]);
+  fresh();                                        // 记录用的槽出这种事，不影响平时的读写
+  m.no_result[1] = true;
+  CHECK(write_record(0x7a) == UFS_PENDING && write_record(0x7b) == UFS_HOST_ERROR && data1[0] == 0x7a);
+  CHECK(ufs_port_usable(&port) && write_blocks(210, 1, 9) == UFS_OK && disk[210][0] == 9 && !m.violations);
+}
+
 static void raise_fatal(void) { m.regs[UFS_REG_IS / 4] = 1u << 16; }
 static void test_answers(void) {
   fresh();
@@ -272,6 +286,23 @@ static void test_closing(void) {
   m.delay = 900000;
   ufs_port_stop_accepting(&port, m.clock + 1000);
   CHECK(write_blocks(200, 1, 7) == UFS_OK && ufs_port_usable(&port));
+  // 一个请求分成很多段：期限到了以后，剩下的段不再发出，内存仍然可用
+  fresh();
+  m.delay = 900000;
+  start = m.clock;
+  ufs_port_stop_accepting(&port, start + 6000000);
+  unsigned sent = 0;
+  while (sent < 14 && write_blocks(200 + 64 * sent, 64, 7) == UFS_OK) sent++;
+  CHECK(sent == 7 && m.clock - start < 7000000 && ufs_port_usable(&port) && m.rings[0] == 7 && write_blocks(200, 1, 8) == UFS_NOT_SENT);
+  // 设备忙，等着重发时期限到了：不再发出，盘上的内容不变
+  fresh();
+  m.answer_busy = 1;
+  ufs_port_stop_accepting(&port, m.clock + 5000);
+  CHECK(write_blocks(200, 1, 7) == UFS_BUSY_RETRY && m.rings[0] == 1 && !disk[200][0] && ufs_port_usable(&port));
+  fresh();
+  m.answer_busy = 3;                              // 期限还早时照常重发
+  ufs_port_stop_accepting(&port, m.clock + 500000);
+  CHECK(write_blocks(200, 1, 7) == UFS_OK && m.rings[0] == 4 && disk[200][0] == 7);
 }
 
 // 几个线程一起读写，另一个线程中途收尾
@@ -354,7 +385,7 @@ static void test_gpt_exclusive(void) {
 }
 
 int main(void) {
-  test_normal(); test_timeout_keeps_memory(); test_answers(); test_record(); test_closing(); test_gpt_exclusive(); test_threads();
+  test_normal(); test_timeout_keeps_memory(); test_no_result(); test_answers(); test_record(); test_closing(); test_gpt_exclusive(); test_threads();
   printf("%s：%d 项检查，%d 项失败\n", failures ? "FAIL" : "PASS", checks, failures);
   return failures != 0;
 }

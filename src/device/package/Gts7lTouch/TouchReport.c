@@ -48,11 +48,26 @@ static void write_finger(uint8_t report[TOUCH_REPORT_SIZE], const struct touch_t
 int palm_reject(struct palm_filter *p, const struct nvt_contact *contacts, int count, bool pen_near, struct nvt_contact kept[NVT_CONTACTS]) {
   unsigned present = 0;
   int left = 0;
-  for (int i = 0; i < count; i++) present |= 1u << contacts[i].id;
-  p->rejected = pen_near ? present : p->rejected & present;
-  for (int i = 0; i < count; i++) if (!(p->rejected >> contacts[i].id & 1)) kept[left++] = contacts[i];
+  for (int i = 0; i < count; i++) {
+    const struct nvt_contact *c = &contacts[i];
+    const int dx = (int)c->x - p->at[c->id].x, dy = (int)c->y - p->at[c->id].y;
+    if (!p->lost || dx * dx + dy * dy <= PALM_MOVED * PALM_MOVED) present |= 1u << c->id;
+  }
+  p->lost = false;
+  if (pen_near) {                                 // 笔在附近时，屏幕上的全都当作手掌
+    for (int i = 0; i < count; i++) present |= 1u << contacts[i].id;
+    p->rejected = present;
+  }
+  p->rejected &= present;
+  for (int i = 0; i < count; i++) {
+    const struct nvt_contact *c = &contacts[i];
+    if (!(p->rejected >> c->id & 1)) { kept[left++] = *c; continue; }
+    p->at[c->id].x = c->x; p->at[c->id].y = c->y;
+  }
   return left;
 }
+
+void palm_lost(struct palm_filter *p) { p->lost = true; }
 
 int touch_cancel(const struct touch_tracker *t, unsigned rejected, uint8_t report[TOUCH_REPORT_SIZE]) {
   int cancelled = 0;
@@ -128,9 +143,9 @@ uint8_t buttons_held(const struct button_mixer *m) {
   return all;
 }
 
-bool buttons_report(struct button_mixer *m, uint8_t *report) {
+bool buttons_report(const struct button_mixer *m, uint8_t *report) {
   *report = buttons_held(m);
-  const bool changed = *report != m->reported;
-  m->reported = *report;
-  return changed;
+  return *report != m->reported;
 }
+
+void buttons_delivered(struct button_mixer *m, uint8_t report) { m->reported = report; }

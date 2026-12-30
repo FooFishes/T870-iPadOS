@@ -30,12 +30,14 @@ bool battery_decode(uint16_t soc, uint16_t temperature, uint16_t voltage, uint16
 // 要连着看几次读数才能下的结论。每读到一次有效的数据调用一次，只有一次异常时不改变
 //   - 接着电源不等于在充电：用电比充电器给的多时，电量仍在减少；
 //   - 电量耗尽：看电量计的原始读数和电压，不看取整后的百分比。阈值是三星设备树里的 sw_v_empty_voltage 和 sw_v_empty_recover_voltage
-enum { BATTERY_READINGS = 3, BATTERY_NOISE = 50, BATTERY_EMPTY = 3200, BATTERY_NOT_EMPTY = 3480 };   // 次、毫安、毫伏、毫伏
+//   - 每 10 秒读一次。两次有效的读数隔得太久就不算连续，从头数起
+enum { BATTERY_READINGS = 3, BATTERY_NOISE = 50, BATTERY_EMPTY = 3200, BATTERY_NOT_EMPTY = 3480, BATTERY_STALE = 35 };   // 次、毫安、毫伏、毫伏、秒
 struct battery_tracker {
   bool connected, charging;
   unsigned against, empty;   // 与现在的结论相反、已经耗尽的读数连续有几次
+  uint32_t last;             // 上一次有效的读数是开机多少秒时
 };
-void battery_track(struct battery_tracker *tracker, struct battery_state *state, bool connected);
+void battery_track(struct battery_tracker *tracker, struct battery_state *state, bool connected, uint32_t second);
 
 // ---- 按键 ----
 

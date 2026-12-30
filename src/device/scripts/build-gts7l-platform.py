@@ -39,7 +39,7 @@ def main():
     out = ROOT / 'build/gts7l-platform'
     out.mkdir(parents=True, exist_ok=True)
     objects = []
-    for name in ('Gts7lPlatform', 'CpuFrequency', 'Performance', 'SchedulerTest', 'LastLog', 'Shutdown', 'SwapFile', 'SyscallTrace', 'Watchdog'):
+    for name in ('Gts7lPlatform', 'CpuFrequency', 'Performance', 'SchedulerTest', 'KernelFile', 'LastLog', 'Shutdown', 'SwapFile', 'SyscallTrace', 'Watchdog'):
         target = out / f'{name}.o'
         # 设备层的 package/ 在构建目录里是 kits/<kit>
         command, directory = compile_command(ROOT / f'kits/gts7lwifi/Gts7lPlatform/{name}.cpp', target)
@@ -47,7 +47,7 @@ def main():
         check_object(target.read_bytes(), target.name)
         objects.append(target)
     # 不接触硬件的 C 代码，在电脑上也能测试
-    for name in ('CpuGovernor', 'ShutdownLogic'):
+    for name in ('CpuGovernor', 'LastRecord', 'ShutdownLogic'):
         target = out / f'{name}.o'
         subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-std=c11', '-Os', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
                         '-mgeneral-regs-only', '-mkernel', '-Wall', '-Wextra', '-Werror', '-Wno-incompatible-sysroot',

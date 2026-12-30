@@ -7,8 +7,12 @@
 // 最后一步只有一个执行者（gts7l_finish）：正常走完的关机、到了期限的计时线程、测试用的定时重启，谁先到谁做，后到的等着断电。
 // 它先让健康日志停下，再让闪存不再接受请求、做完已经接受的、写回设备缓存，然后才切断电源。
 //
+// 数据卷卸载成功，才说明文件系统的最后一次提交已经完成。只有走完了 reboot、可写的卷都已卸载、闪存也正常收尾，才算完整的关机。
+// 差了任何一样都写进重启记录，并且留着“下次进 recovery”的标记，让人先有机会查看。
+//
 // 计时从系统宣布关机（kern.willshutdown）开始。过了期限而且没有进展时，由计时线程收尾。
-// 正在卸载的卷不能再同步（vfs_busy 直接返回），所以不能等到期限才写，一开始就写，之后每 5 秒写一次，到期限为止。
+// 正在卸载的卷不能再同步（vfs_busy 直接返回），所以不能等到期限才写，一开始就写，之后每 5 秒写一次。
+// 同步可能停住，一律由另一个线程做，计时线程只看它有没有返回。
 //
 // 启动参数
 //   gts7l-shutdown=<秒>     期限。默认 0：不设期限，也不同步，只记录时间
@@ -16,29 +20,34 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <pexpert/pexpert.h>
+#include "Shutdown.h"
 #include "ShutdownLogic.h"
 extern "C" {
 #include <kern/thread_call.h>
 #include <libkern/sysctl.h>
 #include <sys/fcntl.h>
+#include <sys/mount.h>
 #include <sys/vnode.h>
-int         sync_internal (void);                        // 最多等 5 秒。不返回结果，是否写完以 gts7l_ufs_close 为准
+int         sync_internal (void);                        // 不返回结果
 void        gts7l_gpu_stop (void);                       // package/Gts7lGpu
 bool        gts7l_health_stop (unsigned milliseconds);   // package/Gts7lPower
-void        gts7l_power_off (bool halt, bool user);
+void        gts7l_power_off (bool halt, bool user, bool complete);
 const char  *gts7l_ufs_close (unsigned milliseconds);    // package/Gts7lUfs
 bool        gts7l_ufs_progress (uint64_t *commands, uint32_t *accepted);
-void        gts7l_last_write (unsigned type, const char *problem, bool panicked);  // LastLog.cpp
+void        gts7l_last_write (unsigned type, const char *problem, const char *volumes, bool panicked);  // LastLog.cpp
 void        gts7l_cut_power (bool restart);              // Gts7lPlatform.cpp
 void        gts7l_shutdown_start (void);
 void        gts7l_shutdown_stage (int howto, const char *name);
-int         gts7l_finish (unsigned type, const char *who, bool user);
 }
 
 #define LOG(format, ...) IOLog ("Gts7lPlatform: " format "\n", ##__VA_ARGS__)
 
 namespace {
 uint32_t              finishing;           // 已经有人在做最后一步
+const char *volatile  step = "starting";   // 最后一步做到哪里
+uint32_t              syncsWanted, syncsDone;
+const char            *unsettled;          // 期限到了以后还差什么
+bool                  limitPassed;
 const char *volatile  stage;               // reboot 走到哪里，没有调用时为空
 volatile int          rebootHowto;
 volatile uint32_t     stages;
@@ -65,21 +74,56 @@ void holdFile ()
   LOG ("test, keeping a file open so that the data volume cannot be unmounted");
 }
 
-// 单独的线程：同步停住时，计时不受影响。到期限为止：之后要看系统自己还有没有进展，这里的写入不能算
-void keepSyncing (void *limit, wait_result_t)
+// 单独的线程：同步停住时，计时不受影响。到期限为止每 5 秒一次，之后要看系统自己还有没有进展，只在要求时再做一次
+void keepSyncing (void *, wait_result_t)
 {
-  const uint64_t  end = began + reinterpret_cast<uintptr_t> (limit) * 1000;
-  while (!__atomic_load_n (&finishing, __ATOMIC_SEQ_CST) && milliseconds () < end) {
+  for (uint64_t last = 0; !__atomic_load_n (&finishing, __ATOMIC_SEQ_CST); IOSleep (100)) {
+    const uint32_t  wanted = __atomic_load_n (&syncsWanted, __ATOMIC_SEQ_CST);
+    const bool      due = !__atomic_load_n (&limitPassed, __ATOMIC_SEQ_CST) && milliseconds () - last >= 5000;
+    if (!due && wanted == __atomic_load_n (&syncsDone, __ATOMIC_SEQ_CST)) { continue; }
     sync_internal ();
-    IOSleep (5000);
+    last = milliseconds ();
+    __atomic_store_n (&syncsDone, wanted, __ATOMIC_SEQ_CST);
   }
 }
 
-// 最后一步自己也停住时的退路。正常情况下早就断电了
+// 还挂着的可写卷。vfs_iterate 会跳过正在卸载的，所以只有走完了 reboot 才能用它下结论
+int countWritable (mount_t mount, void *count)
+{
+  if (!vfs_isrdonly (mount) && strncmp (vfs_statfs (mount)->f_mntfromname, "/dev/disk", 9) == 0) {
+    LOG ("%s is still mounted", vfs_statfs (mount)->f_mntonname);
+    ++*static_cast<unsigned *> (count);
+  }
+  return VFS_RETURNED;
+}
+
+// 最后一步自己也停住时的紧急退路，不是正常的关机：数据没有确认写完，标记也没有清。正常情况下早就断电了
 void overdue (thread_call_param_t restart, thread_call_param_t)
 {
-  LOG ("the last step takes too long, cutting the power now");
+  LOG ("EMERGENCY: the last step is stuck at: %s; cutting the power although nothing is confirmed", step);
+  gts7l_last_write (restart ? kPERestartCPU : kPEHaltCPU, "NOT confirmed, the last step was stuck", stage ? stage : "not unmounted", false);
   gts7l_cut_power (restart != nullptr);
+}
+
+// 期限到了以后，等另一个线程再同步一次、闪存静下来。返回还差什么，都做到了时返回空
+const char *settle ()
+{
+  uint64_t                commands;
+  uint32_t                accepted;
+  struct shutdown_settle  state;
+  enum shutdown_settled   result = SHUTDOWN_WAIT;
+  gts7l_ufs_progress (&commands, &accepted);
+  shutdown_settle_begin (&state, milliseconds (), commands);
+  __atomic_store_n (&limitPassed, true, __ATOMIC_SEQ_CST);
+  const uint32_t  wanted = __atomic_add_fetch (&syncsWanted, 1, __ATOMIC_SEQ_CST);
+  while (result == SHUTDOWN_WAIT && !__atomic_load_n (&finishing, __ATOMIC_SEQ_CST)) {
+    IOSleep (100);
+    const bool  storage = gts7l_ufs_progress (&commands, &accepted);
+    result = shutdown_settle (&state, milliseconds (), commands, accepted, __atomic_load_n (&syncsDone, __ATOMIC_SEQ_CST) == wanted, storage);
+  }
+  static const char *const  missing[] = {"not settled", nullptr, "the last sync did not finish", "requests did not stop", "the storage stopped working"};
+  LOG ("%s after %llu ms, %u requests waiting", missing[result] ? missing[result] : "synced once more and quiet", milliseconds () - state.began, accepted);
+  return missing[result];
 }
 
 void watch (void *, wait_result_t)
@@ -98,7 +142,7 @@ void watch (void *, wait_result_t)
   LOG ("shutdown began at %llu ms, limit %u s", began, limit);
   shutdown_watch_begin (&timer, began, limit * 1000, commands + stages);
   thread_t  thread;
-  if (limit && kernel_thread_start (keepSyncing, reinterpret_cast<void *> (static_cast<uintptr_t> (limit)), &thread) == KERN_SUCCESS) { thread_deallocate (thread); }
+  if (limit && kernel_thread_start (keepSyncing, nullptr, &thread) == KERN_SUCCESS) { thread_deallocate (thread); }
 
   for (unsigned round = 0;; round++) {
     const uint64_t  now = milliseconds ();
@@ -114,17 +158,10 @@ void watch (void *, wait_result_t)
   const bool  restart = shutdown_restarts (stage != nullptr, rebootHowto);
   LOG ("shutdown not finished after %llu ms, stopped at: %s, last progress %llu ms ago, storage %s; will %s", milliseconds () - began,
        stage ? stage : "stopping programs", milliseconds () - timer.moved, storage ? "working" : "NOT working", restart ? "restart" : "power off");
-  sync_internal ();
-  // APFS 在后台提交：等到没有新的命令，最多 5 秒
-  for (unsigned i = 0, quiet = 0; i < 50 && quiet < 10; i++) {
-    const uint64_t  before = commands;
-    IOSleep (100);
-    gts7l_ufs_progress (&commands, &accepted);
-    quiet = commands == before && !accepted ? quiet + 1 : 0;
-  }
+  unsettled = settle ();
   if (__atomic_load_n (&finishing, __ATOMIC_SEQ_CST)) { return; }
   gts7l_gpu_stop ();
-  gts7l_finish (restart ? kPERestartCPU : kPEHaltCPU, "the time limit", true);
+  gts7l_finish (restart ? kPERestartCPU : kPEHaltCPU, FINISH_LIMIT);
 }
 }
 
@@ -135,17 +172,19 @@ extern "C" void gts7l_shutdown_stage (int howto, const char *name)
   stage = name;
   stages = stages + 1;
   LOG ("shutdown: %s, howto 0x%x, %llu ms after it began", name, howto, began ? milliseconds () - began : 0);
+  // 之后就没有地方可写了：把攒着的状态记录写完
+  if (strcmp (name, "unmounting volumes") == 0) { gts7l_health_stop (1000); }
 }
 
-// user：是用户要的关机或重启。测试的定时重启传 false，下次开机仍进 recovery
-extern "C" int gts7l_finish (unsigned type, const char *who, bool user)
+extern "C" int gts7l_finish (unsigned type, enum finish_by by)
 {
-  const bool  restart = type == kPERestartCPU;
+  static const char *const  names[] = {"the system", "the time limit", "autoreset"};
+  const bool                restart = type == kPERestartCPU;
   if (__atomic_exchange_n (&finishing, 1, __ATOMIC_SEQ_CST)) {
-    LOG ("%s: already being finished", who);
+    LOG ("%s: already being finished", names[by]);
     for (;;) { IOSleep (1000); }
   }
-  LOG ("last step for a %s, asked by %s", restart ? "restart" : "power-off", who);
+  LOG ("last step for a %s, asked by %s", restart ? "restart" : "power-off", names[by]);
   thread_call_t  late = thread_call_allocate (overdue, reinterpret_cast<thread_call_param_t> (static_cast<uintptr_t> (restart)));
   if (late != nullptr) {
     uint64_t  deadline;
@@ -153,15 +192,28 @@ extern "C" int gts7l_finish (unsigned type, const char *who, bool user)
     thread_call_enter_delayed (late, deadline);
   }
 
+  step = "the health log";
   if (!gts7l_health_stop (3000)) { LOG ("the health log is still being written"); }
+  const char  *volumes = stage && by != FINISH_TEST ? stage : "in use";
+  if (by == FINISH_SYSTEM) {
+    unsigned  writable = 0;
+    vfs_iterate (VFS_ITERATE_NOSKIP_UNMOUNT, countWritable, &writable);
+    volumes = writable ? "STILL MOUNTED" : "unmounted";
+  }
+  const bool  unmounted = by == FINISH_SYSTEM && strcmp (volumes, "unmounted") == 0;
+  step = "closing the storage";
   const char  *problem = gts7l_ufs_close (6000);
+  if (!problem) { problem = unsettled; }
   if (problem) {
     // 已经不能再写任何东西。设备收到但还没写进闪存的部分，给它一点时间自己写完
     LOG ("UNFINISHED: %s; the file system goes back to its last complete state at the next start", problem);
     IOSleep (3000);
   }
-  gts7l_power_off (!restart, user);
-  gts7l_last_write (type, problem, false);
+  if (by != FINISH_TEST) { LOG ("%s: storage %s, volumes %s", unmounted && !problem ? "complete" : "INCOMPLETE, the recovery mark stays", problem ? problem : "written", volumes); }
+  step = "the power chip";
+  gts7l_power_off (!restart, by != FINISH_TEST, unmounted && !problem);
+  step = "the last record";
+  gts7l_last_write (type, problem, volumes, false);
   gts7l_cut_power (restart);
   return -1;
 }

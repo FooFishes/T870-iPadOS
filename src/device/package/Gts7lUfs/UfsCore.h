@@ -120,6 +120,7 @@ enum ufs_status {
   UFS_BUSY_RETRY,
   UFS_CHECK_CONDITION,
   UFS_SHORT_READ,
+  UFS_NOT_SENT,        // 收尾的期限已过，没有发出
 };
 struct ufs_result {
   uint8_t ocs, response, scsi_status, sense_key, asc, ascq;

@@ -16,7 +16,26 @@ static uint64_t finish(uint32_t limit, uint64_t stops, uint64_t broken) {
   return 0;
 }
 
+// 期限到了以后每 100 毫秒看一次。synced、stops、broken 是同步返回、闪存静下来、闪存停下的时刻
+static uint64_t settledAt;
+static enum shutdown_settled settle(uint64_t synced, uint64_t stops, uint64_t broken) {
+  struct shutdown_settle s;
+  shutdown_settle_begin(&s, 5000000, 7);
+  for (uint64_t t = 100;; t += 100) {
+    enum shutdown_settled state = shutdown_settle(&s, 5000000 + t, 7 + (t < stops ? t : stops), t < stops ? 4 : 0, t >= synced, t < broken);
+    if (state != SHUTDOWN_WAIT) { settledAt = t; return state; }
+    if (t > 100000) return state;
+  }
+}
+
 int main(void) {
+  const uint64_t ever = UINT64_MAX;
+  CHECK(settle(200, 0, ever) == SHUTDOWN_IDLE && settledAt == 1100);        // 同步返回，之后安静 1 秒
+  CHECK(settle(8000, 0, ever) == SHUTDOWN_IDLE && settledAt == 8900);       // 闪存一直安静，但同步还没有返回
+  CHECK(settle(200, 9000, ever) == SHUTDOWN_IDLE && settledAt == 10000);
+  CHECK(settle(ever, 0, ever) == SHUTDOWN_NOT_SYNCED && settledAt == SHUTDOWN_SETTLE_MS); // 同步的线程没有起来，或者停住了
+  CHECK(settle(200, ever, ever) == SHUTDOWN_STILL_BUSY && settledAt == SHUTDOWN_SETTLE_MS);
+  CHECK(settle(ever, ever, 3000) == SHUTDOWN_NO_STORAGE && settledAt == 3000);
   const uint64_t never = UINT64_MAX;
   CHECK(finish(LIMIT, 3000, never) == LIMIT);                    // 早就停住了，到期限收尾
   CHECK(finish(LIMIT, 44000, never) == 49000);                   // 刚刚还有进展，等它静下来

@@ -15,6 +15,7 @@
 #include <IOKit/IOService.h>
 #include <libkern/OSKextLib.h>
 #include <pexpert/pexpert.h>
+#include "Shutdown.h"
 extern "C" {
 #include <kern/clock.h>
 #include <kern/thread_call.h>
@@ -50,9 +51,8 @@ static void spin (unsigned milliseconds)
   while (__builtin_arm_rsr64 ("CNTVCT_EL0") - start < frequency / 1000 * milliseconds) { __asm__ volatile ("isb"); }
 }
 
-extern "C" void gts7l_last_write (unsigned type, const char *problem, bool panicked);  // LastLog.cpp
+extern "C" void gts7l_last_write (unsigned type, const char *problem, const char *volumes, bool panicked);  // LastLog.cpp
 extern "C" void gts7l_last_start (void);
-extern "C" int gts7l_finish (unsigned type, const char *who, bool user);  // Shutdown.cpp
 
 extern "C" void gts7l_watchdog_start (void);  // Watchdog.cpp
 extern "C" void gts7l_watchdog_release (void);
@@ -77,11 +77,11 @@ extern "C" void gts7l_cut_power (bool restart)
 static int haltRestart (unsigned int type)
 {
   if (type == kPEPanicRestartCPU) {
-    gts7l_last_write (type, nullptr, true);
+    gts7l_last_write (type, nullptr, "in use", true);
     gts7l_cut_power (true);
     return -1;
   }
-  return type == kPERestartCPU || type == kPEHaltCPU ? gts7l_finish (type, "the system", true) : 0;
+  return type == kPERestartCPU || type == kPEHaltCPU ? gts7l_finish (type, FINISH_SYSTEM) : 0;
 }
 
 extern "C" void gts7l_gpu_stop (void);  // package/Gts7lGpu
@@ -112,7 +112,7 @@ static void autoReset (thread_call_param_t, thread_call_param_t)
 {
   IOLog ("Gts7lPlatform: autoreset\n");
   gts7l_gpu_stop ();
-  gts7l_finish (kPERestartCPU, "autoreset", false);
+  gts7l_finish (kPERestartCPU, FINISH_TEST);
 }
 
 // AMFI 等待 ApplePMGRNub 服务，然后读写它的 AON 寄存器。没有绑定 ApplePMGR 的 nub 读出 0xffffffff，

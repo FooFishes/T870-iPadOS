@@ -279,6 +279,7 @@ const char *ufs_status_name(enum ufs_status s) {
     case UFS_BUSY_RETRY: return "busy";
     case UFS_CHECK_CONDITION: return "check condition";
     case UFS_SHORT_READ: return "short read";
+    case UFS_NOT_SENT: return "not sent, the storage is closing";
   }
   return "?";
 }
