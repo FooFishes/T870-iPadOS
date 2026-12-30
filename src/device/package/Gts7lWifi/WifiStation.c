@@ -296,7 +296,8 @@ static void first_message(const uint8_t *frame) {
     keys_for_session(s.master, s.own, s.ap, s.stationNonce, s.apNonce, s.next);
     s.haveNext = 1;
   }
-  send_key_frame(s.next, infoAes | infoPairwise | infoSigned, frame + keyReplay, s.stationNonce, s.security, sizeof(s.security));
+  const int failed = send_key_frame(s.next, infoAes | infoPairwise | infoSigned, frame + keyReplay, s.stationNonce, s.security, sizeof(s.security));
+  s.port->log(6, "station: handshake message 1, answer %s", failed ? "not sent" : "sent");
 }
 
 static int third_message(const uint8_t *frame, const uint8_t *plain, size_t length) {
@@ -304,7 +305,11 @@ static int third_message(const uint8_t *frame, const uint8_t *plain, size_t leng
   size_t size = 0;
   const uint8_t *rsn = element(plain, length, 48, &size);
   // 接入点在这里重复一遍它声明的加密方式。和广播里的不同，说明有人改动过广播
-  if (memcmp(s.apNonce, frame + keyNonce, 32) || !rsn || size != s.apSecurityLength || memcmp(rsn, s.apSecurity, size)) return -1;
+  s.port->log(6, "station: handshake message 3");
+  if (memcmp(s.apNonce, frame + keyNonce, 32) || !rsn || size != s.apSecurityLength || memcmp(rsn, s.apSecurity, size)) {
+    s.port->log(4, "station: message 3 repeats other security settings, %u bytes instead of %u", rsn ? (unsigned)size : 0, s.apSecurityLength);
+    return -1;
+  }
   if (send_key_frame(s.next, infoAes | infoPairwise | infoSigned | infoSecure, frame + keyReplay, NULL, NULL, 0)) return -1;
   // 接入点没有收到回答时会重发，这时不能重新安装
   if (!s.installed || !keys_equal(s.current, s.next, sizeof(s.next))) {
@@ -395,13 +400,14 @@ static void event(const struct nw_control_view *view) {
   case NW_CONTROL_AUTH_FRAME:
     bytes = nw_control_get(view, NW_CONTROL_ATTR_FRAME, &length);
     if (s.state != stateAuthenticating || !bytes || length < 30 || memcmp(bytes + 16, s.ap, 6)) return;
-    if (bytes[28] | bytes[29]) return stop(NW_CONTROL_AUTH_FAILED);
+    if (bytes[28] | bytes[29]) { s.port->log(4, "station: authentication refused, status %u", bytes[28] | (unsigned)bytes[29] << 8); return stop(NW_CONTROL_AUTH_FAILED); }
     return associate();
   case NW_CONTROL_AUTH_TIMEOUT: if (s.state == stateAuthenticating) stop(NW_CONTROL_TIMED_OUT); return;
   case NW_CONTROL_ASSOC_TIMEOUT: if (s.state == stateAssociating) stop(NW_CONTROL_TIMED_OUT); return;
   case NW_CONTROL_ASSOC_RESULT:
     if (s.state != stateAssociating) return;
-    if (nw_control_get_u32(view, NW_CONTROL_ATTR_STATUS_CODE, &value) || value) return stop(NW_CONTROL_AUTH_FAILED);
+    if (nw_control_get_u32(view, NW_CONTROL_ATTR_STATUS_CODE, &value) || value) { s.port->log(4, "station: association refused, status %u", value); return stop(NW_CONTROL_AUTH_FAILED); }
+    if (s.secured) s.port->log(6, "station: associated, waiting for the handshake");
     s.state = s.secured ? stateHandshake : stateConnected;
     if (!s.secured && open_port()) stop(NW_CONTROL_DRIVER_FAILED);
     return;

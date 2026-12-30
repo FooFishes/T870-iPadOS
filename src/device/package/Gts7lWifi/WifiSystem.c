@@ -1,6 +1,7 @@
 // 各项的格式取自 iPadOS 17.7.11 的 IO80211 动态库：它怎样填写请求，怎样读取结果。
 // 没有列出的项目一律回答“不支持”，系统按网卡没有这项功能处理
 #include "WifiSystem.h"
+#include <stdio.h>
 #include <string.h>
 
 enum {
@@ -12,7 +13,7 @@ enum { E_IO = 5, E_BUSY = 16, E_INVALID = 22, E_DOWN = 50, E_NOT_CONNECTED = 57,
 enum { FLAG_20MHZ = 2, FLAG_2GHZ = 8, FLAG_5GHZ = 0x10, FLAG_ACTIVE = 0x80 };
 enum { AUTH_OPEN = 1, WPA_PSK = 2, WPA2_PSK = 8, STATION = 1, MODES = 0x1be };   // 自动以外的 a、b、g、n、ac、ax
 enum { JOIN_PRIVATE_ADDRESS = 1 << 3 };                               // struct join 的 flags
-enum { KEY_PASSPHRASE = 10, IE_BYTES = 1024, MOST_CHANNELS = 400 };
+enum { KEY_MASTER = 6, KEY_PASSPHRASE = 10, IE_BYTES = 1024, MOST_CHANNELS = 400 };
 
 struct channel { uint32_t version, number, flags; };
 struct network {                                                      // SCAN_RESULT、CURRENT_NETWORK
@@ -248,8 +249,10 @@ static int join(const struct join *wanted) {
   size_t length = 0;
   if (wanted->upper & (WPA_PSK | WPA2_PSK)) {
     // 动态库通常已经由密码算出 32 字节的密钥。写成 64 个十六进制数字，驱动就不再计算
-    if (wanted->pmk_length == 32) {
-      for (; length < 64; length++) password[length] = "0123456789abcdef"[wanted->pmk[length / 2] >> (length % 2 ? 0 : 4) & 15];
+    // 放的位置有两种：和密码一起时在 pmk，系统记住的网络只有密钥，在 key，类型是 KEY_MASTER
+    const uint8_t *master = wanted->pmk_length == 32 ? wanted->pmk : wanted->key_type == KEY_MASTER && wanted->key_length == 32 ? wanted->key : NULL;
+    if (master) {
+      for (; length < 64; length++) password[length] = "0123456789abcdef"[master[length / 2] >> (length % 2 ? 0 : 4) & 15];
     } else if (wanted->key_type == KEY_PASSPHRASE && wanted->key_length >= 8 && wanted->key_length <= 63) {
       memcpy(password, wanted->key, length = wanted->key_length);
     } else return E_INVALID;
@@ -259,6 +262,13 @@ static int join(const struct join *wanted) {
   const int result = nw_wifi_connect(wanted->ssid, wanted->ssid_length, NULL, length ? password : NULL, length);
   for (volatile char *at = password; at < password + sizeof(password); at++) *at = 0;
   return result ? E_BUSY : 0;
+}
+
+void wifi_system_describe_join(const struct wifi_request *request, char *text, size_t size) {
+  const struct join *wanted = (const struct join *)request->data;
+  if (request->length < sizeof(*wanted)) { snprintf(text, size, "%u bytes", request->length); return; }
+  snprintf(text, size, "auth %u/%#x, key type %u with %u bytes, master key %u bytes, flags %#x", wanted->lower, wanted->upper, wanted->key_type, wanted->key_length,
+           wanted->pmk_length, wanted->flags);
 }
 
 int wifi_system_set(struct wifi_request *request) {

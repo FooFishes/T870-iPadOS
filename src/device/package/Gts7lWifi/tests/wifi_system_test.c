@@ -107,6 +107,15 @@ static void joining(void) {
   CHECK(ask(1, 20, join, 856) == 22 && joins == 0);                   // 没有密钥
   join[0x40] = 10; join[0x3c] = 8; memcpy(join + 0x48, "12345678", 8);
   CHECK(ask(1, 20, join, 856) == 0 && password_length == 8 && !memcmp(password, "12345678", 9));
+  // 系统记住的网络只给算好的密钥：类型 6，32 字节
+  join[0x40] = 6; join[0x3c] = 32; for (int i = 0; i < 32; i++) join[0x48 + i] = (uint8_t)(i * 7 + 2);
+  CHECK(ask(1, 20, join, 856) == 0 && password_length == 64 && !memcmp(password, "020910", 6) && !memcmp(password + 62, "db", 2));
+  join[0x3c] = 31; CHECK(ask(1, 20, join, 856) == 22); join[0x3c] = 32;
+  char kind[96];
+  const struct wifi_request described = {20, 0, 856, join};
+  wifi_system_describe_join(&described, kind, sizeof(kind));
+  CHECK(!strcmp(kind, "auth 1/0x8, key type 6 with 32 bytes, master key 0 bytes, flags 0"));
+  joins = 1;
   join[0x1d4] = 32; for (int i = 0; i < 32; i++) join[0x1d8 + i] = (uint8_t)(i * 9 + 1);
   CHECK(ask(1, 20, join, 856) == 0 && password_length == 64 && !memcmp(password, "010a131c", 8) && !memcmp(password + 62, "18", 2));
   CHECK(joins == 2 && event_count == 0);

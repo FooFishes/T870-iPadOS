@@ -132,6 +132,11 @@ errno_t control(bool set, Request *request) {
   struct wifi_request plain = {request->type, request->value, capacity, data};
   if (!error) error = set ? wifi_system_set(&plain) : wifi_system_get(&plain);
   note(set, *request, error);
+  if (set && request->type == WIFI_SET_JOIN && data) {
+    char kind[96];
+    wifi_system_describe_join(&plain, kind, sizeof(kind));
+    LOG("join request: %s: %d", kind, error);
+  }
   if (!error && !set) {
     request->value = plain.value;
     request->length = min(plain.length, capacity);

@@ -20,6 +20,8 @@ struct wifi_request { uint32_t type, value, length; uint8_t *data; };  // data �
 // 返回 errno。读取时把结果写回 value、data 和 length
 int wifi_system_get(struct wifi_request *request);
 int wifi_system_set(struct wifi_request *request);
+enum { WIFI_SET_JOIN = 20 };
+void wifi_system_describe_join(const struct wifi_request *request, char *text, size_t size);   // 写进日志的说明：认证方式和密钥长度，没有名称和密钥
 void wifi_system_only(const char *name);                              // 测试用：只列出和加入这一个网络，空名称表示不限制
 void wifi_system_scanned(void);                                        // 以下四个是网卡的消息
 void wifi_system_chosen(const struct nw_bss_info *network);          // 即将连接这个接入点
