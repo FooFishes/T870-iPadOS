@@ -1,4 +1,4 @@
-// 在电脑上运行：gcc -std=c11 -Wall -Wextra -fsanitize=address,undefined tests/motion_event_test.c MotionEvent.c -lm
+// 在电脑上运行：gcc -std=gnu11 -Wall -Wextra -fsanitize=address,undefined tests/motion_event_test.c MotionEvent.c -lm
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
