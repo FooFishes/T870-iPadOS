@@ -97,6 +97,7 @@ void logFaults() {
 
 constexpr uint32_t ourProcess = 100;             // 任意编号，它用来区分调用者
 constexpr uint32_t busyWait = 10000, forever = 0;
+constexpr int32_t noPlace = -1000, tooLong = -1001, notSent = -1002, noAnswer = -1003;   // 我们自己的错误编号，其余的都是它的回答
 struct Call { bool used, done; int32_t result; } slots[calls];
 DspChannel *rpc;
 IOLock *slotLock;
@@ -118,16 +119,16 @@ int32_t invoke(uint32_t domain, bool kernel, uint32_t handle, uint32_t scalars, 
   while (slot < calls && slots[slot].used) slot++;
   if (slot < calls) slots[slot] = {true, false, 0};
   IOLockUnlock(slotLock);
-  if (slot == calls) return -1000;
+  if (slot == calls) return noPlace;
   uint8_t *memory = window + slot * callBytes, message[RPC_MESSAGE];
   const uint64_t bus = (windowBus + slot * callBytes) | streamPart;
   const size_t bytes = rpc_pack(memory, callBytes, bus, scalars, arguments);
-  int32_t result = -1001;
+  int32_t result = tooLong;
   bool finished = true;
   if (bytes) {
     rpc_message(message, kernel ? 0 : ourProcess, 1 + slot, (slot + 1) << 4 | domain, handle, scalars, rpc_inputs(scalars) + rpc_outputs(scalars) ? bus : 0, bytes);
     barrier();
-    if (!dsp_send(rpc, message, sizeof message)) result = -1002;
+    if (!dsp_send(rpc, message, sizeof message)) result = notSent;
     else {
       IOLockLock(slotLock);
       while (!slots[slot].done) {
@@ -136,7 +137,7 @@ int32_t invoke(uint32_t domain, bool kernel, uint32_t handle, uint32_t scalars, 
         if (IOLockSleepDeadline(slotLock, &slots[slot], deadline, THREAD_UNINT) == THREAD_TIMED_OUT && milliseconds != forever) break;
       }
       finished = slots[slot].done;
-      result = finished ? slots[slot].result : -1003;
+      result = finished ? slots[slot].result : noAnswer;
       IOLockUnlock(slotLock);
     }
   }
@@ -218,6 +219,26 @@ void serve(void *, wait_result_t) {
   }
   LOG("sensors: the file service stopped");
 }
+// 重复一步，直到它回答 0。传感器进程比系统晚就绪，在那以前它会拒绝；Android 的 sscrpcd 每 25 毫秒重来一次，也没有次数限制。
+// 没有回答的调用以后还占着一块内存，所以只再试一次
+template <typename Step> bool untilAccepted(const char *what, Step step) {
+  int32_t result = 0, before = 0;
+  unsigned tries = 0, lost = 0;
+  const uint64_t start = mach_absolute_time();
+  while (tries < 200 && lost < 2) {
+    result = step();
+    tries++;
+    if (!result) break;
+    if (tries == 1 || result != before) LOG("sensors: %s: %d at try %u", what, result, tries);
+    before = result;
+    if (result >= noAnswer && result <= noPlace) lost++;
+    IOSleep(100);
+  }
+  uint64_t ns;
+  absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+  LOG("sensors: %s: %s, %d after %u tries, %u ms", what, result ? "GIVEN UP" : "done", result, tries, static_cast<unsigned>(ns / 1000000));
+  return !result;
+}
 }  // namespace
 
 bool startFileServer(Link *link) {
@@ -237,32 +258,31 @@ bool startFileServer(Link *link) {
   if (!openWindow()) return false;
   rpc = link->open("fastrpcglink-apps-dsp", need, 1, replied, nullptr);
   if (!rpc) return false;
-  // 连接已经在运行的传感器进程
+  // 连接已经在运行的传感器进程。先等它报告就绪，但只等一小会儿：它可能要拿到我们的文件以后才算就绪，所以时间到了也去连接
+  const unsigned waited = link->waitProcess(1000);
+  LOG("sensors: the sensor process is %s after %u ms", process_state_name(link->processState), waited);
   uint8_t process[4], words[16], error[REMOTE_ERROR], numbers[8];
   char name[] = "adsp_default_listener";
   dsp_put32(process, ourProcess);
   const rpc_argument attach[] = {{process, 4}};
-  int32_t result = invoke(RPC_SENSORS, true, RPC_PROCESS, rpc_scalars(0, 1, 0), attach, busyWait);
-  LOG("sensors: attached to the sensor process: %d", result);
-  if (result) return false;
+  if (!untilAccepted("attach to the sensor process", [&] { return invoke(RPC_SENSORS, true, RPC_PROCESS, rpc_scalars(0, 1, 0), attach, busyWait); })) return false;
   // 打开 adsp_default_listener 并登记，它才会把请求发过来
   rpc_argument open[4];
   remote_open_arguments(open, words, name, error);
-  result = invoke(RPC_SENSORS, false, RPC_CONTROL, rpc_scalars(0, 2, 2), open, busyWait);
+  // 调用本身成功以后，words 里还有打开的结果
+  if (!untilAccepted("open the listener", [&] {
+        const int32_t called = invoke(RPC_SENSORS, false, RPC_CONTROL, rpc_scalars(0, 2, 2), open, busyWait);
+        return called ? called : static_cast<int32_t>(dsp_get32(words + 12));
+      })) return false;
   const uint32_t handle = dsp_get32(words + 8);
-  LOG("sensors: listener opened: %d/%d, handle %x", result, static_cast<int32_t>(dsp_get32(words + 12)), handle);
-  if (result || dsp_get32(words + 12)) return false;
-  result = invoke(RPC_SENSORS, false, handle, rpc_scalars(0, 0, 0), nullptr, busyWait);
-  LOG("sensors: registered: %d", result);
-  if (result) return false;
+  if (!untilAccepted("register", [&] { return invoke(RPC_SENSORS, false, handle, rpc_scalars(0, 0, 0), nullptr, busyWait); })) return false;
   dsp_put32(numbers, handle);
   dsp_put32(numbers + 4, REMOTE_ERROR);
   const rpc_argument close[] = {{numbers, 8}, {words, 4}, {error, REMOTE_ERROR}};
   invoke(RPC_SENSORS, false, RPC_CONTROL, rpc_scalars(1, 1, 2), close, busyWait);
-  result = invoke(RPC_SENSORS, false, RPC_LISTENER, rpc_scalars(3, 0, 0), nullptr, busyWait);
-  LOG("sensors: listener ready: %d", result);
+  if (!untilAccepted("start the listener", [&] { return invoke(RPC_SENSORS, false, RPC_LISTENER, rpc_scalars(3, 0, 0), nullptr, busyWait); })) return false;
   servedSince = mach_absolute_time();
-  return !result && startThread(serve, nullptr);
+  return startThread(serve, nullptr);
 }
 
 // ---- 传感器 ----
