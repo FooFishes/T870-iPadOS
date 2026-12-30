@@ -261,6 +261,25 @@ static void order(void) {
   status.state = NW_STA_IDLE; power = 0;
   CHECK(radio() && ask(1, 19, on, 24) == 0 && !power);               // 已经打开时不打扰网卡
   power = 1;
+
+  // 打开以后才发现失败：告诉系统一次，它读到的是关闭；再打开一次就再试。系统自己不停地再打开时，只报告几次
+  event_count = 0;
+  CHECK(!wifi_system_check() && event_count == 0);
+  for (int i = 0; i < 6; i++) {
+    status.state = NW_STA_OFF; event_count = 0; power = 0;
+    CHECK(wifi_system_check() && event_count == (i < 3) && !radio());
+    CHECK(!wifi_system_check() && event_count == (i < 3));
+    if (i < 3) CHECK(events[0].code == 1);
+    CHECK(ask(1, 19, on, 24) == 0 && power);
+    status.state = NW_STA_IDLE;
+    CHECK(!wifi_system_check());
+  }
+  status.state = NW_STA_SCANNING; CHECK(!wifi_system_check());
+  status.state = NW_STA_OFF; event_count = 0; CHECK(wifi_system_check() && event_count == 1);
+  // 系统自己关闭的不是失败
+  CHECK(ask(1, 19, off, 24) == 0);
+  event_count = 0; CHECK(!wifi_system_check() && event_count == 0);
+  CHECK(ask(1, 19, on, 24) == 0); status.state = NW_STA_IDLE;
   CHECK(!unlocked && !held);
   event_count = 0;
 }

@@ -311,6 +311,7 @@ void scanned() {
         if (mode != 3) wifi::publish(status.mac);
       }
     }
+    if (stage == ready && wifi_system_check()) LOG("the radio did not turn on, error %d; turning Wi-Fi on again tries again", nw_wifi_stats.last_err);
     if (now >= nextReport) {
       nextReport = now + 20000;
       uint64_t held;

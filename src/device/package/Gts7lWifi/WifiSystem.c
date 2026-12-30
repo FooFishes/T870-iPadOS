@@ -83,6 +83,8 @@ static int linked;                                                    // 已经�
 // 连接的序号。系统每次要求加入、离开或开关 Wi-Fi，wanted 加一；网卡开始处理加入请求时把它记在 serving 里。
 // 两者不同，说明网卡的消息说的是以前的连接，系统已经不关心了。同一次加入的几个消息序号相同，所以后到的、更确切的原因照样报告
 static uint32_t wanted_connection, serving_connection;
+static int off_reported;                                              // 这一次打开失败已经告诉系统
+static unsigned off_count;                                            // 连续几次打开失败
 static struct { int own; uint8_t bytes[6]; } address = {.own = 1};    // 现在使用的网卡地址，own 表示网卡原来的
 static struct nw_bss_info chosen;                                     // 正在使用的接入点，见 CURRENT_NETWORK
 static char only[33];                                                 // 见 wifi_system_only
@@ -316,7 +318,7 @@ static int set(struct wifi_request *request) {
     const int on = power[2] != 0;
     nw_wifi_status_get(&status);
     if (on == powered && on == radio_on(&status)) return 0;           // 上次没有打开成功时，再要求一次就再试一次
-    powered = on; next_network = 0; attempt = JOIN_NONE; wanted_connection++;
+    powered = on; next_network = 0; attempt = JOIN_NONE; wanted_connection++; off_reported = 0;
     nw_wifi_power(on);
     lose(0);
     wifi_system_event(WIFI_EVENT_POWER, NULL, 0);
@@ -382,6 +384,23 @@ static void joined(int result) {
 static void lost(int reason) {
   struct nw_wifi_status status;
   if (serving_connection == wanted_connection && !connected(&status)) lose(reason);
+}
+// 打开失败时组件自己停在关闭状态，不另外通知，系统会一直显示为打开。替它报告以后，开关变回关闭，用户再打开一次就重做只属于无线的那些步骤。
+// 系统也可能自己马上再打开，所以连续失败几次以后不再报告，直到有一次能用
+int wifi_system_check(void) {
+  enum { MOST_REPORTS = 3 };
+  struct nw_wifi_status status;
+  wifi_system_lock();
+  nw_wifi_status_get(&status);
+  const int failed = powered && status.state == NW_STA_OFF && !off_reported;
+  if (status.state == NW_STA_SCANNING || status.state == NW_STA_UP) off_count = 0;
+  if (failed) {
+    off_reported = 1;
+    lose(0);
+    if (off_count < MOST_REPORTS) { off_count++; wifi_system_event(WIFI_EVENT_POWER, NULL, 0); }
+  }
+  wifi_system_unlock();
+  return failed;
 }
 void wifi_system_began(void) { wifi_system_lock(); serving_connection = wanted_connection; wifi_system_unlock(); }
 void wifi_system_joined(int result) { wifi_system_lock(); joined(result); wifi_system_unlock(); }

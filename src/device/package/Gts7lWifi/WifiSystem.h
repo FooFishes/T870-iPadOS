@@ -28,6 +28,7 @@ void wifi_system_began(void);                                          // 开始
 void wifi_system_chosen(const struct nw_bss_info *network);          // 即将连接这个接入点
 void wifi_system_joined(int result);
 void wifi_system_lost(int reason);
+int wifi_system_check(void);                                          // 网卡就绪以后，工作线程不时调用。返回 1 表示刚发现无线没有打开
 
 // 由使用者提供
 void wifi_system_event(uint32_t code, const void *data, size_t length);
