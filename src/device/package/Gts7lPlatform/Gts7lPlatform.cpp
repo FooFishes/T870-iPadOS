@@ -21,6 +21,10 @@ extern "C" {
 vm_offset_t ml_io_map (vm_offset_t physical, vm_size_t size);
 // osfmk/kern/sched_prim.h
 uint32_t qos_max_parallelism (int qos, uint64_t options);
+#include <sys/proc.h>
+#include <sys/signal.h>
+void psignal (proc_t p, int signal);   // bsd/sys/signalvar.h
+int sync_internal (void);              // bsd/vfs/vfs_syscalls.c，最多等 5 秒
 }
 
 static volatile uint32_t *psHold;
@@ -60,6 +64,28 @@ static int haltRestart (unsigned int type)
 }
 
 extern "C" void gts7l_gpu_stop (void);  // package/Gts7lGpu
+
+// 日志先攒在 logd 的内存里，隔几十秒才写盘。重启前让它退出一次：它退出时会写完，launchd 随后再启动它。
+// 用单独的线程，卡住也不影响定时重启
+static void saveLog (void *seconds, wait_result_t)
+{
+  const unsigned  before = 15, total = (unsigned)(uintptr_t)seconds;
+  if (total <= before) { return; }
+  IOSleep ((total - before) * 1000);
+  for (int pid = 1; pid < 4096; pid++) {
+    proc_t  p = proc_find (pid);
+    char    name[33] = {};
+    if (p == nullptr) { continue; }
+    proc_name (pid, name, sizeof (name));
+    if (strcmp (name, "logd") == 0) {
+      IOLog ("Gts7lPlatform: saving the log\n");
+      psignal (p, SIGTERM);
+    }
+    proc_rele (p);
+  }
+  IOSleep (5000);
+  sync_internal ();
+}
 
 static void autoReset (thread_call_param_t, thread_call_param_t)
 {
@@ -193,6 +219,8 @@ extern "C" void gts7l_platform_start (void)
     uint64_t deadline;
     clock_interval_to_deadline (seconds, kSecondScale, &deadline);
     thread_call_enter_delayed (thread_call_allocate (autoReset, nullptr), deadline);
+    thread_t  saver;
+    if (kernel_thread_start (saveLog, (void *)(uintptr_t)seconds, &saver) == KERN_SUCCESS) { thread_deallocate (saver); }
   }
   IOLog ("Gts7lPlatform: ps-hold 0x%x, autoreset %u s\n", psHold ? value : 0, seconds);
 
