@@ -15,7 +15,8 @@ uint32_t wantedLines, wantedGain;
 const sensor *active;
 ReceiverInput input;
 uint32_t rowBytes, bufferBytes;
-bool begun;                                            // 可能已经上电，见 end
+enum Stage : uint8_t { powered = 1, onBus = 2, supplied = 4, receiving = 8, streaming = 16 };
+uint8_t stages;                                        // begin 走过了哪几步，end 只撤销这些
 unsigned frameMs;                                      // 停止时最多等多久，见 receiver_stop
 IOBufferMemoryDescriptor *const *memory;
 
@@ -56,28 +57,36 @@ void clearBuffers() {
   for (int i = 0; i < CAMERA_BUFFERS; i++) { memset(bytes(i), untouched, memory[i]->getLength()); refresh(i); }
 }
 
-// 从断电到画面开始。s 为空时用 CSID 自带的测试数据
+// 从断电到画面开始。s 为空时用 CSID 自带的测试数据。每一步都先登记再做，因为做到一半失败也要撤销
 bool begin(const sensor *s, uint32_t width, uint32_t height, unsigned pattern) {
   if (!receiver_memory(memory, CAMERA_BUFFERS)) { LOG("no memory the camera can reach"); return false; }
-  begun = true;
-  if (!power_open() || !cci_open()) return false;
+  if (!power_open()) return false;                       // 失败时它自己撤销
+  stages = powered | onBus;
+  if (!cci_open()) return false;
   if (!power_memory_ready()) { LOG("no path to memory, not receiving"); return false; }
+  input = {width, height, s ? s->phy : 0u, s ? s->lanes : 4u, s ? s->settle : 0u, !s};
+  if (!receiver_rest(input.phy)) return false;           // 上次可能没有停下，还在写缓冲区，所以不能清空它们
   clearBuffers();
   rowBytes = 0;
   frameMs = 40;
-  input = {width, height, s ? s->phy : 0u, s ? s->lanes : 4u, s ? s->settle : 0u, !s};
-  if (s && (!sensor_supply(*s, true) || !identify(*s) || !configure(*s, pattern))) return false;
-  return receiver_start(input, 0, 1) && (!s || sensor_write_table(*s, s->start, s->start_count));
+  if (s) {
+    stages |= supplied;
+    if (!sensor_supply(*s, true) || !identify(*s) || !configure(*s, pattern)) return false;
+  }
+  stages |= receiving;
+  if (!receiver_start(input, 0, 1)) return false;
+  if (!s) return true;
+  stages |= streaming;
+  return sensor_write_table(*s, s->start, s->start_count);
 }
 // 可以重复调用：放弃之后已经断过电，使用者来停止时不再做一遍
 void end(const sensor *s) {
-  if (!begun) return;
-  begun = false;
-  if (s) sensor_write_table(*s, s->stop, s->stop_count);
-  receiver_stop(input, frameMs);
-  if (s) sensor_supply(*s, false);
-  cci_close();
-  power_close();
+  if (stages & streaming) sensor_write_table(*s, s->stop, s->stop_count);
+  if ((stages & receiving) && !receiver_stop(input, frameMs)) LOG("the receiver does NOT confirm that it stopped");
+  if (stages & supplied) sensor_supply(*s, false);
+  if (stages & onBus) cci_close();
+  if ((stages & powered) && power_close()) receiver_unpowered();
+  stages = 0;
 }
 
 // ---- 交给系统使用 ----

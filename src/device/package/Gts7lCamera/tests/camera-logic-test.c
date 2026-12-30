@@ -196,6 +196,14 @@ static void check_claims(void) {
       f.allowed = 15;
       CHECK(claim_streams(c, 4, 0x400, place, &f) && f.writes == 4);
       CHECK(claim_streams(c, 4, 0x400, place, &f) && f.writes == 4);
+      // 硬件里的一项不见了：合在一起的两半都要重新登记，别的不动
+      const unsigned lost = first & 3, half = second & 1;
+      const bool whole = second & 2;
+      claim_lost(c, 4, 0x400, (uint16_t)((lost >> 1) | (lost & 1) << 6 | 0x800 | (whole ? 0 : half * 0x400)), whole ? 0x400 : 0);
+      for (unsigned i = 0; i < 4; i++) CHECK(c[i].lower == !(i == lost && (whole || !half)) && c[i].upper == !(i == lost && (whole || half)));
+      f.taken[lost][whole ? 0 : half] = f.taken[lost][whole ? 1 : half] = false;
+      const bool again = claim_streams(c, 4, 0x400, place, &f);
+      CHECK(again && (lost > 1 ? f.writes <= 5 : f.writes == 5));
     }
 }
 

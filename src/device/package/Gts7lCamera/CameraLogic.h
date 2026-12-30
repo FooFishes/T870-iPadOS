@@ -62,6 +62,7 @@ enum recovery_step recovery_look(struct recovery *r, uint64_t now, bool done, ui
 struct stream_claim { uint16_t stream; bool needed, lower, upper; };
 typedef bool (*claim_place)(void *context, uint16_t stream, uint16_t mask, int attempts);
 bool claim_streams(struct stream_claim *claims, unsigned count, uint16_t half, claim_place place, void *context);      // 需要的都登记好了
+void claim_lost(struct stream_claim *claims, unsigned count, uint16_t half, uint16_t stream, uint16_t mask);           // 这一项在硬件里已经不见了
 
 // ---- 检查收到的数据 ----
 // 开始前缓冲区填满 fill。每行可能连续存放，也可能补齐到 16 字节，看超出连续长度的部分有没有被写过。返回每行的字节数

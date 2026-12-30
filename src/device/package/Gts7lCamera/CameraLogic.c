@@ -133,6 +133,13 @@ bool claim_streams(struct stream_claim *claims, unsigned count, uint16_t half, c
   return ok;
 }
 
+void claim_lost(struct stream_claim *claims, unsigned count, uint16_t half, uint16_t stream, uint16_t mask) {
+  for (struct stream_claim *c = claims; c < claims + count; c++) {
+    if (stream == c->stream) c->lower = false;
+    if (stream == (c->stream | half) || (stream == c->stream && mask)) c->upper = false;
+  }
+}
+
 uint32_t received_row(const uint8_t *data, uint32_t width, uint32_t height, uint8_t fill) {
   const uint32_t plain = width / 4 * 5, padded = (plain + 15) & ~15u;
   for (uint32_t at = plain * height; at < padded * height; at++)

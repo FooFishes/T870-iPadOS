@@ -34,7 +34,10 @@ SmmuBank bank;
 IOBufferMemoryDescriptor *tableMemory;                 // 建好之后一直留着：bank 启用以后硬件随时会读它
 bool bankReady, mapped;
 unsigned bankTries;
+struct Placed { uint16_t stream, mask; unsigned entry; } placed[8];                      // 登记成功的各项，最多每个编号两项
+unsigned placedCount;
 bool live;                                             // 接收端的时钟开着，可以访问它的寄存器
+bool resting = true;                                   // 写内存的部分确认停着。只有复位得到确认或者断过电才能变回真，见 receiver_rest
 
 uint32_t csid(unsigned offset) { return lite.read(decoder + offset); }
 void csid(unsigned offset, uint32_t value) { lite.write(decoder + offset, value); }
@@ -54,9 +57,14 @@ bool registerOne(void *, uint16_t stream, uint16_t mask, int attempts) {
     if (bank.smr[entry] & (GPU_SMR_VALID | 0x7fff)) continue;
     tried++;
     const uint32_t match = gpu_smr(stream, mask);
-    const bool placed = bank.attach(static_cast<unsigned>(entry), match);
-    LOG("SMMU entry %d: stream %x/%x -> bank %u %s", entry, stream, mask, bank.number, placed ? "accepted" : "refused");
-    if (placed) { bank.smr[entry] = match; bank.s2cr[entry] = gpu_s2cr(bank.number); return true; }
+    const bool accepted = bank.attach(static_cast<unsigned>(entry), match);
+    LOG("SMMU entry %d: stream %x/%x -> bank %u %s", entry, stream, mask, bank.number, accepted ? "accepted" : "refused");
+    if (accepted) {
+      bank.smr[entry] = match;
+      bank.s2cr[entry] = gpu_s2cr(bank.number);
+      if (placedCount < sizeof(placed) / sizeof(*placed)) placed[placedCount++] = {stream, mask, static_cast<unsigned>(entry)};
+      return true;
+    }
     // 被拒绝后要恢复成原样。没有恢复时按实际内容记下来，免得以后把它当成空的
     const uint32_t nowMatch = bank.smmu.read(smmuMatch + 4 * static_cast<unsigned>(entry)), nowTarget = bank.smmu.read(smmuTarget + 4 * static_cast<unsigned>(entry));
     if (nowMatch != bank.smr[entry] || nowTarget != bank.s2cr[entry]) {
@@ -73,9 +81,40 @@ void logUnmatched(const char *when) {
       bank.smmu.read(0x50), bank.smmu.read(0x54));
 }
 
-// 分两步，各自只做一次：启用映射表；登记使用它的设备编号。登记可能只成功一部分，下次只补剩下的（v146 接受过分开的 0x840 和 0xc40）
+// 这个 SMMU 由大家共用，登记和映射表的寄存器可能在相机关着的时候被改掉。只凭上次成功过就开始写，画面可能不经映射落到别处。
+// 所以每次打开都和刚读到的内容对照，丢了的从记录里划掉，再补上。返回是否全都还在
+bool stillPlaced() {
+  const unsigned before = placedCount;
+  for (unsigned i = 0; i < placedCount;) {
+    const Placed p = placed[i];
+    if (bank.smr[p.entry] == gpu_smr(p.stream, p.mask) && (bank.s2cr[p.entry] & (GPU_S2CR_TYPE | 0xff)) == gpu_s2cr(bank.number)) { i++; continue; }
+    LOG("SMMU entry %u for stream %x/%x is LOST: %08x %08x", p.entry, p.stream, p.mask, bank.smr[p.entry], bank.s2cr[p.entry]);
+    claim_lost(claims, sizeof(claims) / sizeof(*claims), eitherHalf, p.stream, p.mask);
+    placed[i] = placed[--placedCount];
+  }
+  return placedCount == before;
+}
+// 这个 bank 还是我们写的那张表，并且开着。只读
+bool stillOurs() {
+  ArmSmmu4KProgramResult seen = {};
+  const ArmSmmu4KStatus status = ArmSmmu4KObserveOwnedContext(&bank.io, bank.number, &bank.context, &seen);
+  if (status == ArmSmmu4KSuccess || status == ArmSmmu4KFault) return true;               // 有没清掉的错误时，内容也已经核对过
+  LOG("SMMU bank %u is LOST: status %d, sctlr %08x tcr %08x ttbr %llx", bank.number, status, seen.readback.sctlr, seen.readback.tcr, seen.readback.ttbr0);
+  return false;
+}
+
+// 分两步：启用映射表；登记使用它的设备编号。登记可能只成功一部分，下次只补剩下的（v146 接受过分开的 0x840 和 0xc40）
 bool openBank(const ArmSmmu4KConfig *config, const ArmSmmu4KResult *tables) {
   if (!bank.readTable()) return false;
+  if (bankReady) {
+    const bool whole = stillPlaced();
+    bankReady = stillOurs();
+    if (!bankReady && placedCount) {                                       // 还有登记指着它，另选一个会使它们用错表
+      bankReady = true;                                                    // 下次再看
+      return false;
+    }
+    if (bankReady && whole && mapped) return true;
+  }
   if (!bankReady) {
     if (bankTries++ >= 3) return false;                                    // 每次失败可能占掉一张表，不能一直试下去
     bankReady = bank.program(config, tables, firstBank, addressSpaceId);
@@ -231,8 +270,10 @@ static bool buildTables(IOBufferMemoryDescriptor *const *buffers, unsigned count
 bool receiver_memory(IOBufferMemoryDescriptor *const *buffers, unsigned count) {
   static ArmSmmu4KConfig config;                       // bank 一直引用这两个
   static ArmSmmu4KResult result;
-  if (mapped) return true;
+  static const IOBufferMemoryDescriptor *first;
   if (!tableMemory && !buildTables(buffers, count, &config, &result)) return false;
+  if (!first) first = buffers[0];
+  if (first != buffers[0]) { LOG("other buffers than the mapped ones, NOT used"); return false; }
   gts7l_smmu_lock();
   mapped = openBank(&config, &result);
   gts7l_smmu_unlock();
@@ -252,6 +293,7 @@ bool receiver_start(const ReceiverInput &in, int first, int second) {
   LOG("ife-lite version %08x, csid version %08x", lite.read(liteVersion), csid(csidVersion));
   bank.clearFault();
   if (!resetWriter() || !resetDecoder()) return false;
+  resting = false;
   startWriter(in, first, second);
   startDecoder(in);
   if (!in.generator) startPhy(in);
@@ -259,7 +301,6 @@ bool receiver_start(const ReceiverInput &in, int first, int second) {
 }
 
 bool receiver_stop(const ReceiverInput &in, unsigned frameMs) {
-  bool quiet = true;
   if (live && lite.base) {
     csid(streamControl, 0);
     csid(generatorControl, 0);
@@ -269,13 +310,23 @@ bool receiver_stop(const ReceiverInput &in, unsigned frameMs) {
     csid(streamConfig0, 0);
     lite.write(writerConfig, 0);
     lite.write(liteUpdate, 1);
-    quiet = resetWriter();
+    if (resetWriter()) resting = true;
   }
   if (phy.base) { if (live) { phy.write(0x814, 0); phy.write(0x818, 0); } phy.release(); }
   live = false;
   receiver_clocks(in.phy, false);
-  return quiet;
+  return resting;
 }
+
+bool receiver_rest(unsigned phyNumber) {
+  if (resting) return true;
+  if (receiver_clocks(phyNumber, true) && lite.base) resting = resetWriter();
+  receiver_clocks(phyNumber, false);
+  LOG("the receiver did not confirm its last stop, reset again: %s", resting ? "confirmed" : "still NOT confirmed");
+  return resting;
+}
+
+void receiver_unpowered() { resting = true; }
 
 bool receiver_frame_done() {
   if (!live) return false;
