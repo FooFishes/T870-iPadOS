@@ -1,7 +1,7 @@
 diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
 --- a/osfmk/kern/task.c
 +++ b/osfmk/kern/task.c
-@@ -7440,6 +7440,18 @@
+@@ -7440,6 +7440,19 @@
  		return KERN_SUCCESS;
  	}
  
@@ -14,7 +14,8 @@ diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
 +		PE_parse_boot_argn("gts7l-memlimit-extra", &value, sizeof(value));
 +		extra_mb = value > 0 && value <= 1024 ? value : 0;
 +	}
-+	if (new_limit_mb > 0) {
++	/* INT32_MAX stands for "no limit" and must stay as it is: adding to it gives a negative limit, which panics */
++	if (new_limit_mb > 0 && new_limit_mb <= INT32_MAX - extra_mb) {
 +		new_limit_mb += extra_mb;
 +	}
  #ifdef CONFIG_NOMONITORS
