@@ -13,6 +13,7 @@
 #define GCC_UFS 0x00177000
 #define SMMU 0x15000000
 #define TIMEOUT_MS 2000
+#define STOP_MS 100         // 停用控制器后等它确认的时间，Linux 的 ufshcd_hba_stop 只等 1 毫秒
 #define JOURNAL 64          // 记录前面留给 iPadOS 重启日志的块数
 
 static _Alignas(4096) uint8_t command[UFS_PAGE_SIZE];
@@ -20,7 +21,7 @@ static _Alignas(4096) uint8_t data[4 * 4096];
 static struct ufs_window window;   // 只有找到有效记录后才打开，大小一块
 static struct { uint32_t enable, low, high, run; } before;
 static uint64_t blocks, place;
-static bool ready, dead;
+static bool ready, dead, unconfirmed;
 
 static uint32_t host(unsigned offset) { return read32(UFS_HOST + offset); }
 static void set_host(unsigned offset, uint32_t value) { write32(UFS_HOST + offset, value); }
@@ -74,6 +75,23 @@ static void set_queue(uint32_t low, uint32_t high, uint32_t run) {
   set_host(UFS_REG_UTRLRSR, run);
 }
 
+// 控制器以后可能还会写这里的缓冲区，而这段内存马上要交给系统，所以把控制器整个停掉。
+// 写进去不等于已经停下：使能位读回 0 才说明控制器做完了复位（UFSHCI 规范）。一直不是 0 时，这段内存不能交给别人。
+// 安卓会重新初始化控制器；iPadOS 依靠引导器留下的链路，这次就不能启动了
+static void halt(void) {
+  dead = true;
+  LOG("storage: no usable answer, is %x hcs %x, stopping the controller", host(UFS_REG_IS), host(UFS_REG_HCS));
+  set_host(UFS_REG_UTRLRSR, 0);
+  set_host(UFS_REG_HCE, 0);
+  const uint32_t start = milliseconds();
+  do {
+    delay_us(1000);
+    unconfirmed = host(UFS_REG_HCE) & 1;
+  } while (unconfirmed && milliseconds() - start < STOP_MS);
+  delay_us(10000);
+  LOG("storage: hce %x doorbell %x, %s", host(UFS_REG_HCE), host(UFS_REG_UTRLDBR), unconfirmed ? "NOT stopped" : "stopped");
+}
+
 static enum ufs_status run(const struct ufs_command *c) {
   enum ufs_status status = UFS_HOST_ERROR;
   struct ufs_result result;
@@ -84,14 +102,9 @@ static enum ufs_status run(const struct ufs_command *c) {
     set_host(UFS_REG_UTRLDBR, 1);
     const uint32_t start = milliseconds();
     while ((host(UFS_REG_UTRLDBR) & 1) && !(host(UFS_REG_IS) & UFS_IS_FATAL) && milliseconds() - start < TIMEOUT_MS) { }
-    if (host(UFS_REG_UTRLDBR) & 1) {
-      // 控制器以后可能还会写这里的缓冲区，而这段内存马上要交给系统，所以把控制器整个停掉。
-      // 安卓会重新初始化它；iPadOS 依靠引导器留下的链路，这次就不能启动了
-      LOG("storage: no answer, is %x hcs %x, controller stopped", host(UFS_REG_IS), host(UFS_REG_HCS));
-      set_host(UFS_REG_UTRLRSR, 0);
-      set_host(UFS_REG_HCE, 0);
-      delay_us(10000);
-      dead = true;
+    // 报告了致命错误时，请求位就算已经清掉，结果和以后的行为也都不可信
+    if ((host(UFS_REG_UTRLDBR) & 1) || (host(UFS_REG_IS) & UFS_IS_FATAL)) {
+      halt();
       return UFS_PENDING;
     }
     barrier();
@@ -170,6 +183,7 @@ static void end(void) {
 }
 
 bool storage_stopped(void) { return dead; }
+bool storage_unconfirmed(void) { return unconfirmed; }
 
 enum choice storage_load(void) {
   if (!adopt()) return CHOICE_NONE;

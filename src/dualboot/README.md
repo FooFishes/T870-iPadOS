@@ -68,7 +68,8 @@ python3 src/dualboot/verify.py dual.img t870/backup/partitions/boot.img boot.img
 | 2 | 另外在按键选了另一个系统、并且它已经准备好启动之后，改写这条记录 |
 
 记录要先在 TWRP 里用 `record.sh android` 或 `record.sh ipados` 建立一次；没有记录时选择程序不会写任何东西。
-读写时存储控制器没有答复的话，选择程序会停掉它。安卓会重新初始化控制器，不受影响；iPadOS 依靠引导器留下的状态，所以这次菜单里没有 iPadOS，重启后恢复。
+读写时存储控制器没有答复的话，选择程序会停掉它，并读回确认。安卓会重新初始化控制器，不受影响；iPadOS 依靠引导器留下的状态，所以这次菜单里没有 iPadOS，重启后恢复。
+如果控制器没有确认停下，它可能还会写内存，菜单里就只有 Recovery，倒计时结束也会重启到 TWRP；重启不了时才会再列出安卓。
 重新写入 iPadOS 系统（`src/partition` 的写入脚本）不会碰到这一块，重新分区后要再建立一次。
 
 从安卓切换到 iPadOS：重启，在菜单里选；或先运行 `record.sh ipados`（要 root）再重启。

@@ -59,3 +59,5 @@ enum choice storage_load(void);
 bool storage_save(enum choice choice);
 // 控制器没有答复，已经被停掉。安卓会重新初始化它；iPadOS 依靠引导器留下的链路，这次不能启动
 bool storage_stopped(void);
+// 写了停用，控制器却一直没有确认。它可能还会写选择程序用过的内存，应当先复位整个芯片
+bool storage_unconfirmed(void);

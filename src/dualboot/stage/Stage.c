@@ -90,18 +90,23 @@ static void start_recovery(void) {
   LOG("recovery: still running after the reset request");
 }
 
+// 存储控制器没有确认停下，所以哪个系统都不启动，先重启到 Recovery：芯片复位以后它一定停了。
+// 重启不了时才放开安卓，它会重新初始化控制器，好过停在这里
+static bool must_restart(enum choice failed) { return storage_unconfirmed() && failed != CHOICE_RECOVERY; }
+
 static const char *note(enum choice failed) {
-  if (storage_stopped()) return "Storage stopped: no iPadOS this time";
+  if (must_restart(failed)) return "Storage still busy: restart needed";
   if (failed == CHOICE_RECOVERY) return "Recovery restart failed";
+  if (storage_stopped()) return "Storage stopped: no iPadOS this time";
   return failed == CHOICE_IPADOS ? "iPadOS could not start" : "";
 }
 
 static enum choice ask(enum choice standard, enum choice failed, bool *confirmed) {
-  // 存储控制器停掉以后不列出 iPadOS，默认项也换成安卓
+  // 存储控制器停掉以后不列出 iPadOS，默认项也换成安卓；没有确认停下时只有 Recovery
   uint8_t order[3], count = 0, shown = 0xff;
   if (!storage_stopped()) order[count++] = CHOICE_IPADOS;
   const uint8_t android = count;
-  order[count++] = CHOICE_ANDROID;
+  if (!must_restart(failed)) order[count++] = CHOICE_ANDROID;
   order[count++] = CHOICE_RECOVERY;
   struct menu menu;
   uint32_t seconds = ~0u, petted = milliseconds(), missed = 0;
@@ -163,7 +168,7 @@ uint64_t StageMain(const uint64_t *saved) {
     if (choice == CHOICE_ANDROID || (choice == CHOICE_IPADOS && prepare_ipados(saved[0]))) {
       // 准备好了才保存，免得把不能启动的一项记成默认。保存时控制器也可能停掉，那样 iPadOS 就不能启动了
       if (confirmed && gImage.remember >= 2 && last != CHOICE_NONE && choice != last && storage_save(choice)) last = choice;
-      const uint64_t target = choice == CHOICE_ANDROID ? start_android() : storage_stopped() ? 0 : start_ipados();
+      const uint64_t target = must_restart(failed) ? 0 : choice == CHOICE_ANDROID ? start_android() : storage_stopped() ? 0 : start_ipados();
       if (target) { LOG("jump to %lx", (unsigned long)target); return target; }
     }
     failed = choice;
