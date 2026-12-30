@@ -29,7 +29,24 @@ enum shutdown_settled shutdown_settle(struct shutdown_settle *s, uint64_t now, u
 
 bool shutdown_restarts(bool known, int howto) { return known && !(howto & HALT); }
 
+bool shutdown_wait_more(enum shutdown_settled result, unsigned rounds, bool urgent) {
+  return (result == SHUTDOWN_NOT_SYNCED || result == SHUTDOWN_STILL_BUSY) && rounds < SHUTDOWN_ROUNDS && !urgent;
+}
+
+void shutdown_count_begin(struct shutdown_count *c) { *c = (struct shutdown_count){.listed = -1}; }
+
+void shutdown_count_add(struct shutdown_count *c, uint64_t id) {
+  if (c->before < SHUTDOWN_VOLUMES) c->id[c->before] = id;
+  c->before++;   // 记不下的永远等不到卸载成功，结论就是不知道
+}
+
+void shutdown_count_released(struct shutdown_count *c, uint64_t id) {
+  for (unsigned i = 0; i < c->before && i < SHUTDOWN_VOLUMES; i++)
+    if (c->id[i] == id) { __atomic_fetch_or(&c->released, 1u << i, __ATOMIC_SEQ_CST); return; }
+}
+
 enum shutdown_volumes shutdown_volumes(const struct shutdown_count *c) {
   if (c->writable) return SHUTDOWN_MOUNTED;
-  return c->before && c->released >= c->before && c->total && c->total >= c->listed ? SHUTDOWN_UNMOUNTED : SHUTDOWN_UNKNOWN;
+  const bool all = c->before && c->before <= SHUTDOWN_VOLUMES && c->released == (1u << c->before) - 1;
+  return all && c->listed >= 0 && c->total && c->total >= (unsigned)c->listed ? SHUTDOWN_UNMOUNTED : SHUTDOWN_UNKNOWN;
 }

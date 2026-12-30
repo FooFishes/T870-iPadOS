@@ -183,8 +183,10 @@ void stopNow(void *, wait_result_t) {
   LOG("the battery is empty and the system does not react, shutting down");
   LOG("shutting down returned %d", reboot_kernel(RB_HALT, reason));
 }
+int lastPercent = -1;         // 最近一次读到的电量，-1 表示还没有读到
 // 每次读到电量之后调用。没有成功时过一会儿会再来
 void guardBattery(struct battery_guard *guard, int percent) {
+  __atomic_store_n(&lastPercent, percent, __ATOMIC_RELAXED);
   if (battery_must_stop(guard, percent, uptime(), systemStopping()) && !launch(stopNow)) LOG("no thread to shut down with, trying again");
 }
 
@@ -433,6 +435,12 @@ void run(void *parameter, wait_result_t) {
   launch(watchButtons, &spmi);
 }
 }  // namespace
+
+// 关机停住时由 Gts7lPlatform 调用：电量只够很短的时间，不能再等下去。读不到电量时不算
+extern "C" bool gts7l_battery_urgent(void) {
+  const int percent = __atomic_load_n(&lastPercent, __ATOMIC_RELAXED);
+  return percent >= 0 && percent <= 2;
+}
 
 // 关机时由 Gts7lPlatform 调用，可以重复调用，不能在中断里调用。先把不够一批的也写完，从此不再开始写状态记录，文件已经关闭。
 // 返回是否在这么多毫秒内写完；没有写完时文件还开着，数据卷不能卸载

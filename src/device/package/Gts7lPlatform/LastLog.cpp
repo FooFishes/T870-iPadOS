@@ -37,9 +37,9 @@ struct Console {  // 与 patches/xnu/ramoops-console.patch 相同
 const volatile Console  *console;
 uint32_t                capacity;
 struct last_gate        turn;
-bool                    unsaved;          // 前一半还放着上一次的记录，没有存成文件
+bool                    unsaved;          // 前一半还放着上一次的记录，没有存成文件。两个线程都会用，只用原子操作
 unsigned                restartType;
-const char              *storageProblem, *volumeState;
+const char              *endedBy, *storageProblem, *volumeState;
 uintptr_t               callers[10];
 
 unsigned seconds ()
@@ -90,13 +90,13 @@ void prepare (void *mode, wait_result_t)
     if (previous) { empty (area + size / 2, size / 2); } else { empty (area, size); }
     good = put (area) && gts7l_ufs_record_read (check) && memcmp (check, area, size) == 0;
   }
-  unsaved = previous;
+  __atomic_store_n (&unsaved, previous, __ATOMIC_SEQ_CST);
   if (good) { last_ready (&turn); }
   LOG ("last record %s, previous start %s", good ? "ready" : "unavailable", previous ? "left one" : "left none");
   // 存文件时随时可能重启。从这里到清空之间已经写了新的，就不能再清
   if (previous && save (bytes, size) && last_clear_begin (&turn)) {
     empty (area, size);
-    if (put (area)) { unsaved = false; }
+    if (put (area)) { __atomic_store_n (&unsaved, false, __ATOMIC_SEQ_CST); }
     last_clear_end (&turn);
   }
   IOFreeData (bytes, 3 * size);
@@ -109,7 +109,8 @@ void prepare (void *mode, wait_result_t)
 // 前一半若还有上一次的记录，原样留着：这块内存只有这里和 copySource 会改
 void fill (uint8_t *bytes, size_t length)
 {
-  const bool  later = unsaved;                // 只读一次：清空的一方这时可能刚好做完
+  // 只读一次：强行接手时，清空的一方可能刚好做完。读到旧的值也没有关系，那时前一半是空记录，这一条写在后一半
+  const bool  later = __atomic_load_n (&unsaved, __ATOMIC_SEQ_CST);
   if (later) { bytes += length / 2; length /= 2; }
   char    *text = reinterpret_cast<char *> (bytes);
   char    name[33] = {};
@@ -117,7 +118,7 @@ void fill (uint8_t *bytes, size_t length)
   proc_selfname (name, sizeof (name));
   used += scnprintf (text, length, "%s%u after %u s, process %s, called from", later ? LAST_LATER : LAST_FIRST, restartType, seconds (), name);
   for (uintptr_t caller : callers) { used += scnprintf (text + used, length - used, " %lx", caller); }
-  used += scnprintf (text + used, length - used, "\nstorage: %s\nvolumes: %s\n---- panic\n", storageProblem ? storageProblem : "everything written", volumeState);
+  used += scnprintf (text + used, length - used, "\nended by: %s\nstorage: %s\nvolumes: %s\n---- panic\n", endedBy, storageProblem ? storageProblem : "everything written", volumeState);
 
   size_t  panicked = debug_buf_base && debug_buf_ptr > debug_buf_base ? static_cast<size_t> (debug_buf_ptr - debug_buf_base) : 0;
   if (panicked > length / 4) { panicked = length / 4; }
@@ -134,8 +135,8 @@ void fill (uint8_t *bytes, size_t length)
 }
 }
 
-// 切断电源之前调用，之后不再返回到系统。problem 是闪存没有写完的原因，volumes 是各个卷的情况，panicked 时没有收尾，也不能睡眠
-extern "C" void gts7l_last_write (unsigned type, const char *problem, const char *volumes, bool panicked)
+// 切断电源之前调用，之后不再返回到系统。cause 是谁、因为什么要断电，problem 是闪存没有写完的原因，volumes 是各个卷的情况，panicked 时没有收尾，也不能睡眠
+extern "C" void gts7l_last_write (unsigned type, const char *cause, const char *problem, const char *volumes, bool panicked)
 {
   // 清空只有一次写入，等它做完。等 200 毫秒还没有做完，多半是那个核心已经停住了
   enum last_state  mine;
@@ -144,6 +145,7 @@ extern "C" void gts7l_last_write (unsigned type, const char *problem, const char
   }
   if (mine != LAST_TAKEN) { return; }
   restartType = type;
+  endedBy = cause;
   storageProblem = panicked ? "not closed, the kernel stopped by itself" : problem;
   volumeState = volumes;
   auto  *frame = static_cast<uintptr_t *> (__builtin_frame_address (0));

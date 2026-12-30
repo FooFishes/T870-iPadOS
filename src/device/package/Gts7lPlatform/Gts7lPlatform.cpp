@@ -51,7 +51,7 @@ static void spin (unsigned milliseconds)
   while (__builtin_arm_rsr64 ("CNTVCT_EL0") - start < frequency / 1000 * milliseconds) { __asm__ volatile ("isb"); }
 }
 
-extern "C" void gts7l_last_write (unsigned type, const char *problem, const char *volumes, bool panicked);  // LastLog.cpp
+extern "C" void gts7l_last_write (unsigned type, const char *cause, const char *problem, const char *volumes, bool panicked);  // LastLog.cpp
 extern "C" void gts7l_last_start (void);
 
 extern "C" void gts7l_watchdog_start (void);  // Watchdog.cpp
@@ -77,7 +77,7 @@ extern "C" void gts7l_cut_power (bool restart)
 static int haltRestart (unsigned int type)
 {
   if (type == kPEPanicRestartCPU) {
-    gts7l_last_write (type, nullptr, "in use", true);
+    gts7l_last_write (type, "the kernel itself", nullptr, "in use", true);
     gts7l_cut_power (true);
     return -1;
   }

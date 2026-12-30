@@ -28,6 +28,17 @@ static enum shutdown_settled settle(uint64_t synced, uint64_t stops, uint64_t br
   }
 }
 
+static enum shutdown_volumes volumes(const int n[5]) {
+  struct shutdown_count c;
+  shutdown_count_begin(&c);
+  for (int i = 0; i < n[0]; i++) shutdown_count_add(&c, 100u + (unsigned)i);
+  for (int i = 0; i < n[1]; i++) shutdown_count_released(&c, 100u + (unsigned)i);
+  c.listed = n[2];
+  c.total = (unsigned)n[3];
+  c.writable = (unsigned)n[4];
+  return shutdown_volumes(&c);
+}
+
 int main(void) {
   const uint64_t ever = UINT64_MAX;
   CHECK(settle(200, 0, ever) == SHUTDOWN_IDLE && settledAt == 1100);        // 同步返回，之后安静 1 秒
@@ -36,9 +47,26 @@ int main(void) {
   CHECK(settle(ever, 0, ever) == SHUTDOWN_NOT_SYNCED && settledAt == SHUTDOWN_SETTLE_MS); // 同步的线程没有起来，或者停住了
   CHECK(settle(200, ever, ever) == SHUTDOWN_STILL_BUSY && settledAt == SHUTDOWN_SETTLE_MS);
   CHECK(settle(ever, ever, 3000) == SHUTDOWN_NO_STORAGE && settledAt == 3000);
+  // 只有闪存还在工作、电池也不急时才多等几轮
+  CHECK(shutdown_wait_more(SHUTDOWN_NOT_SYNCED, 1, false) && shutdown_wait_more(SHUTDOWN_STILL_BUSY, SHUTDOWN_ROUNDS - 1, false));
+  CHECK(!shutdown_wait_more(SHUTDOWN_STILL_BUSY, SHUTDOWN_ROUNDS, false) && !shutdown_wait_more(SHUTDOWN_STILL_BUSY, 1, true));
+  CHECK(!shutdown_wait_more(SHUTDOWN_IDLE, 1, false) && !shutdown_wait_more(SHUTDOWN_NO_STORAGE, 1, false));
   // 依次是：之前可写的、报告卸载成功的、列表里剩下的、遍历到的、其中可写的
-  #define VOLUMES(...) shutdown_volumes(&(struct shutdown_count){__VA_ARGS__})
-  CHECK(VOLUMES(1, 1, 3, 3, 0) == SHUTDOWN_UNMOUNTED && VOLUMES(2, 3, 3, 3, 0) == SHUTDOWN_UNMOUNTED);
+  #define VOLUMES(...) volumes((const int[5]){__VA_ARGS__})
+  CHECK(VOLUMES(1, 1, 3, 3, 0) == SHUTDOWN_UNMOUNTED && VOLUMES(2, 2, 3, 3, 0) == SHUTDOWN_UNMOUNTED);
+  CHECK(VOLUMES(SHUTDOWN_VOLUMES, SHUTDOWN_VOLUMES, 3, 3, 0) == SHUTDOWN_UNMOUNTED);
+  CHECK(VOLUMES(SHUTDOWN_VOLUMES + 1, SHUTDOWN_VOLUMES + 1, 3, 3, 0) == SHUTDOWN_UNKNOWN);   // 记不下那么多
+  CHECK(VOLUMES(2, 1, 3, 3, 0) == SHUTDOWN_UNKNOWN);
+  CHECK(VOLUMES(1, 1, -1, 3, 0) == SHUTDOWN_UNKNOWN);  // 内核没有报告最后一轮做完
+  struct shutdown_count two;                           // 同一个卷报告两次，另一个没有报告；再加上不认识的卷
+  shutdown_count_begin(&two);
+  CHECK(two.listed < 0);
+  shutdown_count_add(&two, 7); shutdown_count_add(&two, 8);
+  shutdown_count_released(&two, 7); shutdown_count_released(&two, 7); shutdown_count_released(&two, 9);
+  two.listed = 3; two.total = 3;
+  CHECK(shutdown_volumes(&two) == SHUTDOWN_UNKNOWN);
+  shutdown_count_released(&two, 8);
+  CHECK(shutdown_volumes(&two) == SHUTDOWN_UNMOUNTED);
   CHECK(VOLUMES(1, 0, 4, 4, 1) == SHUTDOWN_MOUNTED && VOLUMES(0, 0, 0, 1, 1) == SHUTDOWN_MOUNTED && VOLUMES(1, 1, 4, 4, 1) == SHUTDOWN_MOUNTED);
   CHECK(VOLUMES(1, 1, 0, 0, 0) == SHUTDOWN_UNKNOWN && VOLUMES(0, 0, 3, 3, 0) == SHUTDOWN_UNKNOWN);   // 遍历没有数到东西
   CHECK(VOLUMES(1, 0, 4, 3, 0) == SHUTDOWN_UNKNOWN);   // 数据卷正停在卸载里，遍历跳过了它

@@ -11,6 +11,8 @@
 // 差了任何一样都写进重启记录，并且留着“下次进 recovery”的标记，让人先有机会查看。
 //
 // 计时从系统宣布关机（kern.willshutdown）开始。过了期限而且没有进展时，由计时线程收尾。
+// 这不是正常的关机：先再同步一次，等闪存静下来；还在写就多等几轮，最多约两分半。电池快没电时只等一轮，免得在写入途中断电。
+// 重启记录的 ended by 一行写明是谁收的尾，停在哪里，是不是因为电量。
 // 正在卸载的卷不能再同步（vfs_busy 直接返回），所以不能等到期限才写，一开始就写，之后每 5 秒写一次。
 // 同步可能停住，一律由另一个线程做，计时线程只看它有没有返回。
 //
@@ -31,10 +33,11 @@ extern "C" {
 int         sync_internal (void);                        // 不返回结果
 void        gts7l_gpu_stop (void);                       // package/Gts7lGpu
 bool        gts7l_health_stop (unsigned milliseconds);   // package/Gts7lPower
+bool        gts7l_battery_urgent (void);
 void        gts7l_power_off (bool halt, bool user, bool complete);
 const char  *gts7l_ufs_close (unsigned milliseconds);    // package/Gts7lUfs
 bool        gts7l_ufs_progress (uint64_t *commands, uint32_t *accepted);
-void        gts7l_last_write (unsigned type, const char *problem, const char *volumes, bool panicked);  // LastLog.cpp
+void        gts7l_last_write (unsigned type, const char *cause, const char *problem, const char *volumes, bool panicked);  // LastLog.cpp
 void        gts7l_cut_power (bool restart);              // Gts7lPlatform.cpp
 void        gts7l_shutdown_start (void);
 void        gts7l_shutdown_stage (int howto, const char *name);
@@ -49,6 +52,7 @@ uint32_t              finishing;           // 已经有人在做最后一步
 const char *volatile  step = "starting";   // 最后一步做到哪里
 uint32_t              syncsWanted, syncsDone;
 const char            *unsettled;          // 期限到了以后还差什么
+char                  forced[128];         // 期限到了时停在哪里
 bool                  limitPassed;
 const char *volatile  stage;               // reboot 走到哪里，没有调用时为空
 volatile int          rebootHowto;
@@ -93,7 +97,8 @@ void keepSyncing (void *, wait_result_t)
 bool holdsData (mount_t mount) { return !vfs_isrdonly (mount) && strcmp (vfs_statfs (mount)->f_fstypename, "devfs") != 0; }
 
 // 挂着的卷。停在文件系统自己的卸载函数里的卷，vfs_iterate 看不到，所以下结论时还要看 volumes 里内核逐个报告的结果
-struct Volumes { unsigned total, writable; bool name; };
+struct Volumes { unsigned total, writable; bool name; struct shutdown_count *record; };
+uint64_t identity (mount_t mount) { const fsid_t  id = vfs_statfs (mount)->f_fsid; return static_cast<uint32_t> (id.val[0]) | static_cast<uint64_t> (static_cast<uint32_t> (id.val[1])) << 32; }
 int countVolume (mount_t mount, void *result)
 {
   auto        *volumes = static_cast<Volumes *> (result);
@@ -101,16 +106,17 @@ int countVolume (mount_t mount, void *result)
   volumes->total++;
   if (!holdsData (mount)) { return VFS_RETURNED; }
   volumes->writable++;
+  if (volumes->record) { shutdown_count_add (volumes->record, identity (mount)); }
   if (volumes->name) { LOG ("%s (%s) is still mounted", about->f_mntonname, about->f_fstypename); }
   return VFS_RETURNED;
 }
-Volumes countVolumes (bool name)
+Volumes countVolumes (bool name, struct shutdown_count *record)
 {
-  Volumes  volumes = {0, 0, name};
+  Volumes  volumes = {0, 0, name, record};
   vfs_iterate (VFS_ITERATE_NOSKIP_UNMOUNT, countVolume, &volumes);
   return volumes;
 }
-struct shutdown_count  counted;              // before 在开始卸载时数，released 和 listed 由内核报告
+struct shutdown_count  counted;              // 卷的编号在开始卸载时记下，released 和 listed 由内核报告
 
 // 最后一步自己也停住时的紧急退路，不是正常的关机：数据没有确认写完，标记也没有清。正常情况下早就断电了
 void overdue (thread_call_param_t restart, thread_call_param_t)
@@ -120,12 +126,13 @@ void overdue (thread_call_param_t restart, thread_call_param_t)
   const bool  storage = gts7l_ufs_progress (&commands, &accepted);
   LOG ("EMERGENCY: the last step is stuck at: %s; storage %s, %u requests waiting; cutting the power although nothing is confirmed",
        step, storage ? "working" : "NOT working", accepted);
-  gts7l_last_write (restart ? kPERestartCPU : kPEHaltCPU, "NOT confirmed, the last step was stuck", stage ? stage : "not unmounted", false);
+  gts7l_last_write (restart ? kPERestartCPU : kPEHaltCPU, "the emergency exit of the last step", step, stage ? stage : "not unmounted", false);
   gts7l_cut_power (restart != nullptr);
 }
 
-// 期限到了以后，等另一个线程再同步一次、闪存静下来。返回还差什么，都做到了时返回空
-const char *settle ()
+const char *const  missing[] = {"not settled", nullptr, "the last sync did not finish", "requests did not stop", "the storage stopped working"};
+// 期限到了以后，等另一个线程再同步一次、闪存静下来
+enum shutdown_settled settle ()
 {
   uint64_t                commands;
   uint32_t                accepted;
@@ -140,9 +147,9 @@ const char *settle ()
     const bool  storage = gts7l_ufs_progress (&commands, &accepted);
     result = shutdown_settle (&state, milliseconds (), commands, accepted, __atomic_load_n (&syncsDone, __ATOMIC_SEQ_CST) == wanted, storage);
   }
-  static const char *const  missing[] = {"not settled", nullptr, "the last sync did not finish", "requests did not stop", "the storage stopped working"};
-  LOG ("%s after %llu ms, %u requests waiting", missing[result] ? missing[result] : "synced once more and quiet", milliseconds () - state.began, accepted);
-  return missing[result];
+  unsettled = missing[result];
+  LOG ("%s after %llu ms, %u requests waiting", unsettled ? unsettled : "synced once more and quiet", milliseconds () - state.began, accepted);
+  return result;
 }
 
 void watch (void *, wait_result_t)
@@ -177,7 +184,12 @@ void watch (void *, wait_result_t)
   const bool  restart = shutdown_restarts (stage != nullptr, rebootHowto);
   LOG ("shutdown not finished after %llu ms, stopped at: %s, last progress %llu ms ago, storage %s; will %s", milliseconds () - began,
        stage ? stage : "stopping programs", milliseconds () - timer.moved, storage ? "working" : "NOT working", restart ? "restart" : "power off");
-  unsettled = settle ();
+  bool  urgent = gts7l_battery_urgent ();
+  for (unsigned rounds = 1; shutdown_wait_more (settle (), rounds, urgent) && !__atomic_load_n (&finishing, __ATOMIC_SEQ_CST); rounds++) {
+    urgent = gts7l_battery_urgent ();
+  }
+  snprintf (forced, sizeof (forced), "the time limit, %llu s after the shutdown began, stopped at: %s%s", (milliseconds () - began) / 1000,
+            stage ? stage : "stopping programs", urgent ? "; battery nearly empty" : "");
   if (__atomic_load_n (&finishing, __ATOMIC_SEQ_CST)) { return; }
   gts7l_gpu_stop ();
   gts7l_finish (restart ? kPERestartCPU : kPEHaltCPU, FINISH_LIMIT);
@@ -194,9 +206,10 @@ extern "C" void gts7l_shutdown_stage (int howto, const char *name)
   // 之后就没有地方可写了：把攒着的状态记录写完
   if (strcmp (name, "unmounting volumes") == 0) {
     gts7l_health_stop (1000);
-    counted.before = countVolumes (false).writable;
-    __atomic_store_n (&counted.released, 0, __ATOMIC_SEQ_CST);
+    shutdown_count_begin (&counted);
+    countVolumes (false, &counted);
   }
+  if (strcmp (name, "unmounting the system volumes") == 0) { counted.listed = -1; }   // 要等最后这一轮的结果
 }
 
 // 由同一个补丁在 dounmount 里调用，文件系统刚刚给出卸载的结果
@@ -204,10 +217,10 @@ extern "C" void gts7l_volume_released (mount_t mount, int error)
 {
   if (!stage || !holdsData (mount)) { return; }
   LOG ("%s: %s (%d)", vfs_statfs (mount)->f_mntonname, error ? "NOT unmounted" : "unmounted", error);
-  if (!error) { __atomic_add_fetch (&counted.released, 1, __ATOMIC_SEQ_CST); }
+  if (!error) { shutdown_count_released (&counted, identity (mount)); }
 }
 // 每一轮卸载结束时调用，listed 是内核的列表里还有几个卷，包括正停在卸载里的
-extern "C" void gts7l_volumes_left (int listed) { counted.listed = listed > 0 ? static_cast<unsigned> (listed) : 0; }
+extern "C" void gts7l_volumes_left (int listed) { counted.listed = listed; }
 
 extern "C" int gts7l_finish (unsigned type, enum finish_by by)
 {
@@ -231,11 +244,12 @@ extern "C" int gts7l_finish (unsigned type, enum finish_by by)
   bool  unmounted = false;
   if (by == FINISH_SYSTEM) {
     static const char *const     words[] = {"unknown", "STILL MOUNTED", "unmounted"};
-    const Volumes                now = countVolumes (true);
+    const Volumes                now = countVolumes (true, nullptr);
     counted.total = now.total;
     counted.writable = now.writable;
     const enum shutdown_volumes  state = shutdown_volumes (&counted);
-    LOG ("%u writable volumes before unmounting, %u unmounted, now %u of %u, %u in the list", counted.before, counted.released, now.writable, now.total, counted.listed);
+    LOG ("%u writable volumes before unmounting, %u unmounted, now %u of %u, %d in the list", counted.before,
+         static_cast<unsigned> (__builtin_popcount (counted.released)), now.writable, now.total, counted.listed);
     volumes = words[state];
     unmounted = state == SHUTDOWN_UNMOUNTED;
   }
@@ -251,7 +265,7 @@ extern "C" int gts7l_finish (unsigned type, enum finish_by by)
   step = "the power chip";
   gts7l_power_off (!restart, by != FINISH_TEST, unmounted && !problem);
   step = "the last record";
-  gts7l_last_write (type, problem, volumes, false);
+  gts7l_last_write (type, by == FINISH_LIMIT ? forced : names[by], problem, volumes, false);
   gts7l_cut_power (restart);
   return -1;
 }
