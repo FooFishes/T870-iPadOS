@@ -32,6 +32,9 @@ extern "C" void _enable_preemption(void);
 // Gts7lPlatform
 extern "C" void gts7l_smmu_lock(void);
 extern "C" void gts7l_smmu_unlock(void);
+// 上游的 ArmCpu
+extern "C" IOReturn armcpu_spi_attach(uint32_t interrupt, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
+extern "C" uint64_t armcpu_spi_count(uint32_t interrupt);
 
 // 固件由 scripts/build-gts7l-wifi.py 从平板自己的分区备份里放进来，仓库里没有
 #define FIRMWARE(name) extern "C" const uint8_t gts7l_wifi_##name##_start[], gts7l_wifi_##name##_end[]
@@ -49,6 +52,7 @@ constexpr uint64_t smmuBase = 0x15000000, windowBus = 0xa0000000;
 constexpr uint32_t smmuSize = 0x100000, windowBytes = 96u << 20, tableBytes = 0x40000, messagePage = 4096;
 constexpr uint16_t stream = 0x1c01;                                    // 网卡；根端口（0x1c00）自己不访问内存
 constexpr unsigned firstBank = 8, addressSpaceId = 0x1c;
+constexpr uint32_t messageInterrupt = 32 + 141;                        // PCIe 控制器收到网卡的消息
 
 IOBufferMemoryDescriptor *windowMemory, *tableMemory;
 struct wifi_window window;
@@ -241,8 +245,16 @@ int firmware(const char *path, const uint8_t **data, size_t *size) {
   return -1;
 }
 
+// 控制器收下网卡的消息后发出中断，直到取走为止。中断里只取走编号，处理交给工作线程
+uint32_t arrived;
+bool interrupts;
+void messageArrived(void *) {
+  __atomic_fetch_or(&arrived, pcie::takeMessages(), __ATOMIC_RELEASE);
+  gts7l_wifi_wake();
+}
+
 void gatherEvents() {
-  if (const uint32_t messages = pcie::takeMessages()) nw_wifi_irq_pending(messages);
+  if (const uint32_t messages = pcie::takeMessages() | __atomic_exchange_n(&arrived, 0, __ATOMIC_ACQ_REL)) nw_wifi_irq_pending(messages);
   nw_wifi_poll();
 }
 
@@ -252,6 +264,11 @@ int writeConfiguration(int offset, int size, uint32_t value) { pcie::write(place
 int messageTarget(uint32_t *low, uint32_t *high, uint32_t *data) {
   *low = static_cast<uint32_t>(windowBus) + windowBytes - messagePage; *high = 0; *data = 0;
   pcie::openMessages(*low);
+  if (!interrupts) {
+    const IOReturn result = armcpu_spi_attach(messageInterrupt, false, messageArrived, nullptr, nullptr, nullptr);
+    interrupts = result == kIOReturnSuccess;
+    if (!interrupts) LOG("interrupt %u: error %x, asking every 2 ms instead", messageInterrupt, result);
+  }
   return 0;
 }
 
@@ -303,10 +320,10 @@ void scanned() {
   nw_wifi_irq_mode(1);
   const int result = nw_wifi_start(&platform, &board);
   LOG("start: %d, stage %u", result, nw_wifi_stats.stage);
-  uint64_t nextScan = 0, nextReport = 0;
+  uint64_t nextScan = 0, nextReport = 0, rounds = 0;
   constexpr uint32_t ready = 4;
   uint32_t stage = 0;
-  for (;;) {
+  for (;; rounds++) {
     gatherEvents();
     if (nw_wifi_step()) continue;
     const uint64_t now = milliseconds();
@@ -322,15 +339,16 @@ void scanned() {
     }
     if (now >= nextReport) {
       nextReport = now + 20000;
-      LOG("stage %u, %u scans, %u networks, %u frames, error %d, shared memory %u KiB (most %u)", stage, nw_wifi_stats.scans, nw_wifi_stats.bss_seen,
-          nw_wifi_stats.frames, nw_wifi_stats.last_err, window.used, window.most);
+      LOG("stage %u, %u scans, %u networks, %u frames, error %d, shared memory %u KiB (most %u), %llu interrupts, %llu rounds", stage, nw_wifi_stats.scans,
+          nw_wifi_stats.bss_seen, nw_wifi_stats.frames, nw_wifi_stats.last_err, window.used, window.most, armcpu_spi_count(messageInterrupt), rounds);
       if (stage < ready) { pcie::logErrors(); logFaults(); }
     }
     if (mode == 2 && stage == ready && now >= nextScan) {
       nextScan = now + 30000;
       LOG("scan requested: %d", nw_wifi_scan(nullptr, 0));
     }
-    const unsigned wait = nw_wifi_wait_ms(2);
+    // 有中断时，别的线程的请求和网卡的消息都会叫醒这里，只是以防万一才定期醒来
+    const unsigned wait = nw_wifi_wait_ms(armcpu_spi_count(messageInterrupt) ? 100 : 2);
     if (wait) pause(wait);
   }
 }
