@@ -110,6 +110,7 @@ OSStatus CMVideoFormatDescriptionCreate(CFAllocatorRef, uint32_t type, int32_t w
 CFTypeRef CMSampleBufferGetImageBuffer(CMSampleBufferRef);
 CFTypeRef CMSampleBufferGetDataBuffer(CMSampleBufferRef);
 CMTime CMSampleBufferGetPresentationTimeStamp(CMSampleBufferRef);
+CMTime CMSampleBufferGetDuration(CMSampleBufferRef);
 CFIndex CMSampleBufferGetNumSamples(CMSampleBufferRef);
 size_t CMSampleBufferGetTotalSampleSize(CMSampleBufferRef);
 CMFormatDescriptionRef CMSampleBufferGetFormatDescription(CMSampleBufferRef);
