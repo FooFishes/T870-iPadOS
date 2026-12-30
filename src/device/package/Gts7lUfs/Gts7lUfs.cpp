@@ -71,6 +71,7 @@ class Gts7lUfsController : public IOService {
   volatile bool spinning = false; // panic 时不能睡眠
   bool reported = false;          // 控制器停下的原因已经记录过
   unsigned complaints = 0;
+  uint32_t cutOff = 0;            // 收尾开始以后没有写完的写入请求
   uint64_t verifyTime = 0;        // 校验系统分区的总用时
   struct ufs_capacity dataCapacity = {};
 
@@ -121,12 +122,25 @@ public:
   IOReturn transferData(const struct ufs_capacity &capacity, uint64_t block, uint32_t blocks,
                         IOMemoryDescriptor *buffer, uint64_t offset, bool write);
   IOReturn synchronizeData();
-  // 每个请求先 accept，成功后不论结果都要 finish。不接受时 refuse 给出应当返回的错误
-  bool accept() { return ufs_port_accept(&port); }
-  void finish() { ufs_port_finish(&port); }
+  // 每个请求先 accept，成功后不论结果都要 finish。不接受时 refuse 给出应当返回的错误。
+  // 写入先取得 order 再登记：已经登记的写入都持有它，之后到来的写回缓存一定等得到它们
+  bool accept(bool write = false) {
+    if (write) IORWLockRead(order);
+    if (ufs_port_accept(&port)) return true;
+    if (write) IORWLockUnlock(order);
+    return false;
+  }
+  void finish(bool write = false) {
+    if (write) IORWLockUnlock(order);
+    ufs_port_finish(&port);
+  }
   IOReturn refuse();
-  void beginWrite() { IORWLockRead(order); }
-  void endWrite() { IORWLockUnlock(order); }
+  // 登记过的请求没有做完，是不是因为正在收尾。在 finish 之前调用：之后收尾的一方就会来核对
+  bool interrupted(bool write) {
+    if (!ufs_port_closing(&port)) return false;
+    if (write) __atomic_add_fetch(&cutOff, 1, __ATOMIC_SEQ_CST);
+    return true;
+  }
   // 关机和重启前：不再接受请求，等已接受的做完，把设备的缓存写进闪存。返回 nullptr 表示全部写完，否则是没有写完的原因
   const char *close(unsigned milliseconds);
   // 重启记录。read 和 write 都是整个区域。write 在 panic 时也能用：不睡眠、不加锁、不分配内存，取不到就放弃
@@ -201,19 +215,19 @@ IOReturn Gts7lUfsDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block
   if (!completion || !completion->action || !count || block >= blocks || count > blocks - block ||
       buffer->getLength() < count * capacity.block_size) return kIOReturnBadArgument;
   // 返回错误时由上层通知请求的发出者，所以没有接受的请求不能再调用 completion
-  if (!controller->accept()) return controller->refuse();
+  if (!controller->accept(write)) return controller->refuse();
   const uint32_t step = transferSize / capacity.block_size;
   uint64_t done = 0;
   IOReturn status = kIOReturnSuccess;
-  if (write) controller->beginWrite();
   while (done < count && status == kIOReturnSuccess) {
     uint32_t part = static_cast<uint32_t>(count - done < step ? count - done : step);
     status = dataDisk ? controller->transferData(capacity, block + done, part, buffer, done * capacity.block_size, write)
                       : controller->readBlocks(lun, capacity, block + done, part, buffer, done * capacity.block_size);
     if (status == kIOReturnSuccess) done += part;
   }
-  if (write) controller->endWrite();
-  controller->finish();
+  const bool interrupted = status != kIOReturnSuccess && controller->interrupted(write);
+  controller->finish(write);
+  if (interrupted) controller->refuse();   // 晚一点才报错
   completion->action(completion->target, completion->parameter, status, done * capacity.block_size); // 可能立刻发出下一个请求，所以不能持有任何锁
   return kIOReturnSuccess;
 }
@@ -512,22 +526,27 @@ IOReturn Gts7lUfsController::synchronizeData() {
   }
   IOLockUnlock(gate);
   IORWLockUnlock(order);
+  const bool late = status != UFS_OK && interrupted(false);
   finish();
+  if (late) return refuse();
   return status == UFS_OK ? kIOReturnSuccess : kIOReturnIOError;
 }
 
 // 收尾之后机器马上就要断电。这时报错会让正在换页的程序出错，launchd 出错更会引起 panic，把关机变成重启，所以先等着
 IOReturn Gts7lUfsController::refuse() {
-  for (unsigned waited = 0; !ufs_port_lost(&port) && waited < 20; waited++) IOSleep(1000);
+  for (unsigned waited = 0; ufs_port_closing(&port) && waited < 20; waited++) IOSleep(1000);
   return kIOReturnOffline;
 }
 
 const char *Gts7lUfsController::close(unsigned milliseconds) {
   const uint64_t start = portNow(nullptr), deadline = start + milliseconds * 1000ull;
   ufs_port_stop_accepting(&port, deadline);
-  // 正在进行的命令到了期限也会停止等待，之后它的线程还要一点时间退出来
+  // 到了期限，正在进行的命令最多再等 1 秒，后面的不再发出，之后它们的线程还要一点时间退出来
   while (!ufs_port_drained(&port) && portNow(nullptr) < deadline + 2000000) IOSleep(1);
-  if (!ufs_port_drained(&port)) return ufs_port_lost(&port) ? "the controller stopped answering" : "requests still running";
+  if (!ufs_port_drained(&port)) {
+    LOG("%u requests still running after %llu ms, doorbell %08x", port.accepted, (portNow(nullptr) - start) / 1000, host.read(UFS_REG_UTRLDBR));
+    return ufs_port_lost(&port) ? "the controller stopped answering" : "requests still running";
+  }
   const char *problem = nullptr;
   IOLockLock(gate);
   if (ufs_port_begin(&port)) {
@@ -536,11 +555,15 @@ const char *Gts7lUfsController::close(unsigned milliseconds) {
     enum ufs_status status = UFS_OK;
     ufs_cmd_synchronize_cache(&c);
     port.deadline = 0;
-    if (port.normal.window.blocks) status = run(&c, port.normal.window.lun, &r, 5000000);
+    // 设备明确说没有做成时再试。没有等到结果时槽已经作废，不会再发
+    for (int attempt = 0; attempt < 3 && port.normal.window.blocks; attempt++)
+      if ((status = run(&c, port.normal.window.lun, &r, 5000000)) == UFS_OK || status == UFS_PENDING) break;
     if (status != UFS_OK) { failed("last synchronize cache", status, r); problem = "the device did not write its cache"; }
     ufs_port_close(&port);
   } else problem = ufs_port_lost(&port) ? "the controller stopped answering" : "closed before";
   IOLockUnlock(gate);
+  if (cutOff) LOG("%u writes were cut off", cutOff);
+  if (!problem && cutOff) problem = "some writes were cut off";
   uint64_t verified = 0;
   absolutetime_to_nanoseconds(verifyTime, &verified);
   LOG("closed in %llu ms: %s", (portNow(nullptr) - start) / 1000, problem ? problem : "everything written");

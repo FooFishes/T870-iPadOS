@@ -44,7 +44,7 @@ struct ufs_port {
   struct ufs_slot normal, record;
   uint32_t accepted;         // 已经接受、还没有完成的请求
   uint32_t closing;          // 不再接受新的请求
-  uint64_t deadline;         // 收尾时，正在等待的请求最迟等到这一刻（至少 1 秒）。0 表示没有
+  uint64_t deadline;         // 收尾时，正在等待的请求最迟等到这一刻（至少 1 秒），之后也不再发出新的命令。0 表示没有
   // 请求没有等到结果时，停下队列之前的寄存器
   struct { uint32_t doorbell, interrupts, status, errors[5]; } fault;
   // 只由持有 0 号槽的线程更新
@@ -65,12 +65,13 @@ bool ufs_port_usable(const struct ufs_port *p);
 bool ufs_port_lost(const struct ufs_port *p);
 
 // 发出一条命令并等到结果。设备忙、上电通知和被设备中止的命令会重发。
-// 返回 UFS_PENDING 表示没有等到结果，这个槽从此作废
+// 返回 UFS_PENDING 表示没有等到结果，这个槽从此作废。返回 UFS_NOT_SENT 表示收尾的期限已过，什么都没有发出
 enum ufs_status ufs_port_send(struct ufs_port *p, const struct ufs_command *c, uint8_t lun, uint32_t timeout_us, struct ufs_result *r);
 enum ufs_status ufs_port_nop(struct ufs_port *p, uint32_t timeout_us, struct ufs_result *r);
 
 // 收尾：先停止接受，等 ufs_port_drained，再由持有者 close
 void ufs_port_stop_accepting(struct ufs_port *p, uint64_t deadline);
+bool ufs_port_closing(const struct ufs_port *p);
 bool ufs_port_drained(const struct ufs_port *p);
 void ufs_port_close(struct ufs_port *p);
 
