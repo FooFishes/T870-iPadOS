@@ -33,6 +33,7 @@ case "$1 ${2:-}" in
   defconfig*) ;;
   "build kernel")
     [ -z "${KERNEL_FAILS:-}" ] || exit 1
+    echo inputs > "$BUILD_AT/xnu-inputs.json"; echo patches > "$BUILD_AT/xnu-patches.list"
     python3 "$HERE/fake_kernel.py" "$BUILD_AT/kernel/kernel.macho" ${WITHOUT:-} ;;
   "build firmware") echo firmware >> "$CALLS" ;;
   "build payload")
@@ -131,6 +132,8 @@ expect "清单里有驱动的固件、内核的源码和 UEFI" eval 'listed "^�
 same() { python3 -B "$IPADOS/src/uefi/manifest.py" same "$work/a.img" "$out/boot.img" > "$work/out" 2>&1; }
 run boot '"autoreset=300", "gts7l-ufs=2"'
 expect "只换启动参数的两份镜像是同一次构建" same
+rm "$build/xnu-patches.list"; run boot '"autoreset=300"'
+expect "清单里少了一项，不能用来比较" eval '! same'
 echo again > "$IPADOS/src/device/package/driver.c"; kernel dsp.slpi; run boot '"autoreset=300"'
 expect "换了内核就不是同一次构建" eval '! same'
 kernel

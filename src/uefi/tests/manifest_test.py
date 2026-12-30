@@ -107,9 +107,12 @@ class Manifest(unittest.TestCase):
         self.make(gpu__sqe=b'other')
         self.assertNotEqual(self.tool('packed', self.d / 'payload.json', self.kernel).returncode, 0)
 
-    def image(self, name, arguments, *lines):
+    REST = ('UniXNU 5', 'Mu-Silicium 6', '源码 设备树和设置 7', '源码 src/uefi/Platforms 8', '文件 xnu-inputs.json 9', '文件 xnu-patches.list 10')
+
+    def image(self, name, arguments, *lines, rest=REST):
         self.write(f'{name}.img', name + arguments)
-        text = '\n'.join((f'镜像 {name}.img {sha256((name + arguments).encode()).hexdigest()}', f'内核参数 {arguments}', *lines,
+        given = [*lines, *rest, *(['UEFI 1'] if not any(line.startswith('UEFI') for line in lines) else [])]
+        text = '\n'.join((f'镜像 {name}.img {sha256((name + arguments).encode()).hexdigest()}', f'内核参数 {arguments}', *given,
                           f'文件 payload.img {arguments}')) + '\n'
         self.write(f'{name}.manifest', self.tool('seal', text=text).stdout)
         return self.d / f'{name}.img'
@@ -119,7 +122,7 @@ class Manifest(unittest.TestCase):
         daily, test = self.image('daily', 'a=1 b=2', *rest), self.image('test', 'a=1 autoreset=300', *rest)
         result = self.tool('same', daily, test)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('- 启动参数 b=2\n+ 启动参数 autoreset=300\n同一次构建 ', result.stdout)
+        self.assertIn('- 启动参数 b=2\n+ 启动参数 autoreset=300\n内核相同，固件的源码相同\n同一次构建 ', result.stdout)
         self.assertNotIn('UEFI', result.stdout)
         result = self.tool('same', self.image('daily', 'a=1', *rest, 'UEFI 1'), self.image('test', 'a=1', *rest, 'UEFI 2'))     # 每次编译都不同
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -132,13 +135,25 @@ class Manifest(unittest.TestCase):
             self.assertEqual(result.stdout, f'- {line}\n+ {line}9\n')
         self.assertNotEqual(self.tool('same', daily, self.image('fewer', 'a=1', *rest[1:])).returncode, 0)
 
+    def test_incomplete_manifest(self):
+        full = ('源码 内核 1', '文件 kernel.macho 3', *self.REST)
+        whole = self.image('whole', 'a=1', rest=full)
+        self.assertIn('两份镜像完全相同', self.tool('same', whole, whole).stdout)
+        cases = [('极简', ())] + [(f'少了 {line}', full[:i] + full[i + 1:]) for i, line in enumerate(full)] + \
+                [('重复', full + full[:1]), ('没有记录', ('源码 内核 没有记录', *full[1:])), ('没有文件', (full[0], '文件 kernel.macho 没有', *full[2:]))]
+        for what, lines in cases:         # 两份同样不完整的清单看起来相同，但什么也没有证明
+            with self.subTest(what):
+                result = self.tool('same', self.image('one', 'a=1', rest=lines), self.image('two', 'a=1', rest=lines))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('同一次构建', result.stdout)
+
     def test_manifest_of_another_image(self):
-        first, second = self.image('first', 'a=1', '文件 kernel.macho 3'), self.image('second', 'a=1', '文件 kernel.macho 4')
+        first, second = (self.image(name, 'a=1', '源码 内核 1', f'文件 kernel.macho {i}') for name, i in (('first', 3), ('second', 4)))
         text = (self.d / 'second.manifest').read_text(encoding='utf-8')
         for what, change in (('换了镜像', lambda: second.write_bytes(b'x')), ('没有清单', (self.d / 'second.manifest').unlink),
                              ('改了一行', lambda: self.write('second.manifest', text.replace('macho 4', 'macho 3'))), ('空的', lambda: self.write('second.manifest', ''))):
             with self.subTest(what):
-                second = self.image('second', 'a=1', '文件 kernel.macho 4')
+                second = self.image('second', 'a=1', '源码 内核 1', '文件 kernel.macho 4')
                 change()
                 self.assertNotEqual(self.tool('same', first, second).returncode, 0)
 

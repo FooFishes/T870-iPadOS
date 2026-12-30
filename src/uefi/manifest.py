@@ -7,7 +7,7 @@
   manifest.py check <kernel.macho> <设备层目录> <参数>  按启动参数打开的功能核对内核，缺少时列出并返回非 0
   manifest.py packed <payload.json> <kernel.macho>     载荷里的内核就是这一个
   manifest.py seal                                     给标准输入的清单加上最后一行“构建”
-  manifest.py same <镜像> <镜像>                        两份镜像各自与清单相符，并且出自同一次构建；启动参数可以不同
+  manifest.py same <镜像> <镜像>                        两份镜像各自与完整的清单相符，内核和固件的源码相同；启动参数可以不同
 
 固件从平板自己的备份里放进内核，缺少时内核照样能编译，驱动要到真机上才停下。所以这里只看编译出来的内核：
 每一份都在符号 _gts7l_<功能>_<名字>_start 和 _end 之间。
@@ -39,6 +39,9 @@ HOW = {
 # 这几行随启动参数变化，其余的在同一次构建里都相同。UEFI 每次打包都重新编译，链接器写进去的调试信息编号和编译日期会变，
 # 所以它的摘要只作记录，源码是否相同看“源码 src/uefi/Platforms”、Mu-Silicium 的版本和补丁
 VARIES = ('镜像 ', '内核参数 ', '文件 payload.img ', 'UEFI ', '构建 ')
+# 清单里必须各有一行、而且有内容的项目。少了哪一项，都说不清两份镜像是不是由同样的东西做成
+REQUIRED = ('镜像', '内核参数', 'UniXNU', 'Mu-Silicium', '源码 内核', '源码 设备树和设置', '源码 src/uefi/Platforms', 'UEFI',
+            '文件 xnu-inputs.json', '文件 xnu-patches.list', '文件 kernel.macho', '文件 payload.img', '构建')
 SOURCES = ('package', 'patches', 'scripts', 'configs')
 SETTINGS = ('board', 'components', 'kernel')    # board.toml 里编译内核用到的几段，其余的打包时才用
 digest = lambda data: hashlib.sha256(data).hexdigest()
@@ -136,6 +139,10 @@ def load(image):
         sys.exit(f'{path} 不是这份镜像的清单')
     if lines[-1] != seal(lines[:-1]):
         sys.exit(f'{path} 被改动过，或者是旧格式')
+    for name in REQUIRED:
+        found = [line[len(name) + 1:] for line in lines if line.startswith(name + ' ')]
+        if len(found) != 1 or not found[0] or found[0].startswith('没有'):
+            sys.exit(f'{path} 里的“{name}”{"没有内容或者没有这一项" if len(found) < 2 else "不止一项"}，不能用来比较')
     return lines
 
 
@@ -155,6 +162,8 @@ def same(first, second):
     firmware = [[line for line in lines if line.startswith('UEFI ')] for lines in (a, b)]
     if firmware[0] != firmware[1]:
         print('UEFI 分别编译，摘要不同，源码相同')
+    # 内核逐字节相同，UEFI 只能证明源码相同，参数和 payload.img 可以不同。镜像逐字节相同时另外说明
+    print('两份镜像完全相同' if a[0].split()[-1] == b[0].split()[-1] else '内核相同，固件的源码相同')
     print('同一次构建', a[-1].split()[1])
 
 
