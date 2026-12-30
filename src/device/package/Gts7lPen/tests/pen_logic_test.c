@@ -2,6 +2,7 @@
 #include "PenLogic.h"
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int checks, failures;
@@ -15,14 +16,25 @@ static void packet(uint8_t d[PEN_PACKET_SIZE], unsigned flags, unsigned x, unsig
   d[8] = (uint8_t)(int8_t)tx; d[9] = (uint8_t)(int8_t)ty;
 }
 
+// 真机上的芯片（第 125 轮）报告的范围。设备树里写的是 22656 x 14160
+static const struct pen_range tablet = {23585, 14741};
+
 static void info(void) {
   struct pen_info i;
   uint8_t d[PEN_QUERY_SIZE] = {0};
   CHECK(!pen_parse_info(d, &i));
-  static const uint8_t good[] = {0x0F, 0x58, 0x80, 0x37, 0x50, 0x0F, 0xFF, 0x12, 0x34, 0x45, 0x01, 63, 63, 255};
+  static const uint8_t good[] = {0x0F, 0x5C, 0x21, 0x39, 0x95, 0x0F, 0xFF, 0x40, 0x5B, 0x45, 0x01, 63, 63, 255};
   memcpy(d + 16, good, sizeof good);
-  CHECK(pen_parse_info(d, &i) && i.x == PEN_SENSOR_X && i.y == PEN_SENSOR_Y && i.pressure == PEN_PRESSURE);
-  CHECK(i.firmware == 0x1234 && i.chip == 0x45 && i.tilt_x == 63 && i.tilt_y == 63 && i.distance == 255);
+  CHECK(pen_parse_info(d, &i) && i.x == tablet.x && i.y == tablet.y && i.pressure == PEN_PRESSURE);
+  CHECK(i.firmware == 0x405B && i.chip == 0x45 && i.tilt_x == 63 && i.tilt_y == 63 && i.distance == 255);
+  CHECK(pen_usable(&i));
+  static const struct { uint16_t x, y, pressure; bool good; } ranges[] = {
+    {22656, 14160, 4095, true}, {23585, 14741, 2047, false}, {14741, 23585, 4095, false}, {23585, 14000, 4095, false}, {23585, 15500, 4095, false},
+    {11792, 7370, 4095, false}, {47170, 29482, 4095, false}, {0xFFFF, 0xFFFF, 0xFFFF, false}, {0, 0, 4095, false}};
+  for (unsigned n = 0; n < sizeof ranges / sizeof *ranges; n++) {
+    const struct pen_info other = {.x = ranges[n].x, .y = ranges[n].y, .pressure = ranges[n].pressure};
+    CHECK(pen_usable(&other) == ranges[n].good);
+  }
   d[17] = d[18] = 0;
   CHECK(!pen_parse_info(d, &i));
 }
@@ -32,32 +44,42 @@ static void packets(void) {
   struct pen_sample s = {0};
   // 传感器横轴反向后对应屏幕纵轴
   packet(d, 0x90, 0, 0, 0x123, 7, 10, -20);
-  CHECK(pen_parse_packet(d, &s) == PEN_COORDINATES && s.x == 0 && s.y == PEN_HEIGHT);
+  CHECK(pen_parse_packet(d, &tablet, &s) == PEN_COORDINATES && s.x == 0 && s.y == PEN_HEIGHT);
   CHECK(s.near && s.tip && !s.button && !s.eraser && s.pressure == 0x123 && s.distance == 7 && s.tilt_x == -20 && s.tilt_y == -10);
-  packet(d, 0xE0, PEN_SENSOR_X, PEN_SENSOR_Y, 0, 200, -128, 0);
-  CHECK(pen_parse_packet(d, &s) == PEN_COORDINATES && s.x == PEN_WIDTH && s.y == 0);
+  packet(d, 0xE0, tablet.x, tablet.y, 0, 200, -128, 0);
+  CHECK(pen_parse_packet(d, &tablet, &s) == PEN_COORDINATES && s.x == PEN_WIDTH && s.y == 0);
   CHECK(!s.tip && s.button && s.eraser && s.tilt_y == 127);
-  packet(d, 0x90, PEN_SENSOR_X + 1, 0, 0, 0, 0, 0);
-  CHECK(pen_parse_packet(d, &s) == PEN_OTHER);
-  packet(d, 0x90, 0, PEN_SENSOR_Y + 1, 0, 0, 0, 0);
-  CHECK(pen_parse_packet(d, &s) == PEN_OTHER);
+  packet(d, 0x90, tablet.x + 1, 0, 0, 0, 0, 0);
+  CHECK(pen_parse_packet(d, &tablet, &s) == PEN_OTHER);
+  packet(d, 0x90, 0, tablet.y + 1, 0, 0, 0, 0);
+  CHECK(pen_parse_packet(d, &tablet, &s) == PEN_OTHER);
+  // 换算后不超出屏幕，次序不变，误差不到半个单位；屏幕中央仍在中央
+  for (unsigned x = 0, before = PEN_HEIGHT; x <= tablet.x; x += 5) {
+    packet(d, 0x90, x, x * tablet.y / tablet.x, 0, 0, 0, 0);
+    CHECK(pen_parse_packet(d, &tablet, &s) == PEN_COORDINATES && s.y <= before && fabs(s.y - (tablet.x - x) * (double)PEN_HEIGHT / tablet.x) <= 0.5 && s.x <= PEN_WIDTH);
+    before = s.y;
+  }
+  packet(d, 0x90, tablet.x / 2, tablet.y / 2, 0, 0, 0, 0);
+  CHECK(pen_parse_packet(d, &tablet, &s) == PEN_COORDINATES && abs(s.x - PEN_WIDTH / 2) <= 1 && abs(s.y - PEN_HEIGHT / 2) <= 1);
+  const struct pen_range unknown = {0, 0};
+  CHECK(pen_parse_packet(d, &unknown, &s) == PEN_OTHER);   // 还不知道范围时不接受坐标，也不能除以 0
   packet(d, 0, 0, 0, 0, 0, 0, 0);
-  CHECK(pen_parse_packet(d, &s) == PEN_GONE);
+  CHECK(pen_parse_packet(d, &tablet, &s) == PEN_GONE);
   memset(d, 0, sizeof d);
   d[0] = 13; d[1] = 10; d[3] = 0x80;
-  CHECK(pen_parse_packet(d, &s) == PEN_COVER_CLOSED);
+  CHECK(pen_parse_packet(d, &tablet, &s) == PEN_COVER_CLOSED);
   d[3] = 0;
-  CHECK(pen_parse_packet(d, &s) == PEN_COVER_OPEN);
+  CHECK(pen_parse_packet(d, &tablet, &s) == PEN_COVER_OPEN);
   for (unsigned kind = 0; kind < 16; kind++) {
     memset(d, 0xFF, sizeof d);
     d[0] = (uint8_t)(0xF0 | kind);
-    if (kind != 1) CHECK(pen_parse_packet(d, &s) == PEN_OTHER);
+    if (kind != 1) CHECK(pen_parse_packet(d, &tablet, &s) == PEN_OTHER);
   }
 }
 
 static void tracking(void) {
   uint8_t d[PEN_PACKET_SIZE];
-  struct pen_tracker t = {0};
+  struct pen_tracker t = {.range = {16000, 16000}};      // 横向与屏幕的单位相同，便于核对
   packet(d, 0x80, 100, 200, 0, 90, 0, 0);
   CHECK(!pen_update(&t, d, 1000) && !t.now.near);        // 第一个坐标丢掉
   CHECK(pen_update(&t, d, 1005) && t.now.near && !t.now.tip && t.now.x == 200);

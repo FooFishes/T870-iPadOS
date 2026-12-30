@@ -128,7 +128,7 @@ void extend(IOService *driver, void *event, IOOptionBits options) {
 // 每一笔、每次从靠近到离开各写一行
 void summarise(const struct pen_sample &sample) {
   static struct pen_summary s;
-  auto pixels = [](int units) { return units * 1600 / PEN_WIDTH; };
+  auto pixels = [](int units) { return units / PEN_PIXEL; };
   auto degrees = [](int32_t radians) { return static_cast<int>(radians * 180LL / 205887); };
   pen_summarise(&s, &sample);
   if (s.points && !s.down) {
@@ -300,9 +300,10 @@ public:
       if (answered && pen_parse_info(data, &info)) {
         LOG("chip %02x, firmware %04x, %ux%u, pressure %u, tilt %u/%u, height %u", info.chip, info.firmware, info.x, info.y, info.pressure, info.tilt_x, info.tilt_y,
             info.distance);
-        const bool known = info.x == PEN_SENSOR_X && info.y == PEN_SENSOR_Y && info.pressure == PEN_PRESSURE;
-        if (!known) LOG("unexpected ranges, not using it");
-        return known;
+        tracker.range = {info.x, info.y};
+        if (pen_usable(&info)) return true;
+        LOG("these ranges do not fit the screen, not using it");
+        return false;
       }
       if (attempt == 0 || attempt == 9)
         LOG("query %d: %s, bus status %08x, %02x %02x %02x %02x | %02x %02x %02x %02x", attempt, answered ? "not a chip description" : "no answer", bus.lastError, data[0], data[1],
@@ -406,8 +407,8 @@ extern "C" bool gts7l_cover_closed(void) { return coverClosed; }
 // 自动演示，坐标的单位是像素：在同一点悬停并按一下侧键，或者画一笔
 extern "C" void gts7l_pen_button(uint32_t x, uint32_t y) {
   struct pen_sample sample = {};
-  sample.x = static_cast<uint16_t>(x * PEN_WIDTH / 1600);
-  sample.y = static_cast<uint16_t>(y * PEN_WIDTH / 1600);
+  sample.x = static_cast<uint16_t>(x * PEN_PIXEL);
+  sample.y = static_cast<uint16_t>(y * PEN_PIXEL);
   sample.distance = 40;
   for (int i = 0; i < 40; i++) {
     sample.near = i < 39;
@@ -418,7 +419,7 @@ extern "C" void gts7l_pen_button(uint32_t x, uint32_t y) {
 }
 
 extern "C" void gts7l_pen_stroke(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ms) {
-  auto scaled = [](uint32_t pixel) { return static_cast<uint16_t>(pixel * PEN_WIDTH / 1600); };
+  auto scaled = [](uint32_t pixel) { return static_cast<uint16_t>(pixel * PEN_PIXEL); };
   const uint16_t from[] = {scaled(x0), scaled(y0)}, to[] = {scaled(x1), scaled(y1)};
   const int steps = static_cast<int>(max(ms / 8, 2u));
   struct pen_sample sample;

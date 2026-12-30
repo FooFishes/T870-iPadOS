@@ -1,6 +1,7 @@
 // 手写笔和保护壳的规则，不访问硬件：解释 WACOM W9021 的数据包，换算成屏幕上的位置和倾角，编成 HID 报告。
 //
-// 数据包的格式和坐标的转换方法来自三星公开的内核源码 drivers/input/wacom，数值来自本机设备树的 wacom@56。
+// 数据包的格式和坐标的转换方法来自三星公开的内核源码 drivers/input/wacom。坐标的范围以芯片报告的为准：本机设备树
+// 里的 max_coords 与芯片不同，而且没有 use_dt_coord，三星的驱动这时也不用它。
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
@@ -14,8 +15,7 @@ enum {
   PEN_ADDRESS = 0x56,                           // 0x09 是芯片烧写固件时的地址，不能使用
   PEN_QUERY_SIZE = 31, PEN_PACKET_SIZE = 17,    // 直接读，不用先写寄存器号
   PEN_COMMAND_STOP = 0x30, PEN_COMMAND_START = 0x31, PEN_COMMAND_LEAVE_SURVEY = 0x2D,
-  PEN_SENSOR_X = 0x5880, PEN_SENSOR_Y = 0x3750, // 传感器横放，和竖屏差 90 度
-  PEN_WIDTH = PEN_SENSOR_Y, PEN_HEIGHT = PEN_SENSOR_X,
+  PEN_PIXEL = 10, PEN_WIDTH = 1600 * PEN_PIXEL, PEN_HEIGHT = 2560 * PEN_PIXEL,   // 交给系统的坐标，每个像素 10 个单位
   PEN_PRESSURE = 0xFFF, PEN_TILT = 63, PEN_DISTANCE = 0xFF,
   PEN_REPORT_SIZE = 8, COVER_REPORT_SIZE = 1,
   PEN_GRAMS = 500, PEN_HOVER = 12,              // 交给系统的最大压力（克）和悬停高度（毫米），与 Apple Pencil 相同
@@ -26,8 +26,13 @@ struct pen_info {
   uint8_t chip, tilt_x, tilt_y, distance;
 };
 bool pen_parse_info(const uint8_t data[PEN_QUERY_SIZE], struct pen_info *info);
+// 范围是否像这块 11 英寸 16:10 的屏幕。芯片的单位是 0.01 毫米
+bool pen_usable(const struct pen_info *info);
 
-// 位置以屏幕左上角为原点，横向 0 到 PEN_WIDTH，纵向 0 到 PEN_HEIGHT，每个像素 8.85 个单位。
+// 芯片坐标的最大值。传感器横放，和竖屏差 90 度，x 是长边
+struct pen_range { uint16_t x, y; };
+
+// 位置以屏幕左上角为原点，横向 0 到 PEN_WIDTH，纵向 0 到 PEN_HEIGHT。
 // 倾角的单位是度，笔尾向右、向下倾斜为正
 struct pen_sample {
   bool near, tip, button, eraser;
@@ -37,9 +42,10 @@ struct pen_sample {
 };
 
 enum pen_packet { PEN_OTHER, PEN_COORDINATES, PEN_GONE, PEN_COVER_CLOSED, PEN_COVER_OPEN };
-enum pen_packet pen_parse_packet(const uint8_t data[PEN_PACKET_SIZE], struct pen_sample *sample);
+enum pen_packet pen_parse_packet(const uint8_t data[PEN_PACKET_SIZE], const struct pen_range *range, struct pen_sample *sample);
 
 struct pen_tracker {
+  struct pen_range range;                       // 使用前要填好，为 0 时不接受坐标
   struct pen_sample now;
   uint64_t seen;                                // 上一个坐标包的时间，毫秒
   bool first;                                   // 刚靠近时的第一个坐标不准，要丢掉

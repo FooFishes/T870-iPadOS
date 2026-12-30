@@ -14,17 +14,25 @@ bool pen_parse_info(const uint8_t data[PEN_QUERY_SIZE], struct pen_info *info) {
   return info->x && info->y && info->pressure;
 }
 
+bool pen_usable(const struct pen_info *i) {
+  const int difference = i->x * 10 - i->y * 16;
+  // 长边 200 到 270 毫米，长宽比和 1.6 相差不到 2%。压力直接按 PEN_PRESSURE 交给系统，所以必须一致
+  return i->x >= 20000 && i->x <= 27000 && difference * 50 <= i->y * 16 && -difference * 50 <= i->y * 16 && i->pressure == PEN_PRESSURE;
+}
+
+static uint16_t scale(uint32_t value, uint32_t from, uint32_t to) { return (uint16_t)((value * to + from / 2) / from); }
+
 // 第 0 字节的低 4 位是包的种类，坐标包的高 4 位是状态
 enum { KIND_COORDINATES = 1, KIND_NOTICE = 13, NOTICE_COVER = 10 };
 enum { NEAR = 0x80, ERASER = 0x40, BUTTON = 0x20, TIP = 0x10 };
 
-enum pen_packet pen_parse_packet(const uint8_t d[PEN_PACKET_SIZE], struct pen_sample *s) {
+enum pen_packet pen_parse_packet(const uint8_t d[PEN_PACKET_SIZE], const struct pen_range *range, struct pen_sample *s) {
   const unsigned kind = d[0] & 0x0F;
   if (kind == KIND_NOTICE && d[1] == NOTICE_COVER) return d[3] & 0x80 ? PEN_COVER_CLOSED : PEN_COVER_OPEN;
   if (kind != KIND_COORDINATES) return PEN_OTHER;
   if (!(d[0] & NEAR)) return PEN_GONE;
   const uint16_t x = word(d + 1), y = word(d + 3);
-  if (x > PEN_SENSOR_X || y > PEN_SENSOR_Y) return PEN_OTHER;
+  if (!range->x || !range->y || x > range->x || y > range->y) return PEN_OTHER;
   s->near = true;
   s->tip = d[0] & TIP;
   s->button = d[0] & BUTTON;
@@ -32,8 +40,8 @@ enum pen_packet pen_parse_packet(const uint8_t d[PEN_PACKET_SIZE], struct pen_sa
   s->pressure = (uint16_t)((d[5] & 0x0F) << 8 | d[6]);
   s->distance = d[7];
   // 传感器的横轴反向，再交换两轴
-  s->x = y;
-  s->y = (uint16_t)(PEN_SENSOR_X - x);
+  s->x = scale(y, range->y, PEN_WIDTH);
+  s->y = scale((uint32_t)(range->x - x), range->x, PEN_HEIGHT);
   s->tilt_x = (int8_t)d[9];
   s->tilt_y = (int8_t)(d[8] == 0x80 ? 127 : -(int8_t)d[8]);
   return PEN_COORDINATES;
@@ -49,7 +57,7 @@ static bool leave(struct pen_tracker *t) {
 
 bool pen_update(struct pen_tracker *t, const uint8_t data[PEN_PACKET_SIZE], uint64_t now) {
   struct pen_sample next = t->now;
-  switch (pen_parse_packet(data, &next)) {
+  switch (pen_parse_packet(data, &t->range, &next)) {
     case PEN_GONE: return leave(t);
     case PEN_COORDINATES: break;
     default: return false;
