@@ -101,9 +101,12 @@ static enum import_result bring(const char *from, const char *to, const char *na
 }
 
 // 在随机的时刻取消。取消成功和已经导入只能有一个成立
+static long patience = 100000;    // 纳秒
+static long clock_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000L + t.tv_nsec; }
 static void *cancel_later(void *context) {
     struct import_task *task = context;
-    for (volatile int wait = rand() % 60000; wait > 0; wait--) { }
+    const long until = clock_ns() + patience / 2 + rand() % (patience + 1);
+    while (clock_ns() < until) { }
     return (void *)(intptr_t)import_cancel(task);
 }
 static void race(void) {
@@ -122,8 +125,10 @@ static void race(void) {
         CHECK(imported == (result == IMPORT_OK) && imported != ((intptr_t)step == IMPORT_STOPPED));
         CHECK(install == ((intptr_t)step == IMPORT_INSTALLING) && (imported || holds(target, "old", 3)));
         cancelled += !imported;
+        // 取消得早就多等一会儿，晚了就少等：不论电脑快慢，时刻都落在提交前后，两种结果各占一半左右
+        patience = imported ? patience * 9 / 10 + 1 : patience * 11 / 10 + 1;
     }
-    CHECK(cancelled > 0 && cancelled < 400);
+    CHECK(cancelled > 40 && cancelled < 360);
     put(source, wanted, SIZE);
 }
 
