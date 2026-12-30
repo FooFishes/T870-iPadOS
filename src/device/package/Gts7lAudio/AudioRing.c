@@ -32,8 +32,7 @@ void audio_fill_tone(int16_t *ring, int16_t amplitude)
 {
   int64_t before = -SIN_W, now = 0;
   for (uint32_t i = 0; i < AUDIO_RING_FRAMES; i++) {
-    int16_t value = (int16_t)(now * amplitude / (1 << 30));
-    for (uint32_t c = 0; c < AUDIO_CHANNELS; c++) ring[i * AUDIO_CHANNELS + c] = value;
+    ring[i] = (int16_t)(now * amplitude / (1 << 30));
     int64_t next = (TWO_COS_W * now + (1 << 29)) / (1 << 30) - before;
     before = now;
     now = next;
@@ -42,10 +41,10 @@ void audio_fill_tone(int16_t *ring, int16_t amplitude)
 
 void audio_ring_write(int16_t *ring, uint64_t frame, const int16_t *source, uint32_t count)
 {
-  uint32_t at = (uint32_t)(frame % AUDIO_RING_FRAMES) * AUDIO_CHANNELS;
-  for (uint32_t i = 0; i < count * AUDIO_CHANNELS; i++) {
-    ring[at] = source ? source[i] : 0;
-    if (++at == AUDIO_RING_FRAMES * AUDIO_CHANNELS) at = 0;
+  uint32_t at = (uint32_t)(frame % AUDIO_RING_FRAMES);
+  for (uint32_t i = 0; i < count; i++) {
+    ring[at] = source ? source[i * AUDIO_CHANNELS] : 0;
+    if (++at == AUDIO_RING_FRAMES) at = 0;
   }
 }
 

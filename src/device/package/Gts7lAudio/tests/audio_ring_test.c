@@ -28,29 +28,29 @@ static void test_clock(uint64_t ticks)
 
 static void test_tone(void)
 {
-  static int16_t ring[AUDIO_RING_FRAMES * AUDIO_CHANNELS];
+  static int16_t ring[AUDIO_RING_FRAMES];
   audio_fill_tone(ring, 8000);
   double worst = 0;
   for (uint32_t i = 0; i < AUDIO_RING_FRAMES; i++) {
     double exact = 8000 * sin(2 * M_PI * AUDIO_TONE_CYCLES * i / AUDIO_RING_FRAMES);
-    double off = fabs(ring[2 * i] - exact);
+    double off = fabs(ring[i] - exact);
     if (off > worst) worst = off;
-    assert(ring[2 * i] == ring[2 * i + 1]);
   }
   printf("测试音最大误差 %.2f / 8000\n", worst);
   assert(worst < 3);
-  assert(audio_peak(ring, AUDIO_RING_FRAMES * 2) <= 8001 && audio_peak(ring, AUDIO_RING_FRAMES * 2) > 7990);
+  assert(audio_peak(ring, AUDIO_RING_FRAMES) <= 8001 && audio_peak(ring, AUDIO_RING_FRAMES) > 7990);
 }
 
 static void test_write(void)
 {
-  static int16_t ring[AUDIO_RING_FRAMES * AUDIO_CHANNELS], source[1000 * AUDIO_CHANNELS];
-  for (int i = 0; i < 2000; i++) source[i] = (int16_t)(i + 1);
+  // 主麦克风从 1 数到 1000，副麦克风是负数，不应当出现
+  static int16_t ring[AUDIO_RING_FRAMES], source[1000 * AUDIO_CHANNELS];
+  for (int i = 0; i < 1000; i++) { source[2 * i] = (int16_t)(i + 1); source[2 * i + 1] = (int16_t)-i; }
   audio_ring_write(ring, 3ull * AUDIO_RING_FRAMES - 400, source, 1000);
-  assert(ring[(AUDIO_RING_FRAMES - 400) * 2] == 1 && ring[(AUDIO_RING_FRAMES - 401) * 2] == 0);
-  assert(ring[0] == 801 && ring[599 * 2 + 1] == 2000 && ring[600 * 2] == 0);
+  assert(ring[AUDIO_RING_FRAMES - 400] == 1 && ring[AUDIO_RING_FRAMES - 401] == 0);
+  assert(ring[0] == 401 && ring[599] == 1000 && ring[600] == 0);
   audio_ring_write(ring, AUDIO_RING_FRAMES - 400, NULL, 1000);
-  assert(audio_peak(ring, AUDIO_RING_FRAMES * 2) == 0);
+  assert(audio_peak(ring, AUDIO_RING_FRAMES) == 0);
   int16_t low = INT16_MIN;
   assert(audio_peak(&low, 1) == 32768);
 }

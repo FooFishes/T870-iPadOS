@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define AUDIO_RATE 48000u
-#define AUDIO_CHANNELS 2u
+#define AUDIO_CHANNELS 2u           // 从 ADSP 收到的：左边是主麦克风，右边是副麦克风
 #define AUDIO_RING_FRAMES 8192u     // 一圈的长度，系统要求每走完一圈给出一次时间戳
 #define AUDIO_TONE_CYCLES 75u       // 一圈里测试音的周期数，取整数，接头处才连续：75 * 48000 / 8192 = 439.45 Hz
 
@@ -20,9 +20,11 @@ uint64_t audio_wraps(const struct audio_clock *clock, uint64_t now);
 // now 时刻已经走过的帧数
 uint64_t audio_frames(const struct audio_clock *clock, uint64_t now);
 
-// 用测试音填满一圈，两个声道相同。amplitude 是最大值
+// 交给系统的环形缓冲区是单声道。iPad7,1 的内置麦克风由系统自己的处理链加工（j120_top_mic_general），
+// 给两个声道时，其中的自动增益报“格式不支持”（-10868），整条线路建不起来，应用看到的采样率是 0
+// 用测试音填满一圈。amplitude 是最大值
 void audio_fill_tone(int16_t *ring, int16_t amplitude);
-// 把 count 帧写到从 frame 开始的位置，会绕回开头。source 为空时写静音
+// 把 count 帧里的主麦克风写到从 frame 开始的位置，会绕回开头。source 是收到的双声道，为空时写静音
 void audio_ring_write(int16_t *ring, uint64_t frame, const int16_t *source, uint32_t count);
 // 收到的一段数据应当放在哪里。ADSP 和系统计时器用同一个晶振，速度一致，所以平时一段接一段；
 // 开始时，或者与现在相差太多时，重新对准：这一段的末尾就是现在

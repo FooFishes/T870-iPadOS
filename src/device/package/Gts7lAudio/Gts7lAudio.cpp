@@ -2,7 +2,7 @@
 //
 // 系统自带的声音服务（CoreAudio HAL）在注册表里查找 IOAudio2Device，读它的属性，再映射两块共享内存：
 //   - 引擎状态：走完一圈的帧数和时刻，每圈更新一次。系统据此推算现在录到了哪里
-//   - 环形缓冲区：16 位双声道 48 kHz，一圈 8192 帧
+//   - 环形缓冲区：16 位 48 kHz，一圈 8192 帧，麦克风是单声道（原因见 AudioRing.h），扬声器是双声道
 // 属性的名称取自 CoreAudio 里 HALS_IOA2UCDevice 用到的文字，以及上游 UniXNU 的 NativeIOA2Audio。
 // 设备 UID 决定系统把它当成什么：VirtualAudio 认得 "Digital Mic"（内置麦克风）和 "Speaker"（内置扬声器）。
 //
@@ -29,17 +29,17 @@ namespace {
 constexpr uint32_t fourcc(const char (&s)[5]) {
   return uint32_t(uint8_t(s[0])) << 24 | uint32_t(uint8_t(s[1])) << 16 | uint32_t(uint8_t(s[2])) << 8 | uint8_t(s[3]);
 }
-constexpr uint32_t RING_BYTES = AUDIO_RING_FRAMES * AUDIO_CHANNELS * sizeof(int16_t);
 constexpr uint32_t STREAM = 1, SOURCE = 2;     // 音频流和“声音来源”选项的编号
 
 struct Kind {
   const char *uid, *name, *direction;
   uint32_t terminal;          // USB 音频规范之外的四字符类型，系统用它区分麦克风和扬声器
+  uint32_t channels;
   uint32_t latency, offset;   // 单位是帧
-  uint32_t source;            // 声音来源；0 表示没有这个选项。录音之前 VirtualAudio 会选 imi1（第一个内置麦克风），选不上就不录
+  uint32_t source;            // 声音来源；0 表示没有这个选项。录音之前 VirtualAudio 会选 imi1（第一个内置麦克风），选不上时在日志里报错
 };
-constexpr Kind microphone = {"Digital Mic", "Tab S7 Microphone", "input", fourcc("micr"), 48, 1440, fourcc("imi1")},
-  speaker = {"Speaker", "Tab S7 Speaker", "output", fourcc("spkr"), 48, 480, 0};
+constexpr Kind microphone = {"Digital Mic", "Tab S7 Microphone", "input", fourcc("micr"), 1, 48, 1440, fourcc("imi1")},
+  speaker = {"Speaker", "Tab S7 Speaker", "output", fourcc("spkr"), 2, 48, 480, 0};
 // 系统读到的位置比现在晚 offset 帧。一段 480 帧，又可能晚到 AUDIO_FEED_SLACK，写好之前不能被读到，否则会读到上一圈的旧声音
 static_assert(microphone.offset > 480 + AUDIO_FEED_SLACK, "读取的余量不够");
 }  // namespace
@@ -98,14 +98,14 @@ OSDefineMetaClassAndStructors(Gts7lAudioDevice, IOAudio2Device)
 // 属性必须在父类的 start 之前写好，它在最后登记服务，系统随即来读
 bool Gts7lAudioDevice::describe() {
   constexpr unsigned long long rate = static_cast<unsigned long long>(AUDIO_RATE) << 32;   // 32.32 定点数
-  constexpr unsigned frame = AUDIO_CHANNELS * sizeof(int16_t);
+  const unsigned frame = kind->channels * sizeof(int16_t);
   char format[512];
   // format flags 0xc：有符号整数、紧密排列
   snprintf(format, sizeof(format),
     "<key>format ID</key><integer size=\"32\">%u</integer><key>format flags</key><integer size=\"32\">12</integer>"
     "<key>bytes per packet</key><integer size=\"32\">%u</integer><key>frames per packet</key><integer size=\"32\">1</integer>"
     "<key>bytes per frame</key><integer size=\"32\">%u</integer><key>channels per frame</key><integer size=\"32\">%u</integer>"
-    "<key>bits per channel</key><integer size=\"32\">16</integer>", fourcc("lpcm"), frame, frame, AUDIO_CHANNELS);
+    "<key>bits per channel</key><integer size=\"32\">16</integer>", fourcc("lpcm"), frame, frame, kind->channels);
 
   char controls[640] = "";
   if (kind->source) snprintf(controls, sizeof(controls),
@@ -151,7 +151,7 @@ Gts7lAudioDevice *Gts7lAudioDevice::publish(IOService *provider, const Kind &kin
   if (!device || !device->init()) { OSSafeReleaseNULL(device); return nullptr; }
   device->kind = &kind;
   device->live = live;
-  device->ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, uint32_t(kIODirectionInOut) | kIOMemoryKernelUserShared, round_page(RING_BYTES), page_size);
+  device->ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, uint32_t(kIODirectionInOut) | kIOMemoryKernelUserShared, round_page(AUDIO_RING_FRAMES * kind.channels * sizeof(int16_t)), page_size);
   device->timer = thread_call_allocate(tick, device);
   if (device->ring && device->timer && device->describe()) {
     bzero(device->samples(), device->ring->getLength());
