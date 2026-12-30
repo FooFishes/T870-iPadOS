@@ -7,7 +7,7 @@
 //   gts7l-backlight=2   另外改变几次亮度，每次都从面板读回来核对。只用于测试
 //   gts7l-backlight=3   把亮度调节交给系统。模拟器里没有面板，只记录系统的请求
 //   gts7l-backlight=4   同 3，但告诉系统面板有多少尼特，系统也用尼特请求亮度。自动亮度需要这个：它的曲线以尼特计算，
-//                       不知道面板的亮度时系统当作最高 1 尼特，算出来的结果总是最亮
+//                       不知道面板的亮度时系统当作最高 1 尼特，亮度不随环境光变化
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
@@ -165,6 +165,13 @@ void Gts7lBacklight::publishNits() {
     OSSafeReleaseNULL(number);
   }
   if (all) setProperty("backlight-calibration-parameters", all);
+  // 滑块从最左到最右均匀分成几段，每个端点是多少尼特。没有这个表，系统不接受这块屏幕。用平方曲线，接近眼睛的感觉
+  constexpr uint32_t steps = 16;
+  uint32_t slider[steps + 1];
+  for (uint32_t i = 0; i <= steps; i++) slider[i] = least + static_cast<uint32_t>(static_cast<uint64_t>(most - least) * i * i / (steps * steps));
+  OSData *table = OSData::withBytes(slider, sizeof(slider));
+  if (table) setProperty("backlight-marketing-table", table);
+  OSSafeReleaseNULL(table);
   setProperty("new-backlight-architecture", kOSBooleanTrue);
   OSSafeReleaseNULL(all);
 }
