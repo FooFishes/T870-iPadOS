@@ -79,41 +79,46 @@ static uint64_t start_ipados(void) {
   return (uint64_t)(kernel() + gImage.firmware);
 }
 
-// 用 UEFI 启动时的同一段代码写“下次进 recovery”的标记，再重启。没有写成就不重启
+// 存储控制器没有确认停下时，哪个系统都不自动启动，先重启：芯片复位以后它一定停了。
+// 重启没有生效时，倒计时只用来再试一次；这时才列出安卓，要按键才启动，它会重新初始化控制器
+static bool restart_failed;
+
+// 用 UEFI 启动时的同一段代码写“下次进 recovery”的标记，再重启。没有写成就不重启；
+// 但控制器没有确认停下时，要紧的是复位，不进 recovery 而是回到这个菜单也可以
 static void start_recovery(void) {
   MarkResetToRecovery();
   LOG("recovery: spmi %x apid %u status %x spare %x written %u hard reset %u", gResetMark.ArbiterVersion, gResetMark.Apid,
       gResetMark.SpmiStatus, gResetMark.SpareBefore, gResetMark.SpareWritten, gResetMark.HardReset);
-  if (!gResetMark.SpareWritten || !gResetMark.HardReset) return;
+  if ((!gResetMark.SpareWritten || !gResetMark.HardReset) && !storage_unconfirmed()) return;
   write32(PS_HOLD, 0);
   delay_us(2000000);
   LOG("recovery: still running after the reset request");
+  restart_failed = storage_unconfirmed();
 }
 
-// 存储控制器没有确认停下，所以哪个系统都不启动，先重启到 Recovery：芯片复位以后它一定停了。
-// 重启不了时才放开安卓，它会重新初始化控制器，好过停在这里
-static bool must_restart(enum choice failed) { return storage_unconfirmed() && failed != CHOICE_RECOVERY; }
-
+// 一行最多 30 个字符
 static const char *note(enum choice failed) {
-  if (must_restart(failed)) return "Storage still busy: restart needed";
+  if (restart_failed) return "Restart failed, trying again";
+  if (storage_unconfirmed()) return "Storage busy: must restart";
   if (failed == CHOICE_RECOVERY) return "Recovery restart failed";
-  if (storage_stopped()) return "Storage stopped: no iPadOS this time";
+  if (storage_stopped()) return "Storage stopped: no iPadOS";
   return failed == CHOICE_IPADOS ? "iPadOS could not start" : "";
 }
 
 static enum choice ask(enum choice standard, enum choice failed, bool *confirmed) {
-  // 存储控制器停掉以后不列出 iPadOS，默认项也换成安卓；没有确认停下时只有 Recovery
+  // 存储控制器停掉以后不列出 iPadOS，默认项也换成安卓；没有确认停下时默认总是 Recovery
   uint8_t order[3], count = 0, shown = 0xff;
   if (!storage_stopped()) order[count++] = CHOICE_IPADOS;
   const uint8_t android = count;
-  if (!must_restart(failed)) order[count++] = CHOICE_ANDROID;
+  if (!storage_unconfirmed() || restart_failed) order[count++] = CHOICE_ANDROID;
   order[count++] = CHOICE_RECOVERY;
   struct menu menu;
   uint32_t seconds = ~0u, petted = milliseconds(), missed = 0;
   const bool keys = keys_start();
-  menu_start(&menu, count, standard == CHOICE_IPADOS ? 0 : android, petted, gImage.timeout);
+  menu_start(&menu, count, storage_unconfirmed() ? count - 1 : standard == CHOICE_IPADOS ? 0 : android, petted, gImage.timeout);
   screen_clear();
   screen_line(0, note(failed), false);
+  if (restart_failed) screen_line(1, "Or hold Power + Volume Down", false);
   screen_line(6, keys ? "Volume: select  Power: start" : "", false);
   for (;;) {
     const uint32_t now = milliseconds();
@@ -149,6 +154,7 @@ static enum choice ask(enum choice standard, enum choice failed, bool *confirmed
 }
 
 uint64_t StageMain(const uint64_t *saved) {
+  restart_failed = false;
   log_start();
   uint64_t control, level;
   cpu_state(&control, &level);
@@ -168,7 +174,8 @@ uint64_t StageMain(const uint64_t *saved) {
     if (choice == CHOICE_ANDROID || (choice == CHOICE_IPADOS && prepare_ipados(saved[0]))) {
       // 准备好了才保存，免得把不能启动的一项记成默认。保存时控制器也可能停掉，那样 iPadOS 就不能启动了
       if (confirmed && gImage.remember >= 2 && last != CHOICE_NONE && choice != last && storage_save(choice)) last = choice;
-      const uint64_t target = must_restart(failed) ? 0 : choice == CHOICE_ANDROID ? start_android() : storage_stopped() ? 0 : start_ipados();
+      const bool barred = storage_unconfirmed() && !restart_failed;
+      const uint64_t target = barred ? 0 : choice == CHOICE_ANDROID ? start_android() : storage_stopped() ? 0 : start_ipados();
       if (target) { LOG("jump to %lx", (unsigned long)target); return target; }
     }
     failed = choice;
@@ -176,8 +183,10 @@ uint64_t StageMain(const uint64_t *saved) {
   }
 }
 
-// 任何一步出错都到这里，包括准备 iPadOS 的途中
+// 任何一步出错都到这里，包括准备 iPadOS 的途中和存储控制器正在工作时
 uint64_t StageRescue(uint64_t syndrome, uint64_t link, uint64_t address) {
-  LOG("exception: esr %lx elr %lx far %lx, starting Android", (unsigned long)syndrome, (unsigned long)link, (unsigned long)address);
+  LOG("exception: esr %lx elr %lx far %lx, %s", (unsigned long)syndrome, (unsigned long)link, (unsigned long)address,
+      storage_unconfirmed() ? "restarting" : "starting Android");
+  while (storage_unconfirmed()) start_recovery();   // 这时没有人选安卓，所以只能一直试到重启生效
   return start_android();
 }
