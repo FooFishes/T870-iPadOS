@@ -32,6 +32,8 @@ static struct {
   struct { uint64_t at; uint32_t header, error; unsigned level; } later[64];
   unsigned waiting;
   bool noClock;                      // 测不了频率
+  uint64_t blindUntil;               // 在这之前测不了频率
+  unsigned measurements;
 } gmu;
 
 static void answer(uint32_t request, uint32_t error) {
@@ -75,18 +77,25 @@ static void gmuRun(void) {
 }
 static int waitOne(void *cookie) { (void)cookie; gmuRun(); return 0; }
 static int notify(void *cookie) { (void)cookie; return 0; }
-static unsigned measured(void) { return gmu.noClock ? 0 : kilohertz[gmu.level] - 100 + (unsigned)(gmu.ms % 200); }
+static unsigned measured(void) {
+  gmu.measurements++;
+  return gmu.noClock || gmu.ms < gmu.blindUntil ? 0 : kilohertz[gmu.level] - 100 + (unsigned)(gmu.ms % 200);
+}
 
 static AdrenoHfi hfi;
 static struct gpu_speed speed;
 static struct throttle heat;
 static int processor;                // 处理器降了几档
+static uint64_t trusted;             // 在这之前，温控可以认为图形核心的频率跟得上
+static bool follows(void) { return gmu.ms < trusted; }
 
 static void boot(void) {
   memset(&gmu, 0, sizeof gmu);
+  gmu.ms = 1000;   // 启动图形核心时，开机至少已经过了一会儿
   memset(&speed, 0, sizeof speed);
   memset(&heat, 0, sizeof heat);
   processor = 0;
+  trusted = 0;
   check(AdrenoHfiInitializeStopped(&hfi, gmu.shared, sizeof gmu.shared, 0x60000000, NULL, notify) == AdrenoHfiSuccess, "队列");
   gmu.level = speed.current = 7;
   speed.hfi = &hfi;
@@ -98,8 +107,9 @@ static void boot(void) {
 static void second(int celsius) {
   const int most = 6;
   throttle_gpu(&heat, celsius * 10, most);
-  gpu_speed_step(&speed, gpu_reduced_speed(7, heat.gpu), true);
-  processor = throttle_step(&heat, 500, heat.gpu < most && gpu_speed_follows(&speed) ? INT_MIN : celsius * 10, 450, 16);
+  gpu_speed_step(&speed, gpu_reduced_speed(7, heat.gpu), true, gmu.ms);
+  trusted = gpu_speed_trusted_until(&speed, gmu.ms);
+  processor = throttle_step(&heat, 500, heat.gpu < most && follows() ? INT_MIN : celsius * 10, 450, 16);
   for (unsigned i = 0; i < 1000; i++) gmuRun();
 }
 
@@ -139,19 +149,57 @@ static void compensation(void) {
     for (unsigned i = 0; i < 2000; i++) second(96);
     check(gmu.level == 1 && speed.current == 1, "GMU 恢复以后降下来");
     for (unsigned i = 0; i < 200; i++) second(60);
-    check(gmu.level == 7 && speed.current == 7 && !processor && gpu_speed_follows(&speed), "冷却以后都恢复");
+    check(gmu.level == 7 && speed.current == 7 && !processor && follows(), "冷却以后都恢复");
   }
-  // 永远拒绝：试满次数就停
+  // 复核里的情况：连续拒绝很久。一直热着，以后也要偶尔再问，否则 GMU 恢复了也不知道
   boot();
-  for (unsigned i = 0; i < 3000; i++) { gmu.fates[0] = Refuse; gmu.fate = 0; second(96); }
+  gmu.fates[0] = Refuse;
+  for (unsigned i = 0; i < 1200; i++) { gmu.fate = 0; second(96); }
   const unsigned before = gmu.requests;
-  for (unsigned i = 0; i < 1000; i++) { gmu.fate = 0; second(96); }
-  check(before <= 3 * GPU_SPEED_TRIES && gmu.requests == before && processor == 16 && speed.current == 7, "重试有上限，由处理器代偿");
+  for (unsigned i = 0; i < 3600; i++) { gmu.fate = 0; second(96); }
+  check(gmu.requests - before >= 30 && gmu.requests - before <= 70 && processor == 16 && speed.current == 7, "一小时问几十次，由处理器代偿");
   gmu.fates[0] = Agree;
-  for (unsigned i = 0; i < 30; i++) second(60);
-  second(96);
-  for (unsigned i = 0; i < 5; i++) second(96);
-  check(speed.current == 1 && gmu.level == 1, "下一次过热重新开始试");
+  for (unsigned i = 0; i < 70; i++) second(96);
+  check(speed.current == 1 && gmu.level == 1, "GMU 恢复以后一分钟左右就降下来");
+}
+
+// 复核里的情况：先 90 度，再一直 80 度。GMU 答应了，其实没有变，而第一次又测不了频率
+static void unconfirmed(void) {
+  for (unsigned blind = 1; blind <= 60; blind += 7) {
+    boot();
+    gmu.fates[0] = Lie;
+    gmu.blindUntil = gmu.ms + blind * 1000;
+    second(90);
+    const unsigned goal = speed.goal;
+    check(goal < 7 && gmu.level == 7, "要求降档，实际没有变");
+    for (unsigned i = 0; i < blind + 30; i++) second(80);
+    check(gmu.level == goal && speed.current == goal, "能测以后发现没有变，重新请求");
+    const unsigned enough = gmu.measurements;
+    for (unsigned i = 0; i < 600; i++) second(80);
+    check(gmu.measurements == enough, "核实以后不再测");
+  }
+  // 一直测不了：不能长期当作已经降下来，温度再高时处理器也要降
+  boot();
+  gmu.noClock = true;
+  gmu.fates[0] = Lie;
+  second(86);
+  check(follows(), "刚答应时先相信");
+  for (unsigned i = 0; i < 40; i++) second(80);
+  check(!follows() && !processor, "太久没有核实就不再相信");
+  second(86);
+  check(processor > 0, "这时处理器一起降");
+  check(gmu.measurements < 20, "复测的次数不多");
+}
+
+// 温控按时间判断，和问了几次没有关系
+static void stale(void) {
+  boot();
+  second(60);
+  for (unsigned i = 0; i < 100; i++) check(follows(), "问很多次也不会变");
+  for (unsigned i = 0; i < 6000; i++) gmuRun();
+  check(!follows(), "图形核心的线程停了几秒，就不再相信");
+  second(60);
+  check(follows(), "继续以后恢复");
 }
 
 // 队列的内容坏了：不再发请求，处理器代偿
@@ -159,7 +207,7 @@ static void damaged(void) {
   boot();
   gmu.fates[0] = Garbage;
   for (unsigned i = 0; i < 30; i++) second(96);
-  check(speed.broken && gmu.requests == 1 && processor == 16 && !gpu_speed_follows(&speed), "队列损坏以后停止");
+  check(speed.broken && gmu.requests == 1 && processor == 16 && !follows(), "队列损坏以后停止");
 }
 
 // 不再等的请求后来又执行了：隔一阵实测一次，记录跟着改
@@ -168,7 +216,7 @@ static void surprise(void) {
   gmu.fates[0] = Lost;
   second(86);
   for (unsigned i = 0; i < 14; i++) second(60);        // 已经不需要降，也就不会再发请求
-  check(!speed.asked && speed.doubtful && gmu.requests == 1, "没有等到回答");
+  check(!speed.asked && speed.lost && gmu.requests == 1, "没有等到回答");
   gmu.level = 3;
   for (unsigned i = 0; i < 70; i++) second(60);
   check(speed.current == gmu.level && gmu.level == 7, "突然的变化也会发现并改回来");
@@ -186,8 +234,8 @@ static void mixed(void) {
       if (rand() % 90 == 0) gmu.busyUntil = gmu.ms + (uint64_t)(rand() % 20000);
       second(celsius);
       hot = celsius >= 85 && gmu.level > gpu_reduced_speed(7, heat.gpu) ? hot + 1 : 0;
-      if (hot > GPU_SPEED_GRACE + 3) check(processor > 0, "降不下来又一直很热，处理器代偿");
-      if (!speed.asked && !speed.doubtful) check(speed.current == gmu.level, "没有悬着的请求时，记录就是实际");
+      if (hot > GPU_SPEED_GRACE / 1000 + 3) check(processor > 0, "降不下来又一直很热，处理器代偿");
+      if (!speed.asked && !speed.lost) check(speed.current == gmu.level, "没有悬着的请求时，记录就是实际");
     }
     gmu.fate = 8;
     for (unsigned i = 0; i < 120; i++) second(60);
@@ -200,6 +248,8 @@ int main(void) {
   compensation();
   damaged();
   surprise();
+  unconfirmed();
+  stale();
   mixed();
   printf("%s：%u 项检查，%u 项失败\n", failures ? "FAIL" : "PASS", checks, failures);
   return failures != 0;
