@@ -167,9 +167,50 @@ expect "只写 ipados-os 时其他分区不动" same 37 38 39
 fresh; run --reset-data --check
 expect "--check 成功" ok
 expect "--check 不写入" same 36 37 38 39
+expect "--check 说明可以写入" says "^可以写入"
 fresh; run --wipe
 expect "不认识的参数" bad
 expect "不认识的参数不写入" same 36 37 38 39
+}
+
+# 平板上现在的状态：只有读满了一块才能下结论
+now() { # 给分区 $1 换上假的 dd，第 0 块按 $2 的方式读出
+  cat > "$PAD_ROOT/bin/dd" <<W
+#!/bin/bash
+case "\$*" in "if=$PAD_ROOT/dev/block/by-name/$1 bs=4096 count=1") ;; *) exec $(command -v dd) "\$@" ;; esac
+case $2 in
+  short) head -c 128 "$PAD_ROOT/dev/block/by-name/$1"; echo "0+1 records in" >&2 ;;
+  fails) echo "dd: I/O error" >&2; exit 1 ;;
+  empty) echo "0+0 records in" >&2 ;;
+esac
+W
+  chmod +x "$PAD_ROOT/bin/dd"
+}
+states() {
+local name how
+fresh; run --check
+expect "全是另一版时说明" says "ipados-os ipados-systemos ipados-hashes 不是由这份系统盘写的"
+expect "全是另一版时不是警告" bash -c '! grep -q 注意 "$1"' - "$work/out"
+for name in ipados-os ipados-hashes ipados-data; do
+  for how in short fails empty; do
+    fresh; now $name $how; run --check
+    expect "$name $how：仍然可以写入" ok
+    expect "$name $how：说明不知道上次的状态" says "注意：读不出 $name，不知道上次有没有写完"
+    expect "$name $how：不当成没有写完" bash -c '! grep -q 上次没有写完 "$1"' - "$work/out"
+  done
+done
+fresh; run --check; LOST_AT=$(cat "$PAD_ROOT/count")   # 最后一次连接就是读状态
+fresh; LOST_AT=$LOST_AT run --check
+expect "连接断开时说明不知道" says "注意：读不出 ipados-os ipados-systemos ipados-hashes ipados-data，"
+unset LOST_AT
+fresh; run ipados-os
+expect "只写一个系统分区后说明混有两版" says "注意：ipados-os 来自这份系统盘，ipados-systemos ipados-hashes 是另一版"
+run; expect "全部写过以后是同一版" says "三个系统分区都来自这份系统盘"
+printf x | dd of="$PAD_ROOT/dev/block/sda39" bs=4096 seek=1 conv=notrunc status=none; run --check
+expect "数据分区用过以后不影响结论" says "三个系统分区都来自这份系统盘"
+dd if=/dev/zero of="$PAD_ROOT/dev/block/sda37" bs=4096 count=1 conv=notrunc status=none; run --check
+expect "有一个没有写完" says "注意：ipados-systemos 上次没有写完"
+expect "有一个没有写完时不说都来自这份系统盘" bash -c '! grep -q 三个系统分区都 "$1"' - "$work/out"
 }
 
 # 任何一个目标或来源不对，整批都不写
@@ -398,7 +439,7 @@ expect "writer：依次回答" cmp -s "$work/out" <(printf 'ready\ndone\n')
 fresh; run --check   # 先编译好两个程序
 rm -f "$base/built/writer"; run --reset-data --check
 expect "只检查时成功" ok
-for name in choices targets sources faults directories programs; do group "$name"; done
+for name in choices states targets sources faults directories programs; do group "$name"; done
 races sda36 ipados-os ipados-hashes
 races sda38 ipados-os ipados-hashes
 races sda39 ipados-data

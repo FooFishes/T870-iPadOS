@@ -137,7 +137,8 @@ def load(image):
     if not path.is_file():
         sys.exit(f'{image} 旁边没有 {path.name}，不能证明它由什么做成')
     lines = path.read_text(encoding='utf-8').splitlines()
-    if not lines or lines[0].split()[-1] != digest(Path(image).read_bytes()):
+    first = re.fullmatch('镜像 ' + REQUIRED['镜像'], lines[0]) if lines else None
+    if not first or lines[0].split()[-1] != digest(Path(image).read_bytes()):
         sys.exit(f'{path} 不是这份镜像的清单')
     if lines[-1] != seal(lines[:-1]):
         sys.exit(f'{path} 被改动过，或者是旧格式')
@@ -146,6 +147,19 @@ def load(image):
         if len(found) != 1 or not re.fullmatch(form, found[0]):
             sys.exit(f'{path} 里的“{name}”{"不止一项" if len(found) > 1 else "没有内容，或者不是应有的样子" if found else "没有这一项"}，不能用来比较')
     return lines
+
+
+def effective(image, lines):
+    """真正起作用的启动参数：{名字: 参数}。同一个名字写了几次时内核用最后一个，现在的 kernel-args.py 不再这样写。"""
+    given, repeated = {}, []
+    for argument in next(line for line in lines if line.startswith('内核参数 ')).split()[1:]:
+        name = argument.split('=', 1)[0]
+        if name in given and name not in repeated:
+            repeated.append(name)
+        given[name] = argument
+    if repeated:
+        print(f'{Path(image).name} 里有重复的启动参数，按最后一个比较：{" ".join(repeated)}')
+    return given
 
 
 def same(first, second):
@@ -157,9 +171,9 @@ def same(first, second):
                 print(sign, line)
     if left != right:
         sys.exit('不是同一次构建')
-    arguments = [next(line for line in lines if line.startswith('内核参数 ')).split()[1:] for lines in (a, b)]
+    arguments = [effective(first, a), effective(second, b)]
     for sign, mine, other in (('-', *arguments), ('+', *reversed(arguments))):
-        if extra := [argument for argument in mine if argument not in other]:
+        if extra := [argument for name, argument in mine.items() if other.get(name) != argument]:
             print(sign, '启动参数', *extra)
     firmware = [[line for line in lines if line.startswith('UEFI ')] for lines in (a, b)]
     if firmware[0] != firmware[1]:

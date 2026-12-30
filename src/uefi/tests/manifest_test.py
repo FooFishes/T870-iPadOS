@@ -140,6 +140,27 @@ class Manifest(unittest.TestCase):
             self.assertEqual(result.stdout, f'- {self.real(line)}\n+ {self.real(line + "9")}\n')
         self.assertNotEqual(self.tool('same', daily, self.image('fewer', 'a=1', *rest[1:])).returncode, 0)
 
+    def test_repeated_arguments(self):
+        rest = '源码 内核 1', '文件 kernel.macho 3'
+        old, turned = self.image('old', 'a=1 b=2 a=3', *rest), self.image('turned', 'a=3 b=2 a=1', *rest)     # 同样的几项，起作用的不同
+        result = self.tool('same', old, turned)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('old.img 里有重复的启动参数，按最后一个比较：a\n', result.stdout)
+        self.assertIn('turned.img 里有重复的启动参数，按最后一个比较：a\n', result.stdout)
+        self.assertIn('- 启动参数 a=3\n+ 启动参数 a=1\n', result.stdout)
+        result = self.tool('same', old, self.image('new', 'b=2 a=3', *rest))
+        self.assertNotIn('+ 启动参数', result.stdout)
+        self.assertNotIn('- 启动参数', result.stdout)
+
+    def test_first_line(self):
+        good = self.image('good', 'a=1', '源码 内核 1', '文件 kernel.macho 3')
+        lines = (self.d / 'good.manifest').read_text(encoding='utf-8').splitlines()
+        for first in ('', '   ', '镜像', lines[0].split()[-1], '别的 ' + lines[0][3:], lines[0] + ' '):
+            self.write('good.manifest', '\n'.join([first, *lines[1:]]) + '\n')
+            result = self.tool('same', good, good)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('不是这份镜像的清单', result.stderr, repr(first))
+
     def test_incomplete_manifest(self):
         full = ('源码 内核 1', '文件 kernel.macho 3', *self.REST)
         whole = self.image('whole', 'a=1', rest=full)
