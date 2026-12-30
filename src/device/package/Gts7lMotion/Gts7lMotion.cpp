@@ -43,7 +43,7 @@ private:
   const Kind *kind;
   OSString *product;
   OSArray *usages;
-  uint64_t sent;
+  uint64_t sent;       // 只在工作循环里改
   uint32_t interval;   // 系统要求的间隔，微秒
   uint64_t started;    // 间隔从 0 变成别的值的时间
 };
@@ -90,9 +90,12 @@ void Gts7lMotionService::send(const uint8_t *bytes, size_t size) {
   OSObject *event = gts7l_event_with_bytes(bytes, size);
   if (!event) { LOG("%s: cannot create an event", kind->name); return; }
   // 系统会在自己的线程里打开和关闭服务，与发送事件在同一个工作循环里排队
-  getWorkLoop()->runActionBlock(^IOReturn { dispatchEvent(reinterpret_cast<IOHIDEvent *>(event), 0); return kIOReturnSuccess; });
-  sent++;
-  if ((sent & (sent - 1)) == 0) LOG("%s: %llu events", kind->name, sent);
+  getWorkLoop()->runActionBlock(^IOReturn {
+    dispatchEvent(reinterpret_cast<IOHIDEvent *>(event), 0);
+    sent++;
+    if ((sent & (sent - 1)) == 0) LOG("%s: %llu events", kind->name, sent);
+    return kIOReturnSuccess;
+  });
   event->release();
 }
 
@@ -135,16 +138,18 @@ const char *name(enum motion_facing f) {
   return f == FACING_UNKNOWN ? "unknown" : names[f - FACING_PORTRAIT];
 }
 
-// 已经换成苹果单位的读数
+// 已经换成苹果单位的读数。lock 里只更新状态、写好事件，放开以后才交给系统：工作循环可能正忙着，等它时不能挡住别的读数
 void deliver(enum motion_kind kind, const int32_t fixed[3], uint64_t time) {
-  uint8_t bytes[MOTION_EVENT_SIZE];
+  struct { Gts7lMotionService *to; size_t size; uint8_t bytes[MOTION_EVENT_SIZE]; } events[2];
+  unsigned count = 0;
   IOLockLock(lock);
   if (kind == MOTION_LIGHT) {
-    if (light) light->send(bytes, motion_encode_light(static_cast<uint32_t>(max(fixed[0], 0)) >> 16, time, bytes));
-    IOLockUnlock(lock);
-    return;
+    if (light) { auto &e = events[count++]; e.to = light; e.size = motion_encode_light(static_cast<uint32_t>(max(fixed[0], 0)) >> 16, time, e.bytes); }
+  } else if (vectors[kind]) {
+    auto &e = events[count++];
+    e.to = vectors[kind];
+    e.size = motion_encode_vector(kind, fixed, sequence[kind]++, time, e.bytes);
   }
-  if (vectors[kind]) vectors[kind]->send(bytes, motion_encode_vector(kind, fixed, sequence[kind]++, time, bytes));
   if (kind == MOTION_ACCELEROMETER && facing) {
     const uint64_t now = milliseconds(time);
     const enum motion_facing changed = motion_detect(&detector, fixed, now);
@@ -153,10 +158,13 @@ void deliver(enum motion_kind kind, const int32_t fixed[3], uint64_t time) {
     const uint64_t pause = now - milliseconds(facing->since()) < 10000 ? 2000 : 10000;
     if (changed || (detector.facing && facing->wanted() && now - facingSent >= pause)) {
       facingSent = now;
-      facing->send(bytes, motion_encode_facing(detector.facing, time, bytes));
+      auto &e = events[count++];
+      e.to = facing;
+      e.size = motion_encode_facing(detector.facing, time, e.bytes);
     }
   }
   IOLockUnlock(lock);
+  for (unsigned i = 0; i < count; i++) events[i].to->send(events[i].bytes, events[i].size);
 }
 
 // 模拟的平板竖直拿着，屏幕略微后仰。从竖屏起每次逆时针转 90 度
