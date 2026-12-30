@@ -31,6 +31,8 @@ class Gts7lMotionService : public IOHIDEventService {
 public:
   struct Kind { const char *name; uint16_t page, usage; uint32_t interval; };   // interval 的单位是微秒
   static Gts7lMotionService *publish(IOService *provider, const Kind &kind);
+  IOReturn setSystemProperties(OSDictionary *properties) override;
+  uint32_t wanted() const { return __atomic_load_n(&interval, __ATOMIC_RELAXED); }
   void send(const uint8_t *bytes, size_t size);
   OSString *getProduct() override { return product; }
   OSArray *getDeviceUsagePairs() override { return usages; }
@@ -41,6 +43,7 @@ private:
   OSString *product;
   OSArray *usages;
   uint64_t sent;
+  uint32_t interval;   // 系统要求的间隔，微秒
 };
 OSDefineMetaClassAndStructors(Gts7lMotionService, IOHIDEventService)
 
@@ -67,6 +70,17 @@ Gts7lMotionService *Gts7lMotionService::publish(IOService *provider, const Kind 
   }
   OSSafeReleaseNULL(service);
   return nullptr;
+}
+
+// 用到传感器的程序经由系统设置间隔，不用时设为 0
+IOReturn Gts7lMotionService::setSystemProperties(OSDictionary *properties) {
+  auto *number = properties ? OSDynamicCast(OSNumber, properties->getObject("ReportInterval")) : nullptr;
+  if (number && number->unsigned32BitValue() != wanted()) {
+    __atomic_store_n(&interval, number->unsigned32BitValue(), __ATOMIC_RELAXED);
+    setProperty("ReportInterval", number);
+    LOG("%s: interval %u us", kind->name, wanted());
+  }
+  return IOHIDEventService::setSystemProperties(properties);
 }
 
 void Gts7lMotionService::send(const uint8_t *bytes, size_t size) {
@@ -196,6 +210,15 @@ extern "C" void gts7l_motion_sample(enum motion_kind kind, const uint32_t value[
   if (kind == MOTION_ACCELEROMETER) realSample = milliseconds(mach_absolute_time());
   motion_convert(kind, value, fixed);
   deliver(kind, fixed, time);
+}
+
+extern "C" uint32_t gts7l_motion_interval(enum motion_kind kind) {
+  constexpr uint32_t slowest = 50000;
+  if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE) || kind >= MOTION_KINDS) return 0;
+  const auto *service = kind == MOTION_LIGHT ? light : vectors[kind];
+  const uint32_t wanted = service ? service->wanted() : 0;
+  if (kind == MOTION_ACCELEROMETER) return wanted ? min(wanted, slowest) : slowest;
+  return wanted;
 }
 
 // 同时按下两个音量键（Gts7lTouch）。有真正的加速度计时不起作用

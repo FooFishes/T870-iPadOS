@@ -22,6 +22,10 @@ enum motion_kind {
 // 可以在任何线程里调用，不能在中断里。gts7l-motion 没有打开时什么也不做
 void gts7l_motion_sample(enum motion_kind kind, const uint32_t value[3], uint64_t time);
 
+// 系统现在希望每隔多少微秒收到一个读数，0 表示没有程序需要，传感器可以停下。随时会变，隔一两秒看一次就够。
+// 加速度计至少 50000：判断屏幕方向一直要用它
+uint32_t gts7l_motion_interval(enum motion_kind kind);
+
 #ifdef __cplusplus
 }
 #endif

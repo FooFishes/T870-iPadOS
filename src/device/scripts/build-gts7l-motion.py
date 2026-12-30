@@ -28,6 +28,7 @@ WITH_BYTES = 0xfffffff005b01c90
 # 直接调用或重载的虚函数：格号 -> (声明, 原函数开头的指令)
 METHODS = {
     178: ('OSString *getProduct()', 'fd7bbfa9fd030091086040f9000140f9'),
+    189: ('IOReturn setSystemProperties(OSDictionary *)', 'f85fbca9f65701a9f44f02a9fd7b03a9'),
     190: ('OSArray *getDeviceUsagePairs()', 'f657bda9f44f01a9fd7b02a9fd830091'),
     191: ('UInt32 getReportInterval()', 'f44fbea9fd7b01a9fd430091889000f0'),
     198: ('void dispatchEvent(IOHIDEvent *, IOOptionBits)', 'ffc301d1f85f03a9f65704a9f44f05a9'),
