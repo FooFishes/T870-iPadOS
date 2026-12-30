@@ -1,6 +1,8 @@
 // 插件运行在 mediaserverd 里，与 CMCapture 是同一个进程。没有调试线时看不到系统日志，所以把有关相机的部分转进内核日志。
 // 平板上只能从日志判断应用为什么没有画面，这些行指出是哪个源文件的哪一行、什么错误码。
-// 这个进程里还有声音等许多别的消息，而每一行都要经过这里。所以平时只看错误；启动参数 gts7l-camera-log=1 才看全部，只用于调试
+// 这个进程里还有声音等许多别的消息，而每一行都要经过这里；消息的格式也没有公开，别的系统版本里可能不同。
+// 所以平时一个都不装，只有启动参数 gts7l-camera-log=1 才装，系统版本不是核对过的那个时也不装日志这一项。
+// 本插件自己的错误和每次采集、录像的统计不经过这里，一直都有
 #include "Watch.h"
 #include "Codecs.h"
 #include "Encoder.h"
@@ -93,22 +95,36 @@ static uintptr_t show_outputs(object node, selector name, object before) {
   return result;
 }
 
+// 日志消息的内部布局（interesting）是在这个版本里核对的
+static bool known_system(void) {
+  CFTypeRef (*version)(CFStringRef) = (CFTypeRef (*)(CFStringRef))dlsym((void *)-2, "_CFCopySystemVersionDictionaryValue");
+  CFTypeRef build = version ? version(CFSTR("ProductBuildVersion")) : NULL;
+  const bool known = build && CFEqual(build, CFSTR("21H461"));
+  if (build) CFRelease(build);
+  return known;
+}
+
+static void watch(void) {
+  next_filter = objc_setExceptionPreprocessor(report);
+  const bool known = known_system();
+  if (known) os_log_set_hook(0, ^(uint8_t type, void *message) { forward(type, message); });
+  const bool shown = replace_method("BWMultiStreamCameraSourceNode", "allocateOrReuseBufferPoolsFromSourceNode:", (void *)show_outputs, (void **)&allocate_pools);
+  photo_start();
+  movie_start();
+  link_log("watching CMCapture: system log %s, camera node %s", known ? "yes" : "NO, another version of iPadOS", shown ? "yes" : "NOT found");
+}
+
 void watch_start(void) {
   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-  static bool watching;                    // 装两次会把自己当成下一个
+  static bool started;                     // 装两次会把自己当成下一个
   pthread_mutex_lock(&lock);
-  if (!watching) {
-    watching = true;
-    next_filter = objc_setExceptionPreprocessor(report);
-    const bool detailed = link_info()->log;
-    os_log_set_hook(detailed ? 0 : 16, ^(uint8_t type, void *message) { forward(type, message); });
-    const bool shown = detailed && replace_method("BWMultiStreamCameraSourceNode", "allocateOrReuseBufferPoolsFromSourceNode:", (void *)show_outputs, (void **)&allocate_pools);
+  if (!started) {
+    started = true;
+    // 这三项是相机能用所必需的
     metal_start();
     codecs_start();
     encoder_start();
-    photo_start();
-    movie_start();
-    link_log("watching CMCapture, %s", !detailed ? "errors only" : shown ? "everything" : "everything, its camera node was not found");
+    if (link_info()->log) watch();
   }
   pthread_mutex_unlock(&lock);
 }
