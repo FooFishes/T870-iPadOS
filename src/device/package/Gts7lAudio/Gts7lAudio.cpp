@@ -30,15 +30,16 @@ constexpr uint32_t fourcc(const char (&s)[5]) {
   return uint32_t(uint8_t(s[0])) << 24 | uint32_t(uint8_t(s[1])) << 16 | uint32_t(uint8_t(s[2])) << 8 | uint8_t(s[3]);
 }
 constexpr uint32_t RING_BYTES = AUDIO_RING_FRAMES * AUDIO_CHANNELS * sizeof(int16_t);
-constexpr uint32_t STREAM = 1;
+constexpr uint32_t STREAM = 1, SOURCE = 2;     // 音频流和“声音来源”选项的编号
 
 struct Kind {
   const char *uid, *name, *direction;
   uint32_t terminal;          // USB 音频规范之外的四字符类型，系统用它区分麦克风和扬声器
   uint32_t latency, offset;   // 单位是帧
+  uint32_t source;            // 声音来源，系统据此知道是哪一个麦克风；0 表示没有这个选项
 };
-constexpr Kind microphone = {"Digital Mic", "Tab S7 Microphone", "input", fourcc("micr"), 48, 960},
-  speaker = {"Speaker", "Tab S7 Speaker", "output", fourcc("spkr"), 48, 480};
+constexpr Kind microphone = {"Digital Mic", "Tab S7 Microphone", "input", fourcc("micr"), 48, 960, fourcc("imic")},
+  speaker = {"Speaker", "Tab S7 Speaker", "output", fourcc("spkr"), 48, 480, 0};
 }  // namespace
 
 class Gts7lAudioDevice : public IOAudio2Device {
@@ -66,6 +67,13 @@ public:
   }
   IOReturn setStreamActive(uint32_t stream, uint32_t active) override {
     LOG("%s stream %u %s", kind->uid, stream, active ? "active" : "inactive");
+    return kIOReturnSuccess;
+  }
+  // 来源只有一个，系统选它时回答成功
+  IOReturn setControlValue(uint32_t control, uint32_t value, uint32_t *result) override {
+    LOG("%s control %u set to %x", kind->uid, control, value);
+    if (control != SOURCE || !kind->source || value != kind->source) return kIOReturnBadArgument;
+    if (result) *result = value;
     return kIOReturnSuccess;
   }
 
@@ -97,6 +105,15 @@ bool Gts7lAudioDevice::describe() {
     "<key>bytes per frame</key><integer size=\"32\">%u</integer><key>channels per frame</key><integer size=\"32\">%u</integer>"
     "<key>bits per channel</key><integer size=\"32\">16</integer>", fourcc("lpcm"), frame, frame, AUDIO_CHANNELS);
 
+  char controls[640] = "";
+  if (kind->source) snprintf(controls, sizeof(controls),
+    "<key>controls</key><array><dict><key>control ID</key><integer size=\"32\">%u</integer>"
+    "<key>base class</key><integer size=\"32\">%u</integer><key>class</key><integer size=\"32\">%u</integer>"
+    "<key>scope</key><integer size=\"32\">%u</integer><key>element</key><integer size=\"32\">0</integer>"
+    "<key>read only</key><false/><key>value</key><integer size=\"32\">%u</integer>"
+    "<key>selectors</key><array><dict><key>value</key><integer size=\"32\">%u</integer><key>name</key><string>Bottom</string></dict></array>"
+    "</dict></array>", SOURCE, fourcc("slct"), fourcc("dsrc"), fourcc("inpt"), kind->source, kind->source);
+
   constexpr size_t capacity = 4096;
   char *text = static_cast<char *>(IOMallocData(capacity));
   if (!text) return false;
@@ -113,9 +130,9 @@ bool Gts7lAudioDevice::describe() {
     "<key>current format</key><dict><key>sample rate</key><integer size=\"64\">%llu</integer>%s</dict>"
     "<key>available formats</key><array><dict><key>min sample rate</key><integer size=\"64\">%llu</integer>"
     "<key>max sample rate</key><integer size=\"64\">%llu</integer>%s</dict></array>"
-    "</dict></array></dict>",
+    "</dict></array>%s</dict>",
     kind->uid, kind->name, kind->uid, fourcc("bltn"), rate, AUDIO_RING_FRAMES, kind->direction, kind->latency, kind->direction, kind->offset,
-    kind->direction, STREAM, kind->terminal, rate, format, rate, rate, format);
+    kind->direction, STREAM, kind->terminal, rate, format, rate, rate, format, controls);
   OSObject *object = length > 0 && static_cast<size_t>(length) < capacity ? OSUnserializeXML(text) : nullptr;
   IOFreeData(text, capacity);
   OSDictionary *properties = OSDynamicCast(OSDictionary, object);

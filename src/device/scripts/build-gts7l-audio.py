@@ -35,6 +35,7 @@ METHODS = {
     169: 'IOReturn startIOEngine()',
     170: 'IOReturn stopIOEngine()',
     174: 'IOAudio2EngineStatus *getIOEngineStatus() const',
+    183: 'IOReturn setControlValue(uint32_t control, uint32_t value, uint32_t *result)',
     190: 'IOReturn setStreamActive(uint32_t stream, uint32_t active)',
     193: 'IOReturn getIOBufferForStream(uint32_t stream, IOOptionBits *options, IOMemoryDescriptor **memory)',
 }
@@ -119,6 +120,8 @@ def original_class(ufs, family):
     expect(family.read(entries[168], 8).hex() == '00304239c0035fd6', 'isIOEngineRunning')
     expect(fourcc('goin') in family.read(entries[169], 0xe0), 'startIOEngine')
     expect(fourcc('halt') in family.read(entries[170], 0xe0), 'stopIOEngine')
+    # 原来的实现只把第二个参数写进第三个参数，再返回“不支持”
+    expect(family.read(entries[183], 8).hex() == '430000b4620000b9', 'setControlValue')
     return entries, {f'__ZTV{CLASS}': TABLE, f'__ZN{CLASS}C2EPK11OSMetaClass': CONSTRUCTOR, f'__ZN{CLASS}D2Ev': DESTRUCTOR,
                      f'__ZN{CLASS}10gMetaClassE': meta}
 
