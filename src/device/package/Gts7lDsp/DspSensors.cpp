@@ -383,6 +383,7 @@ void look(void *, wait_result_t) {
     LOG("sensors: service %u did not appear, %u bytes written to the registry", SENSOR_SERVICE, files ? files->written : 0);
     return;
   }
+  logSensorSupply("with the sensor service");
   for (Sensor &s : sensors) sensorLink->listen(s.port, onPacket, &s);
   uint8_t payload[64];
   uint32_t shown[4] = {};
@@ -391,7 +392,7 @@ void look(void *, wait_result_t) {
       // 刚启动时传感器还没有就绪，隔几秒再问，一分钟后放弃
       if (s.stage == Stage::looking && second % 5 == 0) {
         if (second < 60) { if (!ask(s, sensor_directory, SENSOR_FIND_REQUEST, payload, sensor_find_payload(payload, sizeof payload, s.type))) LOG("sensors: cannot ask for %s", s.type); }
-        else { s.stage = Stage::absent; LOG("sensors: no %s", s.type); logSensorSupply(); }
+        else { s.stage = Stage::absent; LOG("sensors: no %s", s.type); logSensorSupply("a minute later"); }
       }
       if (s.stage == Stage::found && ask(s, s.id, SENSOR_ATTRIBUTES_REQUEST, nullptr, 0)) s.stage = Stage::ready;
       if (s.stage == Stage::ready) adjust(s);

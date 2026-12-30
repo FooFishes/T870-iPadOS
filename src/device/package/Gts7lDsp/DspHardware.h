@@ -31,7 +31,7 @@ void listen(unsigned client, unsigned signal);
 void kick(unsigned client, unsigned signal);
 
 void logPower(const Facts &facts);                            // 只读
-void logSensorSupply();                                       // 只读
+void logSensorSupply(const char *when);                       // 只读
 bool requestPower(const Facts &facts);
 void releasePower(const Facts &facts);                        // 处理器自己接管供电之后
 bool startProcessor(const Facts &facts);

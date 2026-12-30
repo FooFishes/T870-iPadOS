@@ -135,15 +135,18 @@ void logPower(const Facts &facts) {
   // 这两路的当前档位不读：Linux 对它们只写不读，不知道电源管理处理器怎样回应
   for (const char *name : rails)
     if (levelIndex(name, &address, &index, &level)) LOG("power: %s at %05x, wanted index %u for level %u", name, address, index, level);
-  if (facts.sensorSupply) logSensorSupply();
+  if (facts.sensorSupply) logSensorSupply("before the start");
 }
-void logSensorSupply() {
+// 电压、开关、方式各是一个字，间隔 4 字节（Linux 的 qcom-rpmh-regulator.c）。第 31 位在我们自己写过之后才出现，
+// 所以没有它的读数不是我们的请求。处理器启动前后各读一次，可以看出它有没有提出自己的请求
+void logSensorSupply(const char *when) {
   for (const auto &rail : sensorRails) {
     command_entry entry;
-    uint32_t now = 0, enabled = 0;
+    uint32_t now = 0, enabled = 0, mode = 0;
     if (!rpmh.find(rail.name, &entry)) { LOG("power: %s is not in the command database", rail.name); continue; }
-    const bool ok = rpmh.read(entry.address, &now) && rpmh.read(entry.address + 4, &enabled);
-    LOG("power: %s at %05x, %u mV, enabled %u (%s)", rail.name, entry.address, now, enabled, ok ? "read" : "read FAILED");
+    const bool ok = rpmh.read(entry.address, &now) && rpmh.read(entry.address + 4, &enabled) && rpmh.read(entry.address + 8, &mode);
+    LOG("power: %s at %05x %s: %u mV, enabled %u, mode %u (%s, raw %08x %08x %08x)", rail.name, entry.address, when, now & 0xffff, enabled & 1, mode & 7, ok ? "read" : "read FAILED",
+        now, enabled, mode);
   }
 }
 static bool openSensorRail(const char *name, uint32_t wanted) {
@@ -151,7 +154,7 @@ static bool openSensorRail(const char *name, uint32_t wanted) {
   uint32_t millivolts = 0, enabled = 0;
   if (!rpmh.find(name, &entry) || !rpmh.read(entry.address, &millivolts) || !rpmh.read(entry.address + 4, &enabled)) { LOG("power: %s cannot be read", name); return false; }
   // 只在没有打开时才打开；电压已经是别的数值时不改，写进日志
-  if (enabled & 1) { LOG("power: %s is already on at %u mV", name, millivolts); return true; }
+  if (enabled & 1) { LOG("power: %s is already on at %u mV", name, millivolts & 0xffff); return true; }
   const RpmhCommand commands[2] = {{entry.address, wanted}, {entry.address + 4, 1}};
   const bool ok = rpmh.write(commands, 2);
   LOG("power: %s %u mV %s", name, wanted, ok ? "accepted" : "FAILED");
