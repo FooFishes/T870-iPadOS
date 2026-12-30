@@ -61,7 +61,13 @@ bool registerOne(uint16_t stream, uint16_t mask, int attempts) {
 bool registerStreams() {
   bool ok = true;
   for (unsigned i = 0; i < sizeof(streams) / sizeof(*streams); i++) {
-    const bool needed = i < neededStreams, placed = registerOne(streams[i], eitherHalf, needed ? 4 : 1);
+    const bool needed = i < neededStreams;
+    bool placed = registerOne(streams[i], eitherHalf, needed ? 4 : 1);
+    // 合在一项里被拒绝时，两个编号分开登记（v146 接受过 0x840 和 0xc40）
+    if (needed && !placed) {
+      const bool lower = registerOne(streams[i], 0, 2), upper = registerOne(streams[i] | eitherHalf, 0, 2);
+      placed = lower && upper;
+    }
     if (needed) ok &= placed;
   }
   return ok;
