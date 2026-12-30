@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""取回平板自己截的图（Gts7lDisplay/Screenshot.cpp），存成 PNG，以及状态记录 gts7l-health.txt（Gts7lPower）和重启前的最后记录 gts7l-last.txt（Gts7lPlatform/LastLog.cpp）。
+"""取回平板自己截的图（Gts7lDisplay/Screenshot.cpp），存成 PNG，以及状态记录 gts7l-health.txt（Gts7lPower）、重启前的最后记录 gts7l-last.txt 和启动日志 gts7l-start.txt（Gts7lPlatform/LastLog.cpp）。
 系统写的崩溃报告（*.ips）也一起取回，最多最新的 40 份。平板要在 TWRP 里，只读 ipados-data。
 
   shots.py extract 镜像 输出目录   从日志已经取回、拼成的稀疏镜像里读出截图。不在取回范围内的，输出一行：名称 大小 起始块 块数 [起始块 块数…]
@@ -26,7 +26,7 @@ import zlib
 HERE = pathlib.Path(__file__).resolve().parent
 DEVICE = '/dev/block/sda39'
 BLOCK = 4096
-WANTED = ('gts7l-shot-', 'gts7l-health', 'gts7l-last')
+WANTED = ('gts7l-shot-', 'gts7l-health', 'gts7l-last', 'gts7l-start')
 REPORTS = ('mobile/Library/Logs/CrashReporter', 'root/Library/Logs/CrashReporter')
 sys.path.insert(0, str(HERE.parent / 'system'))
 import apfs  # noqa: E402

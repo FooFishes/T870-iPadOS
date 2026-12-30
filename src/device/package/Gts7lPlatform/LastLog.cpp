@@ -8,6 +8,7 @@
 //   开头是 “restart type …”    内核自己重启的，后面是 panic 信息和控制台日志
 //   开头是 “no record”         没有经过内核就停了，也就是硬件复位或断电
 // 每次开机把上一次的记录存成普通文件 /private/var/gts7l-last.txt，确实写进磁盘以后才清掉。在那之前又重启时，两条都留着（LastRecord.h）。
+// 最后记录只装得下最近几分钟，启动阶段的日志会被后来的挤掉，所以开机一分钟时把那时的控制台另存一份 /private/var/gts7l-start.txt。
 //
 // 启动参数
 //   gts7l-last=1        启用
@@ -56,18 +57,43 @@ void empty (uint8_t *bytes, size_t length)
   bytes[used] = '\n';
 }
 
-// 存成普通文件。数据分区由 launchd 启动前的补丁挂载，之前打不开这个文件
-bool save (const uint8_t *bytes, size_t length)
+// 控制台最后的内容，最多 room 字节。返回复制了多少
+size_t copyConsole (uint8_t *bytes, size_t room)
 {
-  length = last_length (bytes, length);
+  if (!console || console->start >= capacity || console->size > capacity) { return 0; }
+  uint32_t  want = console->size, start = console->start;
+  if (want > room) { want = static_cast<uint32_t> (room); }
+  for (uint32_t i = 0, at = (start + capacity - want) % capacity; i < want; i++, at = at + 1 == capacity ? 0 : at + 1) { bytes[i] = console->data[at]; }
+  return want;
+}
+
+// 存成普通文件。数据分区由 launchd 启动前的补丁挂载，之前打不开这个文件
+int write (const char *path, const uint8_t *bytes, size_t length)
+{
   int  error = 0;
   for (unsigned attempt = 0, failures = 0; attempt < 240 && failures < 5; attempt++, IOSleep (500)) {
-    error = gts7l_file_write ("/private/var/gts7l-last.txt", bytes, length, 0);
+    error = gts7l_file_write (path, bytes, length, 0);
     if (!error) { break; }
     failures += error > 0;
   }
+  return error;
+}
+
+bool save (const uint8_t *bytes, size_t length)
+{
+  length = last_length (bytes, length);
+  const int  error = write ("/private/var/gts7l-last.txt", bytes, length);
   LOG ("last record of the previous start %s, %lu bytes (%d)", error ? "NOT saved, it stays in the flash" : "saved", length, error);
   return !error;
+}
+
+void saveStart (uint8_t *bytes, size_t size)
+{
+  if (const unsigned now = seconds (); now < 60) { IOSleep ((60 - now) * 1000); }
+  const size_t  length = copyConsole (bytes, size);
+  if (length == 0) { return; }
+  const int  error = write ("/private/var/gts7l-start.txt", bytes, length);
+  LOG ("log of the start %s, %lu bytes (%d)", error ? "NOT saved" : "saved", length, error);
 }
 
 const uint8_t  *source;
@@ -99,11 +125,12 @@ void prepare (void *mode, wait_result_t)
     if (put (area)) { __atomic_store_n (&unsaved, false, __ATOMIC_SEQ_CST); }
     last_clear_end (&turn);
   }
-  IOFreeData (bytes, 3 * size);
   if (mode && good) {
     IOSleep (10000);
     panic ("gts7l-last=2: test");
   }
+  saveStart (bytes, size);
+  IOFreeData (bytes, 3 * size);
 }
 
 // 前一半若还有上一次的记录，原样留着：这块内存只有这里和 copySource 会改
@@ -126,11 +153,7 @@ void fill (uint8_t *bytes, size_t length)
   used += panicked;
   used += scnprintf (text + used, length - used, LAST_CONSOLE);
 
-  if (console && console->start < capacity && console->size <= capacity) {
-    uint32_t  want = console->size, start = console->start;
-    if (want > length - used) { want = static_cast<uint32_t> (length - used); }
-    for (uint32_t i = 0, at = (start + capacity - want) % capacity; i < want; i++, at = at + 1 == capacity ? 0 : at + 1) { bytes[used++] = console->data[at]; }
-  }
+  used += copyConsole (bytes + used, length - used);
   memset (bytes + used, '\n', length - used);
 }
 }
