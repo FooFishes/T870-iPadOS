@@ -204,13 +204,13 @@ fresh; LOST_AT=$LOST_AT run --check
 expect "连接断开时说明不知道" says "注意：读不出 ipados-os ipados-systemos ipados-hashes ipados-data，"
 unset LOST_AT
 fresh; run ipados-os
-expect "只写一个系统分区后说明混有两版" says "注意：ipados-os 来自这份系统盘，ipados-systemos ipados-hashes 是另一版"
-run; expect "全部写过以后是同一版" says "三个系统分区都来自这份系统盘"
+expect "只写一个系统分区后说明混有两版" says "注意：ipados-os 的第 0 块与这份系统盘相符，ipados-systemos ipados-hashes 是另一版"
+run; expect "全部写过以后第 0 块都相符" says "三个系统分区的第 0 块都与这份系统盘相符"
 printf x | dd of="$PAD_ROOT/dev/block/sda39" bs=4096 seek=1 conv=notrunc status=none; run --check
-expect "数据分区用过以后不影响结论" says "三个系统分区都来自这份系统盘"
+expect "数据分区用过以后不影响结论" says "三个系统分区的第 0 块都与这份系统盘相符"
 dd if=/dev/zero of="$PAD_ROOT/dev/block/sda37" bs=4096 count=1 conv=notrunc status=none; run --check
 expect "有一个没有写完" says "注意：ipados-systemos 上次没有写完"
-expect "有一个没有写完时不说都来自这份系统盘" bash -c '! grep -q 三个系统分区都 "$1"' - "$work/out"
+expect "有一个没有写完时不说都相符" bash -c '! grep -q 三个系统分区 "$1"' - "$work/out"
 }
 
 # 任何一个目标或来源不对，整批都不写
