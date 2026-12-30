@@ -32,7 +32,7 @@ DspChannel *channel;
 MicSink sink;
 void *sinkContext;
 bool streaming, wanted;                          // wanted：系统要录音；streaming：这一次录音的声音可以交出去，系统一停止就不再是
-uint32_t filled;                                 // 这一次录音交出去了多少段声音，只有它增加才算还有声音。全是 0 的样本是真的安静，也算
+uint32_t filled, delivered;                      // 这一次录音交出去了多少段、多少帧声音。全是 0 的样本是真的安静，也算
 uint32_t emptyPeriods, shortPeriods, unreturned;  // 连一帧都没有的、不满一段的、没能还给 ADSP 的
 struct audio_level level;                         // 从上一次写进日志以来的音量
 struct audio_pick pick;                          // 交给系统的是哪一路，下一次录音沿用
@@ -101,6 +101,7 @@ void receive(void *, const void *data, size_t size) {
     if (!frames) emptyPeriods++;
     else {
       filled++;
+      delivered += frames;
       if (bytes != periodBytes) shortPeriods++;
       audio_level_add(&level, samples, frames);
       changed = audio_pick_update(&pick, samples, frames);
@@ -339,7 +340,7 @@ void undo(int last) {
 // 系统已经停止录音时不再交，也不算失败，由 watch() 发现以后撤销
 bool lend() {
   IOLockLock(lock);
-  filled = emptyPeriods = shortPeriods = unreturned = 0;
+  filled = delivered = emptyPeriods = shortPeriods = unreturned = 0;
   pick.level = {};
   streaming = wanted;
   IOLockUnlock(lock);
@@ -486,19 +487,22 @@ bool stay(uint32_t milliseconds, const bool &condition) {
   return still;
 }
 
-// 等到系统不录了，返回 true。它停止以后马上又开始时也一样：这一次录音已经作废，要从头再来。每秒看一次是否还有声音送来，一秒没有新的，或者大半缓冲区没能还给 ADSP，就返回 false。
+// 等到系统不录了，返回 true。它停止以后马上又开始时也一样：这一次录音已经作废，要从头再来。每秒看一次声音来得够不够快（audio_flows），不够，或者大半缓冲区没能还给 ADSP，就返回 false。
 // 前 30 秒每 5 秒记一次音量
 bool watch(unsigned *lasted) {
-  uint32_t before = 0;
+  struct audio_flow flow = {};
   for (unsigned seconds = 0;; seconds++) {
     *lasted = seconds;
     if (seconds && seconds <= 30 && seconds % 5 == 0) logStream("recording");
     if (!stay(1000, streaming)) return true;
     IOLockLock(lock);
-    const uint32_t now = filled, lent = static_cast<uint32_t>(__builtin_popcount(session.lent));
+    const uint32_t frames = delivered - flow.before, lent = static_cast<uint32_t>(__builtin_popcount(session.lent));
+    const bool flows = audio_flows(&flow, delivered);
     IOLockUnlock(lock);
-    if (now == before || lent < periods / 2) { LOG("sound stopped arriving after %u periods, %u of %u buffers at the audio processor, %u empty", now, lent, periods, emptyPeriods); return false; }
-    before = now;
+    if (flows && lent >= periods / 2) continue;
+    LOG("sound stopped arriving after %u periods, %u frames in the last second, %u of %u buffers at the audio processor, %u short, %u empty", filled, frames, lent, periods, shortPeriods,
+        emptyPeriods);
+    return false;
   }
 }
 

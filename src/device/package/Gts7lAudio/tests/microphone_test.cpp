@@ -154,12 +154,29 @@ static void emptyLater() {                       // 录到一半开始这样，3
   run(23 * second);
   CHECK(world.logged("sound stopped arriving") == 1 && world.logged("recording started") == 2 && heard.frames >= 14 * 48000 && clean());
 }
-static void shorter() {                          // 每段都不满：有多少交多少，不用重新开始
+static void trickle() {                          // 每段只有一帧：通知不断，声音其实断了
   prepare();
-  emptyFrom(0, 30 * second, PERIOD / 2 + 2);
+  emptyFrom(6 * second, 9 * second, 4);
   listen(second, 21 * second);
   run(23 * second);
-  CHECK(world.logged("recording started") == 1 && world.logged("starting again") == 0 && heard.frames >= 19 * 24000 && heard.frames <= 20 * 24000 && !world.logged(" 0 short"));
+  CHECK(world.logged("sound stopped arriving") == 1 && world.logged("recording started") == 2 && heard.frames >= 14 * 48000 && heard.old == 0 && clean());
+}
+static void hiccups() {                          // 每三秒停 0.7 秒：断断续续，但是不用重新开始
+  prepare();
+  for (uint64_t at = 3; at < 60; at += 3) {
+    world.at(world.now + at * second, [] { mute = true; });
+    world.at(world.now + at * second + 700000, [] { mute = false; });
+  }
+  listen(second, 61 * second);
+  run(63 * second);
+  CHECK(world.logged("recording started") == 1 && world.logged("sound stopped arriving") == 0 && heard.old == 0 && clean());
+}
+static void shorter() {                          // 每段都差一点：有多少交多少，不用重新开始
+  prepare();
+  emptyFrom(0, 30 * second, PERIOD * 5 / 6 + 2);
+  listen(second, 21 * second);
+  run(23 * second);
+  CHECK(world.logged("recording started") == 1 && world.logged("starting again") == 0 && heard.frames >= 19 * 40000 && heard.frames <= 20 * 40000 && !world.logged(" 0 short"));
 }
 static void silence() {                          // 真的安静：照常交出去，不当成断流
   prepare();
@@ -242,7 +259,7 @@ int main() {
   static const struct { const char *name; void (*body)(); } cases[] = {
     {"正常录音", normal}, {"读取命令都发不出去", nothingSent}, {"第一次发不出去", sentAgain}, {"开始了却没有声音", neverHeard}, {"录到一半没有声音", goneQuiet},
     {"缓冲区还不回去", notReturned}, {"回答丢失", answerLost}, {"通知里没有声音", emptyAtFirst}, {"录到一半只有空的", emptyLater},
-    {"每段都不满", shorter}, {"完全安静", silence}, {"迟到的旧声音", oldSound}, {"停止以后立刻开始", atOnce}, {"开始的途中停止", whileStarting},
+    {"每段只有一帧", trickle}, {"时断时续", hiccups}, {"每段都不满", shorter}, {"完全安静", silence}, {"迟到的旧声音", oldSound}, {"停止以后立刻开始", atOnce}, {"开始的途中停止", whileStarting},
     {"通知两次", twiceSoon}, {"隔很久再通知一次", twiceLate}, {"反复启停", often}, {"自检", selfTest},
   };
   int bad = 0;

@@ -68,6 +68,12 @@ void audio_feed_idle(struct audio_feed *feed, int16_t *ring, uint64_t now, uint6
 // 收到一段声音。source 的含义同 audio_ring_write
 void audio_feed_write(struct audio_feed *feed, int16_t *ring, uint64_t now, uint64_t client, const int16_t *source, uint32_t count);
 
+// 声音来得够不够快。每秒调用一次，delivered 是到现在一共交出去多少帧，一帧也算进展的话，几乎断了的录音看起来也是好的。
+// 每秒应当有 48000 帧；短暂的抖动和偶尔的断流不算，所以每秒只要求四分之三，缺的累计起来，多到一秒的量才算断流。
+// 整整一秒一帧都没有时马上算。只数帧数，不看音量：完全安静的声音也是声音
+struct audio_flow { uint32_t before, missing; };
+bool audio_flows(struct audio_flow *flow, uint32_t delivered);
+
 // 绝对值的最大值
 uint32_t audio_peak(const int16_t *samples, uint32_t count);
 

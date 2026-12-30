@@ -344,6 +344,24 @@ static void test_feed(void)
   assert(!memcmp(&same, f, sizeof(same)));
 }
 
+static void test_flow(void)
+{
+  // 每秒来多少帧，几秒以后算断流，0 表示一直不算
+  static const struct { uint32_t frames; int seconds; } cases[] = {
+    {48000, 0}, {47000, 0}, {36000, 0}, {35000, 48}, {24000, 4}, {4800, 2}, {100, 2}, {1, 2}, {0, 1}};
+  for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    struct audio_flow flow = {0};
+    uint32_t total = 0;
+    int second = 1;
+    while (second < 1000 && audio_flows(&flow, total += cases[i].frames)) second++;
+    assert(second == (cases[i].seconds ? cases[i].seconds : 1000));
+  }
+  // 一秒里只来了十分之一，后来正常：不算。总数绕回来也没有关系
+  struct audio_flow flow = {.before = 0xFFFFFF00};
+  uint32_t total = flow.before;
+  for (int second = 0; second < 1000; second++) assert(audio_flows(&flow, total += second % 5 ? 48000 : 4800));
+}
+
 static void test_level(void)
 {
   // 左边：直流 300 加上振幅 40 的正弦；右边：没有声音
@@ -412,6 +430,7 @@ int main(void)
 {
   setvbuf(stdout, 0, _IOLBF, 0);                          // 断言失败时也能看到前面的数字
   test_pick();
+  test_flow();
   test_level();
   test_feed();
   test_stalls();

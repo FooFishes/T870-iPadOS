@@ -142,6 +142,14 @@ void audio_feed_write(struct audio_feed *feed, int16_t *ring, uint64_t now, uint
   feed->placed += count - lost;
 }
 
+bool audio_flows(struct audio_flow *flow, uint32_t delivered)
+{
+  uint32_t arrived = delivered - flow->before, balance = flow->missing + AUDIO_RATE * 3 / 4;
+  flow->before = delivered;
+  flow->missing = balance > arrived ? balance - arrived : 0;
+  return arrived && flow->missing < AUDIO_RATE;
+}
+
 uint32_t audio_peak(const int16_t *samples, uint32_t count)
 {
   uint32_t peak = 0;
