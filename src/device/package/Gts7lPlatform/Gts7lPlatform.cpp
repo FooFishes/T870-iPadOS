@@ -244,6 +244,14 @@ static void addVote (volatile uint32_t *where, uint32_t bits)
 extern "C" void gts7l_clock_vote (uint32_t bits) { addVote (votes, bits); }
 extern "C" void gts7l_clock_vote_second (uint32_t bits) { addVote (votes + 2, bits); }  // 0x152010，QUP 2 号组的时钟
 
+// 会接触新硬件的驱动可以推迟启动：万一整机停住，同一次启动里前面的测试已经有结果了
+static void startLate (void *seconds, wait_result_t)
+{
+  IOSleep ((unsigned)(uintptr_t)seconds * 1000);
+  IOLog ("Gts7lPlatform: starting the late drivers\n");
+  gts7l_audio_start ();
+}
+
 extern "C" void gts7l_platform_start (void)
 {
   constexpr vm_offset_t voteRegister = 0x152008;
@@ -301,5 +309,11 @@ extern "C" void gts7l_platform_start (void)
   gts7l_dsp_start ();
   gts7l_pen_start ();
   gts7l_motion_start ();
-  gts7l_audio_start ();
+  unsigned late = 0;
+  thread_t  latecomer;
+  if (PE_parse_boot_argn ("gts7l-late", &late, sizeof (late)) && late) {
+    if (kernel_thread_start (startLate, (void *)(uintptr_t)late, &latecomer) == KERN_SUCCESS) { thread_deallocate (latecomer); }
+  } else {
+    gts7l_audio_start ();
+  }
 }
