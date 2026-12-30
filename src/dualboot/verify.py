@@ -56,17 +56,19 @@ def unpack(blob):
 
 
 def stage_of(elf):
-    """ELF 里 .stage 一段的内容，写进镜像的就是它。"""
-    if elf[:6] != b"\x7fELF\x02\x01":
+    """ELF 里 .stage 一段的内容，写进镜像的就是它。段表不对、有内容超出文件，或者 .stage 不是正好一段时返回空的。"""
+    if len(elf) < 64 or elf[:6] != b"\x7fELF\x02\x01":
         return b""
     table, = struct.unpack_from("<Q", elf, 40)
     size, count, names = struct.unpack_from("<3H", elf, 58)
+    if size != 64 or names >= count or table + size * count > len(elf):
+        return b""
     headers = [struct.unpack_from("<2I4Q", elf, table + i * size) for i in range(count)]   # 名称、类型、标志、地址、偏移、长度
-    for name, _, _, _, at, length in headers:
-        start = headers[names][4] + name
-        if elf[start:start + 7] == b".stage\0":
-            return elf[at:at + length]
-    return b""
+    if any(kind not in (0, 8) and at + length > len(elf) for _, kind, _, _, at, length in headers):   # 这两种在文件里没有内容
+        return b""
+    text = elf[headers[names][4]:][:headers[names][5]]
+    found = [elf[at:at + length] for name, kind, _, _, at, length in headers if kind == 1 and text[name:].startswith(b".stage\0")]
+    return found[0] if len(found) == 1 else b""
 
 
 def main():
@@ -129,9 +131,10 @@ def main():
     shim, data = image[firmware:firmware + firmware_size], image[payload:payload + payload_size]
     check("UEFI 和 payload 的开头", shim[0x38:0x3C] == b"ARMd" and data[:8] == b"UNXNFAT1")
     if given.elf:
-        code = stage_of(given.elf.read_bytes())
-        same = image[stage:stage + 8] == code[:8] and image[stage + 72:stage + len(code)] == code[72:]   # 中间 64 字节是 build.py 填的设置
-        check("ELF 与镜像里的选择程序是同一次构建的", len(code) > 72 and same, f"{len(code)} 字节")
+        # 选择程序在镜像里一直到 UEFI 为止，长度以镜像为准。只有第 16 到 63 和 68 到 71 字节是 build.py 填的，其余都要相同
+        code, own = stage_of(given.elf.read_bytes()), image[stage:firmware]
+        same = len(code) == len(own) > 72 and code[:16] + own[16:64] + code[64:68] + own[68:72] + code[72:] == own
+        check("ELF 与镜像里的选择程序是同一次构建的", same, f"{len(code)} 字节，镜像里 {len(own)} 字节")
     if given.ipados:
         single = given.ipados.read_bytes()
         s = fields(single)

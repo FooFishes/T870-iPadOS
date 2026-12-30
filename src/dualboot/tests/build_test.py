@@ -258,7 +258,31 @@ class Build(unittest.TestCase):
         self.assertEqual(result('--elf', other), wrong)
         whole = elf.read_bytes()
         at = whole.index(b'GTS7DUAL') - 8                    # .stage 的开头
-        for label, content in {'代码差一个字节': whole[:at + 200] + bytes([whole[at + 200] ^ 1]) + whole[at + 201:], '不是 ELF': b'text', '空文件': b''}.items():
+
+        def changed(*edits):
+            out = bytearray(whole)
+            for place, layout, value in edits:
+                struct.pack_into(layout, out, place, value)
+            return bytes(out)
+
+        # 每个段的说明是 64 字节：名称、类型各 4 字节，标志、地址、偏移、长度各 8 字节
+        table, = struct.unpack_from('<Q', whole, 40)
+        count, names = struct.unpack_from('<2H', whole, 60)
+        entry = next(table + i * 64 for i in range(count) if struct.unpack_from('<Q', whole, table + i * 64 + 24)[0] == at)
+        length, = struct.unpack_from('<Q', whole, entry + 32)
+        huge, differs = 2 ** 64 - 1, (at + 200, 'B', whole[at + 200] ^ 1)
+        spare = next(table + i * 64 for i in range(count) if i not in (0, names, (entry - table) // 64))
+        cases = {'代码差一个字节': changed(differs), '最后一个字节不同': changed((at + length - 1, 'B', whole[at + length - 1] ^ 1)),
+                 '不是 ELF': b'text', '空文件': b'', '只有开头': whole[:63], '少最后一个字节': whole[:-1], '少一半': whole[:len(whole) // 2],
+                 '标记不同': changed((at + 64, 'B', 1)), '偏移超出文件': changed((entry + 24, '<Q', huge)), '长度超出文件': changed((entry + 32, '<Q', huge)),
+                 '段表超出文件': changed((40, '<Q', huge)), '段数太多': changed((60, '<H', 65535)), '没有段': changed((60, '<H', 0)),
+                 '每项长度不对': changed((58, '<H', 0)), '名称表的编号不对': changed((62, '<H', count)), '名称不对': changed((entry, '<I', 0xffffffff)),
+                 '没有内容的段': changed((entry + 4, '<I', 8)), '有两个 .stage': changed((spare, '<8s', whole[entry:entry + 8]))}
+        # 段的长度变短，只剩前面相同的部分；后面有没有不同都不能算通过
+        for short in (0, 72, 73, 200, length - 4096, length - 1, length + 1):
+            cases[f'段长 {short}'] = changed((entry + 32, '<Q', short))
+            cases[f'段长 {short}，第 200 字节不同'] = changed((entry + 32, '<Q', short), differs)
+        for label, content in cases.items():
             with self.subTest(label):
                 other.write_bytes(content)
                 self.assertEqual(result('--elf', other), wrong)
