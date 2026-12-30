@@ -707,18 +707,23 @@ bool Gts7lUfsController::start(IOService *provider) {
   if (count < 0) { failed("report luns", status, r); return false; }
   LOG("%d logical units, bitmap %08x", count, present);
 
-  bool published = false;
+  // 磁盘一发布，系统马上就会来读，而这里的询问不经过 gate。所以全部询问完才发布
+  bool found = false, published = false;
+  struct ufs_capacity capacity;
+  struct ufs_identity identity;
   for (uint8_t lun = 0; lun < 32 && online; lun++) {
-    struct ufs_capacity capacity;
-    struct ufs_identity identity;
-    if (!(present >> lun & 1) || !identify(lun, &capacity, &identity)) continue;
-    if (lun != wanted) continue;
-    readPartitions(lun, capacity);
-    // 真机上只发布受校验的系统分区；Android 的分区不交给系统
-    restricted = verifiedCount || sm8250;
-    if (restricted && !verifiedCount) continue;
-    if (mode >= 2 && online) published = publish(lun, capacity, identity, false);
-    if (published && dataWindow.blocks && publish(lun, capacity, identity, true)) { dataCapacity = capacity; retain(); dataController = this; }
+    struct ufs_capacity size;
+    struct ufs_identity name;
+    if (!(present >> lun & 1) || !identify(lun, &size, &name) || lun != wanted) continue;
+    readPartitions(lun, size);
+    capacity = size; identity = name; found = true;
+  }
+  // 真机上只发布受校验的系统分区；Android 的分区不交给系统
+  restricted = verifiedCount || sm8250;
+  if (found && online && mode >= 2 && (verifiedCount || !restricted)) {
+    if (dataWindow.blocks) dataCapacity = capacity;
+    published = publish(wanted, capacity, identity, false);
+    if (published && dataWindow.blocks && publish(wanted, capacity, identity, true)) { retain(); dataController = this; }
   }
   LOG("done, %s", published ? "disk available" : online ? "no disk published" : "controller stopped");
   return true;
