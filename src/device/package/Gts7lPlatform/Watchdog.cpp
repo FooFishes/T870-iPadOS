@@ -16,6 +16,7 @@ constexpr uint64_t watchdogBase = 0x17c10000;
 constexpr unsigned ticksPerSecond = 32765, longest = 30;          // 计数器只有 20 位
 enum : unsigned { Restart = 0x04, Enable = 0x08, Status = 0x0c, WarnTime = 0x10, ResetTime = 0x14 };
 Registers watchdog;
+bool released;
 
 // 模拟器里没有这些寄存器。这里要赶在其他驱动之前打开，等不了设备树的匹配，所以看处理器型号：
 // SM8250 的小核（Kryo 585 Silver）和大核（Cortex-A77）
@@ -27,12 +28,16 @@ void keepAlive(void *, wait_result_t) {
   unsigned stop = 0;
   PE_parse_boot_argn("gts7l-watchdog-stop", &stop, sizeof stop);
   for (unsigned passed = 0; !stop || passed < stop; passed += 5) {
+    if (__atomic_load_n(&released, __ATOMIC_RELAXED)) return;
     watchdog.write(Restart, 1);
     IOSleep(5000);
   }
   IOLog("Gts7lPlatform: watchdog left alone after %u s, a reset should follow\n", stop);
 }
 }  // namespace
+
+// 切断电源之前调用：从此不再清零
+extern "C" void gts7l_watchdog_release(void) { __atomic_store_n(&released, true, __ATOMIC_RELAXED); }
 
 extern "C" void gts7l_watchdog_start(void) {
   unsigned seconds = 0;

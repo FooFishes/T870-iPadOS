@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 在电脑上检查电池、按键、时钟、温控和状态记录的规则
+# 在电脑上检查电池、按键、时钟、温控、状态记录和关机的规则
 set -euo pipefail
 cd "$(dirname "$0")"
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT

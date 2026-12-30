@@ -123,3 +123,40 @@ bool lease_enter(struct lease *lease) {
 void lease_leave(struct lease *lease) { __atomic_store_n(&lease->busy, false, __ATOMIC_SEQ_CST); }
 void lease_close(struct lease *lease) { __atomic_store_n(&lease->closed, true, __ATOMIC_SEQ_CST); }
 bool lease_idle(const struct lease *lease) { return !__atomic_load_n(&lease->busy, __ATOMIC_SEQ_CST); }
+
+// ---- 关机 ----
+
+static bool pon_get(const struct pon *p, uint8_t at, uint32_t *value) {
+  for (int i = 0; i < 3; i++) if (p->read(at, value)) return true;
+  return false;
+}
+
+// 写入后读回，以读回的为准，不对就再写
+static bool pon_set(const struct pon *p, uint8_t at, uint32_t value, unsigned attempts) {
+  uint32_t now = 0;
+  for (unsigned i = 0; i < attempts; i++) {
+    if (i) p->wait(1000);
+    p->write(at, value);
+    if (pon_get(p, at, &now) && now == value) return true;
+  }
+  return false;
+}
+
+// 改类型之前要先关闭，并等待 10 个以上的睡眠时钟周期。关闭之后无论类型是否写成，都要重新打开，否则关机和重启都不起作用，所以多试几次
+enum pon_result pon_cut_power(const struct pon *p) {
+  uint32_t type, on;
+  if (!pon_get(p, PON_CONTROL, &type) || !pon_get(p, PON_ENABLE, &on)) return PON_UNTOUCHED;
+  if (pon_set(p, PON_ENABLE, on & ~(uint32_t)PON_ENABLED, 3)) {
+    p->wait(500);
+    pon_set(p, PON_CONTROL, (type & ~(uint32_t)PON_KINDS) | PON_CUT_POWER, 3);
+  }
+  pon_set(p, PON_ENABLE, on | PON_ENABLED, 20);
+  if (!pon_get(p, PON_ENABLE, &on) || !pon_get(p, PON_CONTROL, &type)) return PON_UNKNOWN;
+  return !(on & PON_ENABLED) ? PON_DISABLED : (type & PON_KINDS) == PON_CUT_POWER ? PON_CUTS : PON_RESTARTS;
+}
+
+enum pon_mark pon_forget_recovery(const struct pon *p, uint32_t *before) {
+  if (!pon_get(p, PON_SPARE, before)) return PON_MARK_UNKNOWN;
+  if (*before >> 1 != PON_RECOVERY) return PON_MARK_OTHER;   // 标记在 7:1 位，其他取值里有擦除数据等操作
+  return pon_set(p, PON_SPARE, *before & 1, 3) ? PON_MARK_CLEARED : PON_MARK_KEPT;
+}

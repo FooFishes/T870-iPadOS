@@ -25,14 +25,14 @@ extern "C" {
 int         sync_internal (void);                        // 最多等 5 秒。不返回结果，是否写完以 gts7l_ufs_close 为准
 void        gts7l_gpu_stop (void);                       // package/Gts7lGpu
 bool        gts7l_health_stop (unsigned milliseconds);   // package/Gts7lPower
-void        gts7l_power_off (bool halt);
+void        gts7l_power_off (bool halt, bool user);
 const char  *gts7l_ufs_close (unsigned milliseconds);    // package/Gts7lUfs
 bool        gts7l_ufs_progress (uint64_t *commands, uint32_t *accepted);
 void        gts7l_last_write (unsigned type, const char *problem, bool panicked);  // LastLog.cpp
 void        gts7l_cut_power (bool restart);              // Gts7lPlatform.cpp
 void        gts7l_shutdown_start (void);
 void        gts7l_shutdown_stage (int howto, const char *name);
-int         gts7l_finish (unsigned type, const char *who);
+int         gts7l_finish (unsigned type, const char *who, bool user);
 }
 
 #define LOG(format, ...) IOLog ("Gts7lPlatform: " format "\n", ##__VA_ARGS__)
@@ -124,7 +124,7 @@ void watch (void *, wait_result_t)
   }
   if (__atomic_load_n (&finishing, __ATOMIC_SEQ_CST)) { return; }
   gts7l_gpu_stop ();
-  gts7l_finish (restart ? kPERestartCPU : kPEHaltCPU, "the time limit");
+  gts7l_finish (restart ? kPERestartCPU : kPEHaltCPU, "the time limit", true);
 }
 }
 
@@ -137,7 +137,8 @@ extern "C" void gts7l_shutdown_stage (int howto, const char *name)
   LOG ("shutdown: %s, howto 0x%x, %llu ms after it began", name, howto, began ? milliseconds () - began : 0);
 }
 
-extern "C" int gts7l_finish (unsigned type, const char *who)
+// user：是用户要的关机或重启。测试的定时重启传 false，下次开机仍进 recovery
+extern "C" int gts7l_finish (unsigned type, const char *who, bool user)
 {
   const bool  restart = type == kPERestartCPU;
   if (__atomic_exchange_n (&finishing, 1, __ATOMIC_SEQ_CST)) {
@@ -159,7 +160,7 @@ extern "C" int gts7l_finish (unsigned type, const char *who)
     LOG ("UNFINISHED: %s; the file system goes back to its last complete state at the next start", problem);
     IOSleep (3000);
   }
-  gts7l_power_off (!restart);
+  gts7l_power_off (!restart, user);
   gts7l_last_write (type, problem, false);
   gts7l_cut_power (restart);
   return -1;

@@ -2,6 +2,7 @@
 #include "PowerLogic.h"
 #include <pthread.h>
 #include <stdio.h>
+#include <string.h>
 
 static int checks, failures;
 #define CHECK(x) do { checks++; if (!(x)) { failures++; printf("%d: %s\n", __LINE__, #x); } } while (0)
@@ -14,6 +15,37 @@ static bool read_clock(void *context, uint32_t *counter) {
   if (i < c->broken) return false;
   *counter = c->values[i - c->broken];
   return true;
+}
+
+// ---- 电源芯片：第 fail_from 次起连续 fails 次访问失败，用来在每一步上各试一次 ----
+static struct { uint8_t registers[256]; int accesses, fail_from, fails; bool fail_reads, fail_writes, lost_enable; char order[256]; int written; } chip;
+static bool broken(bool wanted) {
+  const int i = chip.accesses++;
+  return wanted && i >= chip.fail_from && i < chip.fail_from + chip.fails;
+}
+static bool read_pon(uint8_t at, uint32_t *value) {
+  if (broken(chip.fail_reads)) return false;
+  *value = chip.registers[at];
+  return true;
+}
+static void write_pon(uint8_t at, uint32_t value) {
+  // 只准写这三个寄存器，而且只能是这几种值
+  CHECK(at == PON_CONTROL ? value == 4 : at == PON_ENABLE ? value == 0x80 || value == 0 : at == PON_SPARE && value == 0);
+  if (at == PON_CONTROL) CHECK(!(chip.registers[PON_ENABLE] & PON_ENABLED));          // 关闭时才能改类型
+  if (broken(chip.fail_writes) || (chip.lost_enable && at == PON_ENABLE && value & PON_ENABLED)) return;
+  chip.registers[at] = (uint8_t)value;
+  if (chip.written < (int)sizeof chip.order - 1) chip.order[chip.written++] = at == PON_CONTROL ? 't' : at == PON_SPARE ? 'm' : value ? 'E' : 'd';
+}
+static void wait_pon(unsigned microseconds) { if (microseconds == 500 && chip.written < (int)sizeof chip.order - 1) chip.order[chip.written++] = 'w'; }
+static const struct pon port = {read_pon, write_pon, wait_pon};
+
+static enum pon_result cut(int fail_from, int fails, bool reads, bool writes) {
+  memset(&chip, 0, sizeof chip);
+  chip.registers[PON_CONTROL] = 7;
+  chip.registers[PON_ENABLE] = 0x80;
+  chip.registers[PON_SPARE] = 2;
+  chip.fail_from = fail_from; chip.fails = fails; chip.fail_reads = reads; chip.fail_writes = writes;
+  return pon_cut_power(&port);
 }
 
 // ---- 收回 ----
@@ -166,6 +198,39 @@ int main(void) {
     __atomic_store_n(&owner, 0, __ATOMIC_SEQ_CST);
   }
   CHECK(clashes == 0);
+
+  // 关机：全部成功时的步骤和真机上验证过的一样
+  CHECK(cut(0, 0, false, false) == PON_CUTS && !strcmp(chip.order, "dwtE") && chip.registers[PON_CONTROL] == 4 && chip.registers[PON_ENABLE] == 0x80);
+  const int steps = chip.accesses;
+  uint32_t before;
+  CHECK(pon_forget_recovery(&port, &before) == PON_MARK_CLEARED && before == 2 && chip.registers[PON_SPARE] == 0 && !strcmp(chip.order, "dwtEm"));
+  // 每一步上失败一次、几次、一直失败，读和写分别试。PS_HOLD 必须重新打开；没有改成断电时，结果不能说改成了
+  static const int lengths[] = {1, 2, 3, 4, 8, 1000};
+  for (unsigned n = 0; n < sizeof lengths / sizeof *lengths; n++)
+    for (int at = 0; at < steps + 8; at++)
+      for (int kind = 1; kind < 4; kind++) {
+        const enum pon_result result = cut(at, lengths[n], kind & 1, kind & 2);
+        const bool on = chip.registers[PON_ENABLE] & PON_ENABLED, cuts = chip.registers[PON_CONTROL] == 4;
+        CHECK((result == PON_CUTS) <= (on && cuts) && (result != PON_RESTARTS || (on && !cuts)) && (result != PON_DISABLED || !on) && (result != PON_UNTOUCHED || !chip.written));
+        if (lengths[n] <= 8) CHECK(on);
+        if (lengths[n] <= 2) CHECK(result == PON_CUTS);
+        CHECK(chip.registers[PON_SPARE] == 2);                                        // 标记由调用者在成功以后才清
+      }
+  // 类型一直写不进去、重新打开一直不成功
+  CHECK(cut(4, 6, false, true) == PON_RESTARTS && chip.registers[PON_CONTROL] == 7 && chip.registers[PON_ENABLE] == 0x80);
+  memset(&chip, 0, sizeof chip);
+  chip.registers[PON_CONTROL] = 7; chip.registers[PON_ENABLE] = 0x80; chip.registers[PON_SPARE] = 2; chip.lost_enable = true;
+  CHECK(pon_cut_power(&port) == PON_DISABLED);
+  // 标记：别的值不动，写不进去时如实报告
+  static const struct { uint8_t value; bool fails; enum pon_mark result; uint8_t after; } marks[] = {
+      {0, false, PON_MARK_OTHER, 0}, {1, false, PON_MARK_OTHER, 1}, {2, false, PON_MARK_CLEARED, 0}, {4, false, PON_MARK_OTHER, 4}, {0x2a, false, PON_MARK_OTHER, 0x2a}, {2, true, PON_MARK_KEPT, 2}};
+  for (unsigned i = 0; i < sizeof marks / sizeof *marks; i++) {
+    memset(&chip, 0, sizeof chip);
+    chip.registers[PON_SPARE] = marks[i].value;
+    chip.fail_writes = marks[i].fails; chip.fails = 1000;
+    CHECK(pon_forget_recovery(&port, &before) == marks[i].result && before == marks[i].value && chip.registers[PON_SPARE] == marks[i].after);
+    CHECK(marks[i].result != PON_MARK_OTHER || !chip.written);
+  }
   printf("%s：%d 项检查，%d 项失败\n", failures ? "FAIL" : "PASS", checks, failures);
   return failures != 0;
 }

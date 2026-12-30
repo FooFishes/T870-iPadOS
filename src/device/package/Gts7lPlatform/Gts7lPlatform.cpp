@@ -52,11 +52,16 @@ static void spin (unsigned milliseconds)
 
 extern "C" void gts7l_last_write (unsigned type, const char *problem, bool panicked);  // LastLog.cpp
 extern "C" void gts7l_last_start (void);
-extern "C" int gts7l_finish (unsigned type, const char *who);  // Shutdown.cpp
+extern "C" int gts7l_finish (unsigned type, const char *who, bool user);  // Shutdown.cpp
 
-// 只切断电源或复位，不管数据有没有写完。除了 panic，只能由 gts7l_finish 调用
+extern "C" void gts7l_watchdog_start (void);  // Watchdog.cpp
+extern "C" void gts7l_watchdog_release (void);
+
+// 只切断电源或复位，不管数据有没有写完。除了 panic，只能由 gts7l_finish 调用。
+// 从这里起不再清看门狗：电源没有切断、平板停住时，还有机会由它复位
 extern "C" void gts7l_cut_power (bool restart)
 {
+  gts7l_watchdog_release ();
   __asm__ volatile ("dsb sy");
   if (restart && psHold) {
     *psHold = 0;
@@ -76,7 +81,7 @@ static int haltRestart (unsigned int type)
     gts7l_cut_power (true);
     return -1;
   }
-  return type == kPERestartCPU || type == kPEHaltCPU ? gts7l_finish (type, "the system") : 0;
+  return type == kPERestartCPU || type == kPEHaltCPU ? gts7l_finish (type, "the system", true) : 0;
 }
 
 extern "C" void gts7l_gpu_stop (void);  // package/Gts7lGpu
@@ -107,7 +112,7 @@ static void autoReset (thread_call_param_t, thread_call_param_t)
 {
   IOLog ("Gts7lPlatform: autoreset\n");
   gts7l_gpu_stop ();
-  gts7l_finish (kPERestartCPU, "autoreset");
+  gts7l_finish (kPERestartCPU, "autoreset", false);
 }
 
 // AMFI 等待 ApplePMGRNub 服务，然后读写它的 AON 寄存器。没有绑定 ApplePMGR 的 nub 读出 0xffffffff，
@@ -231,7 +236,6 @@ extern "C" void gts7l_pcie_start (void);  // package/Gts7lPcie
 extern "C" void gts7l_network_start (void);  // package/Gts7lWifi
 extern "C" void gts7l_wifi_start (void);
 extern "C" void gts7l_bluetooth_start (void);  // package/Gts7lBluetooth
-extern "C" void gts7l_watchdog_start (void);  // Watchdog.cpp
 extern "C" void gts7l_dsp_start (void);  // package/Gts7lDsp
 extern "C" void gts7l_pen_start (void);  // package/Gts7lPen
 extern "C" void gts7l_motion_start (void);  // package/Gts7lMotion

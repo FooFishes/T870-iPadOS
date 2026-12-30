@@ -1,4 +1,4 @@
-// 电量计、按键、时钟、温度和状态记录的规则，不访问硬件
+// 电量计、按键、时钟、温度、状态记录和关机的规则，不访问硬件
 //
 // 电量计是 MAX77705 里的 MAX17xxx 系列，寄存器 16 位，低字节在前。换算系数来自三星内核的 max77705_fuelgauge.c：
 // 设备树 fuelgauge,fg_resistor = 5，相当于 2 毫欧的取样电阻，电流每格 1.5625 µV / 2 mΩ = 0.78125 mA。
@@ -101,6 +101,32 @@ bool lease_enter(struct lease *lease);
 void lease_leave(struct lease *lease);
 void lease_close(struct lease *lease);
 bool lease_idle(const struct lease *lease);
+
+// ---- 关机 ----
+
+// PM8150 的 PON 外设里只会写的三个寄存器，说明见 PowerOff.cpp
+enum { PON_CONTROL = 0x5a, PON_ENABLE = 0x5b, PON_SPARE = 0x8f };
+enum { PON_ENABLED = 0x80, PON_KINDS = 0x0f, PON_CUT_POWER = 4, PON_RECOVERY = 1 };
+
+struct pon {
+  bool (*read)(uint8_t at, uint32_t *value);
+  void (*write)(uint8_t at, uint32_t value);   // 不报告成败，写成没有由读回的值判断
+  void (*wait)(unsigned microseconds);
+};
+
+// 放开 PS_HOLD 之后会怎样，以最后读回的值为准
+enum pon_result {
+  PON_UNTOUCHED,        // 读不到原来的值，什么都没有写
+  PON_CUTS,             // 断电
+  PON_RESTARTS,         // 没有改成，仍然是重新启动
+  PON_DISABLED,         // 没有打开，放开 PS_HOLD 不起作用
+  PON_UNKNOWN,          // 写了，但读不到结果
+};
+enum pon_result pon_cut_power(const struct pon *pon);
+
+// 清除“下次进 recovery”的标记，别的标记不动
+enum pon_mark { PON_MARK_UNKNOWN, PON_MARK_OTHER, PON_MARK_CLEARED, PON_MARK_KEPT };   // 读不到、不是我们的、清掉了、没有清掉
+enum pon_mark pon_forget_recovery(const struct pon *pon, uint32_t *before);
 
 #ifdef __cplusplus
 }

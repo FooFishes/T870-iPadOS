@@ -244,10 +244,12 @@ void watchButtons(void *parameter, wait_result_t) {
   LOG("buttons on channels %d and %d", power, pins);
   powerOffStart(spmi, power);
   if (power < 0 || pins < 0) return;
-  for (; !powerOffStopping(); IOSleep(20)) {
+  for (;; IOSleep(20)) {
     uint32_t state = 0, up = 0;
     uint8_t pressed;
+    if (!pmicEnter()) return;
     const bool good = spmi->read(power, 0x10, 1, &state) && spmi->read(pins, 0x08, 1, &up);
+    pmicLeave();
     // PON 的实时状态：0 位电源键，1 位音量下；引脚低电平表示按下
     const uint8_t sample = static_cast<uint8_t>((state & 1 ? 2 : 0) | (state & 2 ? 8 : 0) | (up & 1 ? 0 : 4));
     if (good ? buttons_changed(&filter, sample, &pressed) : buttons_missed(&filter, &pressed)) {
