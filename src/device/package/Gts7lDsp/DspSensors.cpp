@@ -250,10 +250,14 @@ void serve(void *context, wait_result_t) {
     IOLockUnlock(slotLock);
     LOG("sensors: the sensor process stopped, waiting for it to start again");
     for (unsigned pause = 1000; !link->failed; pause = min(pause * 2, 60000u)) {
-      while (!link->failed && __atomic_load_n(&link->processState, __ATOMIC_ACQUIRE) != PROCESS_UP) IOSleep(500);
-      IOLockLock(slotLock);
-      lost = false;
-      IOLockUnlock(slotLock);
+      // 先清除 lost 再看状态：它这时又停了的话，processLost 会重新设上
+      for (;;) {
+        IOLockLock(slotLock);
+        lost = false;
+        IOLockUnlock(slotLock);
+        if (link->failed || __atomic_load_n(&link->processState, __ATOMIC_ACQUIRE) == PROCESS_UP) break;
+        IOSleep(500);
+      }
       heapUsed = 0;
       dsp_files_close(files);
       if (connect(link)) break;
