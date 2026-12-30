@@ -11,6 +11,13 @@ extern "C" {
 #include <sys/vnode_if.h>
 }
 
+// 连同闪存自己的缓存一起写下去。只有文件系统不支持这个请求时才退一步；写盘出错就是没有写成，不能换个办法把它盖过去
+static int flush (vnode_t file, vfs_context_t context)
+{
+  const int  error = VNOP_IOCTL (file, F_FULLFSYNC, nullptr, 0, context);
+  return error == ENOTTY || error == ENOTSUP ? VNOP_FSYNC (file, MNT_WAIT, context) : error;
+}
+
 // 每次写完都关闭：vnode_open 得到的引用不放开，关机时卸载数据卷会一直等它（vnode_drain 没有期限）
 extern "C" int gts7l_file_write (const char *path, const void *bytes, size_t length, off_t at)
 {
@@ -30,9 +37,7 @@ extern "C" int gts7l_file_write (const char *path, const void *bytes, size_t len
                      IO_NODELOCKED | IO_SYNC, vfs_context_ucred (context), &left, vfs_context_proc (context));
   }
   if (!error && left) { error = ENOSPC; }
-  // 连同闪存自己的缓存一起写下去。只有文件系统不支持时才退一步；写盘出错就是没有写成，不能换个办法把它盖过去
-  if (!error) { error = VNOP_IOCTL (file, F_FULLFSYNC, nullptr, 0, context); }
-  if (error == ENOTTY || error == ENOTSUP) { error = VNOP_FSYNC (file, MNT_WAIT, context); }
+  if (!error) { error = flush (file, context); }   // 清空和写入的错误码不看种类，都是没有写成
   const int  closed = vnode_close (file, FWRITE, context);
   return error ? error : closed;
 }
