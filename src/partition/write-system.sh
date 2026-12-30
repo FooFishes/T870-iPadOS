@@ -7,13 +7,13 @@
 # 每个分区都先把第 0 块清零，写完并整个读回核对之后才写第 0 块。中途退出的分区因此不会被当成可用的，重新运行即可；
 # 每次运行结束时会列出这样的分区。
 # 平板上由 writer 独占全部目标，从第一次改动之前到最后一次读回之后；有一个占不住就一个字节也不写。
+# 临时文件放在这次运行自己的目录里，本机和平板各一个，结束时删除，所以几次运行可以同时进行。
 # 环境变量：SYSTEM 为 WSL 里的系统盘，WORK 为 WSL 里的工作目录（默认 ~/unixnu），其余见 src/remote/pad.sh
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 export MSYS_NO_PATHCONV=1
 CHUNK=${CHUNK:-131072}   # 每段 512 MiB
 KEEP=512                 # 数据分区开头不丢弃、直接写 0 的块数
-PACK=t870/partition      # 临时文件，Windows 和 WSL 都能读写
 ALL=(ipados-os ipados-systemos ipados-hashes ipados-data)
 linux() { wsl -d Ubuntu-26.04 -- "$@" 2> >(grep -av localhost >&2 || true); }
 pad() { bash src/remote/pad.sh "$@"; }
@@ -24,7 +24,7 @@ for argument in "$@"; do
     --reset-data) reset=1 ;;
     --check) check=1 ;;
     ipados-os | ipados-systemos | ipados-hashes | ipados-data) asked+="$argument " ;;
-    *) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 2 ;;
+    *) sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 2 ;;
   esac
 done
 [ "$asked" != " " ] || asked=" ipados-os ipados-systemos ipados-hashes "
@@ -33,7 +33,17 @@ names=()
 for name in "${ALL[@]}"; do [[ $asked != *" $name "* ]] || names+=("$name"); done
 
 SYSTEM=${SYSTEM:-${WORK:-$(linux printenv HOME | tr -d '\r')/unixnu}/boot/system.img}
-mkdir -p "$PACK"
+# 每次运行自己的目录，名称不会与已有的重复。放在这里 Windows 和 WSL 都能读写；平板上的同名，在内存盘里
+mkdir -p t870/partition
+PACK=$(mktemp -d t870/partition/write-XXXXXXXXXX) || { echo "不能建立临时目录，没有写入"; exit 1; }
+there=/tmp/${PACK##*/} made= unfinished=
+clean() { # 只删除自己建的
+  [ -z "$unfinished" ] || echo "没有写完：$unfinished 还不能使用，解决问题后重新运行"
+  rm -rf "$PACK" || echo "没有删掉临时目录 $PACK"
+  [ -z "$made" ] || [ "$(pad shell "rm -rf $there; [ -e $there ] || echo 已删除" < /dev/null 2> /dev/null | tr -d '\r')" = 已删除 ] ||
+    echo "平板没有回答，它的内存盘里可能还有 $there，重启平板后就没有了"
+}
+trap clean EXIT
 
 # 第一步：只读检查。系统盘完整、平板上的分区都对，才开始写
 echo "检查系统盘 $SYSTEM"
@@ -65,14 +75,14 @@ T
 
 plan=()
 for name in "${names[@]}"; do
-  read -r _ first blocks room want < <(grep "^$name " "$PACK/system.txt") || { echo "系统盘里没有 $name，没有写入"; exit 1; }
+  read -r _ first blocks room want head < <(grep "^$name " "$PACK/system.txt") || { echo "系统盘里没有 $name，没有写入"; exit 1; }
   # 数据分区要和数据卷一样大，这样读回时才核对了整个分区。其他分区可以大一些：
   # ipados-hashes 只写校验数据，room 里还包括后面要留给重启记录和菜单默认项的块
   if [ "$name" = ipados-data ]; then compare=-eq; else compare=-ge; fi
   device=$(target "$name" $compare "$room")
   [[ $device = /dev/block/sda3[6-9] ]] || { echo "$name：${device:-平板没有回答}，没有写入"; exit 1; }
   [[ " ${plan[*]-} " != *" $device "* ]] || { echo "两个分区名指向同一个设备 $device，没有写入"; exit 1; }
-  plan+=("$name $device $first $blocks $compare $room $want")
+  plan+=("$name $device $first $blocks $compare $room $want $head")
 done
 
 build() { linux clang --target=aarch64-linux-gnu -nostdlib -static -ffreestanding -fuse-ld=lld -O2 "src/partition/$1.c" -o "$PACK/$1"; }
@@ -85,7 +95,7 @@ fi
 
 echo "将写入平板："
 for line in "${plan[@]}"; do
-  read -r name device _ blocks _ _ _ <<< "$line"
+  read -r name device _ blocks _ <<< "$line"
   if [ "$name" = ipados-data ]; then what="清空后重写，原有的数据全部丢失"; else what="覆盖"; fi
   echo "  $name -> $device，$blocks 块，$what"
 done
@@ -95,28 +105,28 @@ done
 remind() {
   local left
   left=$(pad shell <<T | tr -d '\r' | paste -sd' ' -
-dd if=/dev/zero of=/tmp/zero bs=4096 count=1 2>/dev/null
+zero=\$(dd if=/dev/zero bs=4096 count=1 2>/dev/null | sha256sum)
 for name in ${ALL[*]}; do
-  dd if=/dev/block/by-name/\$name bs=4096 count=1 2>/dev/null | cmp -s - /tmp/zero && echo \$name
+  [ "\$(dd if=/dev/block/by-name/\$name bs=4096 count=1 2>/dev/null | sha256sum)" != "\$zero" ] || echo \$name
 done
-exit 0
 T
   ) || left=
   [ -z "$left" ] || echo "注意：$left 上次没有写完，写好之前 iPadOS 不能启动"
 }
 [ -z "$check" ] || { remind; echo "检查通过，没有写入"; exit 0; }
 
-# 把文件传到平板的内存盘并核对。不用 adb exec-in：经过隧道时它会丢数据，却仍然返回成功
-send() { # $1 本机文件 $2 平板上的文件
+# 把文件传到平板上自己的目录并核对。不用 adb exec-in：经过隧道时它会丢数据，却仍然返回成功
+send() { # $1 本机文件 $2 平板上的名称
   local sum
   sum=$(sha256sum < "$1" | cut -d' ' -f1) && [ -s "$1" ] || { echo "读不出 $1"; return 1; }
-  pad push "$(cygpath -m "$1")" "$2" < /dev/null > /dev/null
-  [ "$(pad shell "sha256sum < $2 | cut -d' ' -f1" < /dev/null | tr -d '\r')" = "$sum" ] || { echo "传输出错：$1"; return 1; }
+  pad push "$(cygpath -m "$1")" "$there/$2" < /dev/null > /dev/null
+  [ "$(pad shell "sha256sum < $there/$2 | cut -d' ' -f1" < /dev/null | tr -d '\r')" = "$sum" ] || { echo "传输出错：$1"; return 1; }
 }
 
-# writer 和这里之间是一条一直开着的连接。这个脚本退出或者连接断开时，writer 的输入结束，它随之退出，分区也就放开了
+# writer 和这里之间是一条一直开着的连接。这个脚本退出或者连接断开时，writer 的输入结束，它随之退出，分区也就放开了。
+# 连接断开以后这里删不了平板上的目录，所以由平板的 shell 在 writer 退出后删除；adb 那时只给 shell 发 HUP，不能因此提前结束
 claim() { # 依次是每个设备和它要写的块数
-  coproc WRITER { pad shell "cd /tmp && chmod 755 writer && exec ./writer $*"; }
+  coproc WRITER { pad shell "trap : HUP; cd $there && chmod 755 writer && ./writer $*; cd /; rm -rf $there"; }
   [ -n "${WRITER[0]:-}" ] || { echo "没有启动 writer"; return 1; }
   # 换成自己的描述符：writer 一退出，bash 就会关掉 WRITER 里的两个，来不及读它说的原因
   writer=$WRITER_PID
@@ -135,15 +145,15 @@ flush() { order flush "$1"; answer done; }   # 之前的命令都成功，而且
 fresh="sync; echo 3 > /proc/sys/vm/drop_caches"   # 丢掉缓存，之后读到的才是闪存里的内容
 
 # 核对过其余部分之后，写第 0 块并读回
-finish() { # $1 第几个 $2 设备。第 0 块在平板的 /tmp/head.bin
+finish() { # $1 第几个 $2 设备。第 0 块在平板的 head.bin
   local result
   order write "$1" 0 0 1 head.bin
   flush "$1" || return 1
-  result=$(pad shell "$fresh; dd if=$2 bs=4096 count=1 2>/dev/null | cmp - /tmp/head.bin && echo 已完成; rm -f /tmp/head.bin" < /dev/null | tr -d '\r')
+  result=$(pad shell "$fresh; dd if=$2 bs=4096 count=1 2>/dev/null | cmp - $there/head.bin && echo 已完成" < /dev/null | tr -d '\r')
   [ "$result" = 已完成 ] || { echo "第 0 块读回不一致"; return 1; }
 }
 
-write_system() { # $1 第几个 $2 名称 $3 设备 $4 起始块 $5 块数 $6 摘要
+write_system() { # $1 第几个 $2 名称 $3 设备 $4 起始块 $5 块数 $6 摘要 $7 第 0 块的摘要
   local chunk=$PACK/chunk.bin at count skip got
   for ((at = 0; at < $5; at += CHUNK)); do
     count=$(($5 - at < CHUNK ? $5 - at : CHUNK))
@@ -151,9 +161,11 @@ write_system() { # $1 第几个 $2 名称 $3 设备 $4 起始块 $5 块数 $6 �
       [ "$(stat -c %s "$chunk")" = $((count * 4096)) ] || { echo "第 $at 块起没有从系统盘读满"; return 1; }
     if [ $at = 0 ]; then
       head -c 4096 "$chunk" > "$PACK/first.bin"
-      send "$PACK/first.bin" /tmp/head.bin || return 1
+      # $6 不包括第 0 块，所以单独核对：它也要是开始时检查过的那一版
+      [ "$(sha256sum < "$PACK/first.bin" | cut -d' ' -f1)" = "$7" ] || { echo "系统盘在检查之后变了"; return 1; }
+      send "$PACK/first.bin" head.bin || return 1
     fi
-    send "$chunk" /tmp/chunk.bin || return 1
+    send "$chunk" chunk.bin || return 1
     # 第一段：先清零第 0 块，再从第 1 块写起
     unfinished=$2 skip=0
     if [ $at = 0 ]; then
@@ -165,23 +177,23 @@ write_system() { # $1 第几个 $2 名称 $3 设备 $4 起始块 $5 块数 $6 �
     flush "$1" || return 1
     echo "$2：$(((at + count) * 100 / $5))%，$((SECONDS - start)) 秒"
   done
-  rm -f "$chunk" "$PACK/first.bin"
+  rm -f "$chunk"
   # 摘要由 image.py 读满系统盘算出，平板上少读或读错都不会相同
-  got=$(pad shell "rm -f /tmp/chunk.bin; $fresh; dd if=$3 bs=4096 count=$5 2>/dev/null | sha256sum | cut -d' ' -f1" < /dev/null | tr -d '\r')
+  got=$(pad shell "rm -f $there/chunk.bin; $fresh; dd if=$3 bs=4096 count=$5 2>/dev/null | sha256sum | cut -d' ' -f1" < /dev/null | tr -d '\r')
   [ "$got" = "$6" ] || { echo "读回不一致"; return 1; }
   finish "$1" "$3"
 }
 
 write_data() { # $1 第几个 $2 设备 $3 块数
   local f at=0 result
-  for f in verify head.bin data.bin runs; do send "$PACK/$f" "/tmp/$f" || return 1; done
+  for f in verify head.bin data.bin runs; do send "$PACK/$f" "$f" || return 1; done
   echo "清空并重写 ipados-data，之后整个分区读一遍，要等几分钟"
   # 丢弃以后读到什么由闪存决定，也可能还是原来的内容，所以不能靠它标记“没有写完”：开头几块先写 0 并读回，不丢弃。
   # 其余部分丢弃后应当全为 0；verify 连没有写入的地方一起核对，不靠抽查
   unfinished=ipados-data
   order write "$1" 0 0 "$KEEP" /dev/zero
   flush "$1" || return 1
-  result=$(pad shell "$fresh; cd /tmp; dd if=/dev/zero of=zeros bs=4096 count=$KEEP 2>/dev/null; dd if=$2 bs=4096 count=$KEEP 2>/dev/null | cmp - zeros && echo 已清零; rm -f zeros" < /dev/null | tr -d '\r')
+  result=$(pad shell "$fresh; cd $there && dd if=/dev/zero of=zeros bs=4096 count=$KEEP 2>/dev/null && dd if=$2 bs=4096 count=$KEEP 2>/dev/null | cmp - zeros && echo 已清零" < /dev/null | tr -d '\r')
   [ "$result" = 已清零 ] || { echo "开头清零后读回不一致"; return 1; }
   order discard "$1" "$KEEP"
   flush "$1" || return 1
@@ -190,15 +202,17 @@ write_data() { # $1 第几个 $2 设备 $3 块数
     at=$((at + count))
   done < "$PACK/runs" >&"$to") 2> /dev/null || true
   flush "$1" || return 1
-  result=$(pad shell "$fresh; cd /tmp && chmod 755 verify && ./verify $2 $3 data.bin runs && echo 数据一致; rm -f verify data.bin runs" < /dev/null | tr -d '\r')
+  result=$(pad shell "$fresh; cd $there && chmod 755 verify && ./verify $2 $3 data.bin runs && echo 数据一致" < /dev/null | tr -d '\r')
   echo "$result"
   [[ $result = *数据一致 ]] || return 1
   finish "$1" "$2"
 }
 
-unfinished=
-trap '[ -z "$unfinished" ] || echo "没有写完：$unfinished 还不能使用，解决问题后重新运行"' EXIT
-send "$PACK/writer" /tmp/writer || exit 1
+# 已经有这个目录时 mkdir 失败，那是别人的
+result=$(pad shell "mkdir $there 2>&1 && echo 已建立" < /dev/null | tr -d '\r') || true
+[ "$result" = 已建立 ] || { echo "${result:-平板没有回答}，没有写入"; exit 1; }
+made=1
+send "$PACK/writer" writer || exit 1
 targets=()
 for line in "${plan[@]}"; do
   read -r _ device _ blocks _ <<< "$line"
@@ -212,12 +226,12 @@ for line in "${plan[@]}"; do
   [ "$now" = "$device" ] || { echo "$name：$now，没有写入"; exit 1; }
 done
 for n in "${!plan[@]}"; do
-  read -r name device first blocks _ _ want <<< "${plan[$n]}"
+  read -r name device first blocks _ _ want head <<< "${plan[$n]}"
   start=$SECONDS
   if [ "$name" = ipados-data ]; then
     write_data "$n" "$device" "$blocks" || exit 1
   else
-    write_system "$n" "$name" "$device" "$first" "$blocks" "$want" || exit 1
+    write_system "$n" "$name" "$device" "$first" "$blocks" "$want" "$head" || exit 1
   fi
   unfinished=
   echo "$name -> $device：$blocks 块，已写入并校验，$((SECONDS - start)) 秒"

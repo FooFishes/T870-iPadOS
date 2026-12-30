@@ -39,6 +39,15 @@ set -o pipefail   # adb shell 返回平板上最后一个命令的结果
 local_paths() { sed -e "s#/tmp\([/; ]\)#$PAD_ROOT/tmp\1#g" -e "s#/dev/block/#$PAD_ROOT/dev/block/#g" -e "s#/sys/class/block#$PAD_ROOT/sys#g" -e "s#/proc/mounts#$PAD_ROOT/mounts#g" -e "s#/proc/self/mountinfo#$PAD_ROOT/mountinfo#g" -e "s#/proc/sys/vm/drop_caches#$PAD_ROOT/drop#g"; }
 # 第 MOUNT_AT 次调用之前，有人要挂载 MOUNT。分区被独占时内核不让挂载；挂载成功后记下当时的内容
 count=$(($(cat "$PAD_ROOT/count" 2>/dev/null || echo 0) + 1)); echo $count > "$PAD_ROOT/count"
+# 从第 LOST_AT 次调用起连接断开：writer 的输入结束，它的 shell 收到 HUP，与 adbd 的做法相同；以后的调用都失败
+if [ -n "${LOST_AT:-}" ] && [ $count -ge $LOST_AT ]; then
+  if [ -e "$PAD_ROOT/link" ]; then read -r input shell < "$PAD_ROOT/link"; mv "$PAD_ROOT/link" "$PAD_ROOT/cut"; kill -HUP $shell; kill $input; fi 2>/dev/null
+  echo "error: no devices/emulators found" >&2; exit 1
+fi
+# 第 OTHER_AT 次调用之前，别人从头到尾运行了一次，写 OTHER
+if [ "${OTHER_AT:-}" = $count ]; then
+  (unset OTHER_AT; cd / && bash "$FAKE_SCRIPT" $OTHER) > "$PAD_ROOT/other" 2>&1 < /dev/null && echo done > "$PAD_ROOT/other.done"
+fi
 if [ "${MOUNT_AT:-}" = $count ]; then
   device=$PAD_ROOT/dev/block/$MOUNT
   if flock -n "$device" true; then
@@ -50,13 +59,27 @@ case $1 in
   devices) printf 'List of devices attached\nfake\trecovery\n' ;;
   push)
     # 传 writer 的时候分区表变了：那时已经核对过，还没有占住
-    [ "$3" != /tmp/writer ] || [ -z "${RENAMED:-}" ] || echo PARTNAME=userdata > "$PAD_ROOT/sys/$RENAMED/uevent"
+    [ "${3##*/}" != writer ] || [ -z "${RENAMED:-}" ] || echo PARTNAME=userdata > "$PAD_ROOT/sys/$RENAMED/uevent"
     if [[ $3 = *.sh ]]; then local_paths < "$2" > "$PAD_ROOT$3"; else cp "$2" "$PAD_ROOT$3"; fi
+    # 这时系统盘也已经检查过；它的第 CHANGED 块变了
+    [ "${3##*/}" != writer ] || [ -z "${CHANGED:-}" ] || printf x | dd of="$SYSTEM" bs=4096 seek="$CHANGED" conv=notrunc status=none
     [ "${BAD_PUSH:-}" != "${3##*/}" ] || truncate -s -1 "$PAD_ROOT$3" ;;
   shell)
     shift
     if [ $# -gt 0 ]; then echo "$*" | local_paths > "$PAD_ROOT/script$$"; else local_paths > "$PAD_ROOT/script$$"; exec < /dev/null; fi
-    PATH=$PAD_ROOT/bin:$PATH sh "$PAD_ROOT/script$$" 2>&1 | sed -u "s#$PAD_ROOT##g" ;;
+    export PATH=$PAD_ROOT/bin:$PATH
+    case $* in
+      # 平板上已经有同名的目录，里面是别人的文件
+      *mkdir*) [ -z "${TAKEN:-}" ] || { taken=$PAD_ROOT/tmp/$(grep -o 'write-[^ ]*' <<< "$*" | head -1); mkdir "$taken"; echo mine > "$taken/file"; } ;;
+      # 这条连接一直开着，经过一个 cat，这样才能从中间断开
+      *./writer*)
+        exec 3<&0
+        sh "$PAD_ROOT/script$$" < <(echo $BASHPID > "$PAD_ROOT/input$$"; exec cat <&3) > >(exec sed -u "s#$PAD_ROOT##g") 2>&1 &
+        until [ -s "$PAD_ROOT/input$$" ]; do sleep 0.01; done
+        echo "$(cat "$PAD_ROOT/input$$") $!" > "$PAD_ROOT/link"
+        wait $!; status=$?; rm -f "$PAD_ROOT/link"; exit $status ;;
+    esac
+    sh "$PAD_ROOT/script$$" 2>&1 | sed -u "s#$PAD_ROOT##g" ;;
   *) exit 9 ;;
 esac
 W
@@ -83,7 +106,7 @@ W
   chmod +x "$PAD_ROOT/bin/stat"
   rm -rf "$work/old"; cp -r "$PAD_ROOT/dev" "$work/old"
 }
-run() { status=0; (cd / && bash "$work/repo/src/partition/write-system.sh" "$@") > "$work/out" 2>&1 < /dev/null || status=$?; }
+run() { status=0; export FAKE_SCRIPT=$work/repo/src/partition/write-system.sh; (cd / && bash "$FAKE_SCRIPT" "$@") > "$work/out" 2>&1 < /dev/null || status=$?; }
 expect() { # 说明，然后是要成立的命令
   local what=$1; shift
   if "$@"; then echo ok >> "$base/results"; return; fi
@@ -100,6 +123,7 @@ group() {
     work=$base/group$started PAD_ROOT=$base/group$started/pad
     mkdir "$work"; cp -r "$base/repo" "$work/"; cp --sparse=always "$SYSTEM" "$work/disk.img"
     SYSTEM=$work/disk.img
+    rm -rf "$work/repo/t870/partition"; mkdir "$work/repo/t870/partition"
     "$@"
     echo "$1" >> "$base/finished"
     rm -rf "$work"
@@ -274,6 +298,78 @@ expect "writer 传输出错" bad
 expect "writer 传输出错时不写入" same 36 37 38 39
 }
 
+# 本机和平板的临时目录里都有别人的文件，名称和写入时用的一样。之后应当还是这些，一个不多，一个不少
+others() {
+  local name
+  for name in writer verify first.bin head.bin chunk.bin data.bin runs system.txt zero zeros; do
+    echo "other $name" | tee "$PAD_ROOT/tmp/$name" > "$work/repo/t870/partition/$name"
+  done
+  kept=$(listing)
+}
+listing() { (cd "$work" && find pad/tmp repo/t870/partition | sort && find pad/tmp repo/t870/partition -type f | sort | xargs sha256sum); }
+tidy() { [ "$(listing)" = "$kept" ]; }
+directories() {
+fresh; others; run --reset-data
+expect "有别人的临时文件时成功" ok
+expect "有别人的临时文件时，写入的是自己的" written 36 37 38 39
+expect "成功后只删除自己的临时文件" tidy
+fresh; others; run --reset-data --check
+expect "只检查时不留下文件" tidy
+for fault in BAD_PUSH=writer BAD_PUSH=chunk.bin BAD_PUSH=runs WRITE_FAILS=2 WRITE_LOST=0 DISCARD_WRONG=dies; do
+  fresh; others; export "$fault"; run ipados-os ipados-data; unset "${fault%=*}"
+  expect "$fault：失败" bad
+  expect "$fault：失败后只删除自己的临时文件" tidy
+done
+fresh; others; TAKEN=1 run --reset-data
+expect "平板上已经有同名的目录：停下" bad
+expect "平板上已经有同名的目录：没有写入" same 36 37 38 39
+expect "平板上已经有同名的目录：说明原因" says "File exists，没有写入"
+expect "平板上已经有同名的目录：不动里面的文件" grep -q mine "$PAD_ROOT"/tmp/write-*/file
+rm -rf "$PAD_ROOT"/tmp/write-*
+expect "平板上已经有同名的目录：没有别的改动" tidy
+cp "$SYSTEM" "$work/keep"
+fresh; CHANGED=256 run ipados-os   # 第 0 块，分区的摘要不包括它
+expect "检查之后系统盘的第 0 块变了" bad
+expect "检查之后系统盘的第 0 块变了，不写入" same 36
+cp "$work/keep" "$SYSTEM"
+}
+
+# 在每一次连接平板之前，另一次运行从头到尾写完另一个分区：两边都要成功，内容都要对
+together() { # 第几次
+  local what="第 $1 次连接前另一次运行写完"
+  fresh; OTHER_AT=$1 OTHER=ipados-systemos run ipados-os
+  expect "$what：自己成功" ok
+  expect "$what：另一次也成功" [ -e "$PAD_ROOT/other.done" ]
+  expect "$what：两个分区都完整" written 36 37
+  expect "$what：没有留下临时文件" [ -z "$(ls -A "$PAD_ROOT/tmp" "$work/repo/t870/partition" | grep write-)" ]
+}
+# 从每一次连接起断开，以后都连不上
+lost() { # 第几次
+  local what="第 $1 次连接起断开" n
+  fresh; others; LOST_AT=$1 run ipados-os ipados-data
+  if ok; then expect "$what：已经写完" written 36 39
+  else
+    for n in 36 39; do
+      if unfinished $n; then expect "$what：说明没有写完" says "没有写完：$(awk -F= '{ print $2 }' "$PAD_ROOT/sys/sda$n/uevent")"
+      else expect "$what：分区 $n 没有动过，或者已经写完" eval "same $n || written $n"; fi
+    done
+  fi
+  # writer 还在运行时断开，它的目录由平板自己删除，可能比脚本结束稍晚。别的时候只能说明
+  for ((n = 0; n < 40; n++)); do tidy && break; [ -e "$PAD_ROOT/cut" ] || break; sleep 0.05; done
+  if tidy; then expect "$what：没有留下临时文件" true
+  else
+    expect "$what：说明平板上留下了什么" says "平板没有回答，它的内存盘里可能还有 /tmp/write-"
+    expect "$what：这时 writer 没有在运行" [ ! -e "$PAD_ROOT/cut" ]
+    rm -rf "$PAD_ROOT"/tmp/write-*
+    expect "$what：没有留下别的文件" tidy
+  fi
+}
+every() { # 对每一次连接都运行一次 $1，后面是写入的参数
+  local scene=$1 last n; shift
+  fresh; run "$@"; last=$(cat "$PAD_ROOT/count")
+  for ((n = 1; n <= last; n++)); do group $scene $n; done
+}
+
 programs() {
 # writer.c 本身。正式的版本不接受普通文件；测试版里每一种不对的命令都在写入之前拒绝
 clang -nostdlib -static -ffreestanding -fuse-ld=lld -O2 -Wall -Wextra -Werror "$src/partition/writer.c" -o "$work/writer"
@@ -302,10 +398,12 @@ expect "writer：依次回答" cmp -s "$work/out" <(printf 'ready\ndone\n')
 fresh; run --check   # 先编译好两个程序
 rm -f "$base/built/writer"; run --reset-data --check
 expect "只检查时成功" ok
-for name in choices targets sources faults programs; do group "$name"; done
+for name in choices targets sources faults directories programs; do group "$name"; done
 races sda36 ipados-os ipados-hashes
 races sda38 ipados-os ipados-hashes
 races sda39 ipados-data
+every together ipados-os
+every lost ipados-os ipados-data
 wait || true
 for name in "ipados-os ipados-hashes.sda36" "ipados-os ipados-hashes.sda38" ipados-data.sda39; do
   expect "$name：有过占住之前就挂载的时候，也有过独占着不能挂载的时候" [ "$(sort -u "$base/race.$name" | paste -sd' ')" = "busy untouched" ]

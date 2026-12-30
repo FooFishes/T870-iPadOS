@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """检查系统盘镜像、打包数据卷，由 write-system.sh 在 WSL 里调用。只读系统盘，不接触平板。
 
-  image.py check <系统盘> <分区名…>    核对分区表和这些分区的内容，每个分区输出一行：名称 起始块 块数 平板上至少的块数 摘要
+  image.py check <系统盘> <分区名…>    核对分区表和这些分区的内容，每个分区输出一行：名称 起始块 块数 平板上至少的块数 摘要 第 0 块的摘要
   image.py pack <系统盘> <输出目录>    ipados-data 里不为零的块合成 data.bin，位置写在 runs，第 0 块单独放在 head.bin
 
-摘要是把第 0 块当作全 0 算的，因为 write-system.sh 核对完其余部分才写第 0 块。ipados-data 不算摘要，输出 -。
+摘要是把第 0 块当作全 0 算的，因为 write-system.sh 核对完其余部分才写第 0 块；第 0 块另有自己的摘要。ipados-data 不算摘要，都输出 -。
 ipados-hashes 的块数只算校验数据，后面的块在平板上存放重启记录和启动菜单的默认项，不能覆盖。
 任何一处读不满、读错或者内容对不上都返回非 0，这时平板上还什么都没有改。
 """
@@ -94,15 +94,18 @@ def leaves_of(disk):
 
 
 def digest(disk, label, blocks, leaves):
-    whole = hashlib.sha256()
+    """分区的摘要（第 0 块当作全 0）和第 0 块自己的摘要。"""
+    whole, head = hashlib.sha256(), ''
     for at, data in disk.steps(label, 0, blocks):
         if leaves is not None:
             view = memoryview(data)
             listed = b''.join(sha(view[i:i + BLOCK]) for i in range(0, len(data), BLOCK))
             if listed != leaves[at * 32:at * 32 + len(listed)]:
                 sys.exit(f'{label} 第 {at} 块起的 {len(data) // BLOCK} 块里，有的内容与 ipados-hashes 不符')
-        whole.update(data if at else bytes(BLOCK) + data[BLOCK:])
-    return whole.hexdigest()
+        if not at:
+            head, data = sha(data[:BLOCK]).hex(), bytes(BLOCK) + data[BLOCK:]
+        whole.update(data)
+    return whole.hexdigest(), head
 
 
 def check(path, labels):
@@ -116,7 +119,7 @@ def check(path, labels):
             blocks, room = used, used + plan.TAIL
         else:
             disk.container(label)
-        lines.append((label, first, blocks, room, '-' if label == 'ipados-data' else digest(disk, label, blocks, leaves.get(label))))
+        lines.append((label, first, blocks, room, *(('-', '-') if label == 'ipados-data' else digest(disk, label, blocks, leaves.get(label)))))
     for line in lines:
         print(*line)
 
