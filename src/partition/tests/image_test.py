@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """image.py 的测试，由 run.sh 运行。系统盘用 make-disk.py 现做，只有几十 MB。"""
 import errno
+import hashlib
 import importlib.util
 import io
 import os
@@ -85,6 +86,11 @@ class Image(unittest.TestCase):
         self.assertEqual([line[0] for line in lines], ['ipados-os', 'ipados-systemos', 'ipados-hashes', 'ipados-data'])
         # ipados-hashes 只写 8 块校验数据，平板上还要有 65 块放别的
         self.assertEqual([line[2:4] for line in lines], [['300', '300'], ['280', '280'], ['8', '73'], ['6000', '6000']])
+        # 分区的摘要不包括第 0 块，它的摘要另外列出
+        for label, _, blocks, _, whole, head in lines[:3]:
+            content = self.disk.read_bytes()[self.at(label):][:int(blocks) * BLOCK]
+            self.assertEqual((whole, head), (hashlib.sha256(bytes(BLOCK) + content[BLOCK:]).hexdigest(), hashlib.sha256(content[:BLOCK]).hexdigest()))
+        self.assertEqual(lines[3][4:], ['-', '-'])
         self.assertEqual(self.pack(), (self.data, [(1, 2), (1000, 2), (2047, 3), (4000, 1), (5999, 1)]))
 
     def test_written_zeros(self):

@@ -61,3 +61,5 @@ bool storage_save(enum choice choice);
 bool storage_stopped(void);
 // 发出的请求没有确认做完，控制器也没有确认停下。它可能还会写选择程序用过的内存，应当先复位整个芯片
 bool storage_unconfirmed(void);
+// 重启没有生效、又要把内存交给安卓时用：再停用一次，还不停就复位控制器。返回 false 表示仍然没有确认停下
+bool storage_force_stop(void);

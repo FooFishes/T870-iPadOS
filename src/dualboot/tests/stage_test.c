@@ -40,6 +40,9 @@ static struct {
   enum choice stored, saved;
   bool stop_on_load, stop_on_save, stopped;
   bool busy;                // 停掉以后没有确认
+  bool yields;              // 再停一次或复位以后确认停下
+  int forced;               // 这样做了几次
+  bool blocked;             // 显示过安卓不能启动
   bool offered, android;    // 菜单里列出过 iPadOS、安卓
   bool marks;               // “下次进 recovery”的标记写得成
   int resets_after, reset;  // 第几次请求重启才有效，0 表示一直无效；已经请求了几次
@@ -98,9 +101,16 @@ bool keys_read(uint8_t *pressed) {
   return true;
 }
 void screen_clear(void) { }
-void screen_line(unsigned row, const char *text, bool selected) { (void)selected; h.offered |= row == 2 && !strcmp(text, "iPadOS"); h.android |= row >= 2 && row <= 4 && !strcmp(text, "Android"); }
+void screen_line(unsigned row, const char *text, bool selected) {
+  (void)selected;
+  CHECK(strlen(text) <= 30);
+  h.offered |= row == 2 && !strcmp(text, "iPadOS");
+  h.android |= row >= 2 && row <= 4 && !strcmp(text, "Android");
+  h.blocked |= row == 0 && !strcmp(text, "Still busy: Android blocked");
+}
 bool storage_stopped(void) { return h.stopped; }
 bool storage_unconfirmed(void) { return h.stopped && h.busy; }
+bool storage_force_stop(void) { h.forced++; h.busy &= !h.yields; return !h.busy; }
 enum choice storage_load(void) { if (h.stop_on_load) { h.stopped = true; return CHOICE_NONE; } return h.stored; }
 bool storage_save(enum choice choice) { if (h.stop_on_save) { h.stopped = true; return false; } h.saved = choice; return true; }
 void MarkResetToRecovery(void) { gResetMark.SpareWritten = gResetMark.HardReset = h.marks; }
@@ -214,10 +224,13 @@ int main(void) {
     CHECK(strstr(log_text, "Recovery (TWRP) by timeout") && !strstr(log_text, "Android by timeout"));
     BUSY(0);
     const uint32_t began = now;
-    CHECK(!run() && h.reset == 50 && *word(KERNEL) == PATCHED && now - began < 50 * (5000 + 2000 + 100));   // 一直重试，每次约 7 秒
-    BUSY(0);                                         // 重启过、没有生效，这时有人按键选了安卓
+    CHECK(!run() && h.reset == 50 && *word(KERNEL) == PATCHED && now - began < 50 * (5000 + 2000 + 100) && !h.forced);   // 一直重试，每次约 7 秒
+    BUSY(0);                                         // 重启过、没有生效，这时有人按键选了安卓：控制器停下了才启动
+    h.presses = 2; h.release = BUTTON_UP; h.yields = true;
+    CHECK(android(run()) && h.reset == 2 && h.forced == 1 && strstr(log_text, "Android by key") && !h.blocked);
+    BUSY(0);                                         // 控制器还是不停：选了安卓也不启动，说明原因，然后接着重试
     h.presses = 2; h.release = BUTTON_UP;
-    CHECK(android(run()) && h.reset == 2 && strstr(log_text, "Android by key"));
+    CHECK(!run() && h.reset == 50 && h.forced == 1 && *word(KERNEL) == PATCHED && untouched() && strstr(log_text, "Android by key") && h.blocked);
     BUSY(0);                                         // 按的是电源键，高亮的是 Recovery：再重启一次
     h.presses = 1; h.release = 0;
     CHECK(!run() && h.reset == 50 && strstr(log_text, "Recovery (TWRP) by key"));
@@ -232,7 +245,7 @@ int main(void) {
   h.stored = CHOICE_IPADOS; h.stop_on_save = h.busy = true; h.resets_after = 1;
   press(5, BUTTON_DOWN); press(15, BUTTON_DOWN); press(25, BUTTON_POWER);     // Recovery：标记写不成，不重启
   press(45, BUTTON_UP); press(55, BUTTON_DOWN); press(65, BUTTON_POWER);       // 然后是安卓
-  CHECK(!run() && h.reset == 1 && strstr(log_text, "Android by key") && *word(KERNEL) == PATCHED);
+  CHECK(!run() && h.reset == 1 && strstr(log_text, "Android by key") && *word(KERNEL) == PATCHED && !h.forced);
   scene = "没有确认停下时出现异常";
   start(CHOICE_IPADOS, 1, SIZE);
   h.stopped = h.busy = true; h.resets_after = 2;
