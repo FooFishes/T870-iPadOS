@@ -84,10 +84,14 @@ unsigned gpu_core_halt_bus(const struct gpu_io *io, void (*delay)(void *cookie, 
   return silent;
 }
 
-unsigned gpu_core_reset(const struct gpu_io *io, void (*delay)(void *cookie, unsigned us)) {
+unsigned gpu_core_stop(const struct gpu_io *io, void (*delay)(void *cookie, unsigned us)) {
   io->write(io->cookie, GPU_RBBM_INT_0_MASK, 0);
   io->write(io->cookie, GPU_CP_SQE_CNTL, 3);
-  unsigned silent = gpu_core_halt_bus(io, delay);
+  return gpu_core_halt_bus(io, delay);
+}
+
+unsigned gpu_core_reset(const struct gpu_io *io, void (*delay)(void *cookie, unsigned us)) {
+  unsigned silent = gpu_core_stop(io, delay);
   io->write(io->cookie, GPU_GBIF_HALT, 0);
   /* 读一次保证写入已经到达；复位至少保持 100 微秒 */
   io->write(io->cookie, GPU_RBBM_SW_RESET_CMD, 1);
@@ -96,7 +100,8 @@ unsigned gpu_core_reset(const struct gpu_io *io, void (*delay)(void *cookie, uns
   io->write(io->cookie, GPU_RBBM_SW_RESET_CMD, 0);
   (void)io->read(io->cookie, GPU_RBBM_SW_RESET_CMD);
   delay(io->cookie, 1);
-  return silent;
+  /* 停住的单元会挡住总线的回应，复位之后它们已经清空，再问一次。还是没有回应就让它停在这里 */
+  return silent ? gpu_core_stop(io, delay) : 0;
 }
 
 static unsigned log2_of(uint32_t value) {

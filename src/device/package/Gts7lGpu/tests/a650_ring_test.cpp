@@ -25,6 +25,7 @@ constexpr uint32_t ringWords = 0x8000 / 4;
 static uint32_t cpuRing[ringWords], ringMemory[ringWords], page[4096 / 4], registers[0x10000];
 static uint64_t now, table;
 static unsigned dropWrites, dropped, busy;
+static bool silentBus;   // 总线不回应停止的请求
 
 struct Buffer { uint64_t iova; uint32_t dwords; uint64_t table; uint32_t fence; bool fresh; };
 static std::deque<Buffer> expected;   // 已经提交、应当按顺序执行的缓冲区
@@ -84,7 +85,7 @@ void IODelay(unsigned us) { now += us; if (busy) busy--; registers[GPU_RBBM_STAT
 static int writeRegister(void *, uint32_t reg, uint32_t value) {
   if (reg == GPU_CP_RB_WPTR && dropWrites) { dropWrites--; dropped = 1; return 0; }
   registers[reg] = value;
-  if (reg == GPU_RBBM_GBIF_HALT || reg == GPU_GBIF_HALT) registers[reg + 1] = value;
+  if (reg == GPU_RBBM_GBIF_HALT || reg == GPU_GBIF_HALT) registers[reg + 1] = silentBus ? 0 : value;
   return 0;
 }
 static int readRegister(void *, uint32_t reg, uint32_t *value) { *value = registers[reg]; return 0; }
@@ -193,6 +194,11 @@ int main() {
   uint32_t state[NativeAdrenoRingStallWords], ack[2];
   check(!ring.stallState(state) && state[9] == ring.writePointer() && !state[21], "挂起记录");
   check(!ring.busHalt(true, 100) && !ring.drainBus(ack) && ack[0] && ack[1] && !registers[GPU_GBIF_HALT], "停总线");
+  // 没有回应时不能说成功，但要放开总线，环也还能用
+  silentBus = true;
+  check(ring.drainBus(ack) == kIOReturnTimeout && !ack[0] && !ack[1] && !registers[GPU_GBIF_HALT] && !ring.poisoned(), "总线没有回应");
+  check(ring.busHalt(true, 100) == kIOReturnTimeout, "停总线超时");
+  silentBus = false;
   registers[GPU_CP_RB_RPTR] = 0; lastFence = 0;
   check(!ring.restart(777) && !ring.outstanding() && !ring.fenceValue(&observed) && observed == 777, "重新开始");
   expected.clear();

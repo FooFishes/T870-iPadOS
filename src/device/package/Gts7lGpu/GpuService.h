@@ -14,10 +14,14 @@ bool gpu_service_prepare(const GpuServiceWindows &windows, unsigned firmwareSlot
 bool gpu_service_start_core();
 // 离开安全模式（a650_zap 已经启动），并确认 GPU 能写内存、完成标志正常
 bool gpu_service_leave_secure_mode();
-// 接上图形核心的中断并用一次空提交验证。要在发布之前做：发布之后提交编号归公共组件管理
+// 接上图形核心的中断并用一次空提交验证。要在发布之前做：发布之后提交编号归公共组件管理。
+// 收不到中断时公共组件会定时查看，仍然返回 true；提交的命令做不完，复位后也做不完，才返回 false
 bool gpu_service_start_interrupts();
-// 实测 GPU 的数据访问是否与 CPU 缓存保持一致，两个方向都通过才打开公共组件的一致内存。要在发布之前做
-void gpu_service_test_coherence();
+// 实测 GPU 的数据访问是否与 CPU 缓存保持一致，两个方向都通过才打开公共组件的一致内存。要在发布之前做。
+// 返回 GPU 是否还在正常工作，与是否一致无关
+bool gpu_service_test_coherence();
+// 不再使用图形核心：停下命令处理器和总线，之前用过的内存都保留。画面改由 CPU 复制
+void gpu_service_give_up();
 // 定时调用，打印中断里记下的错误
 void gpu_service_tick();
 // 停下图形核心的总线，返回没有回应的步骤

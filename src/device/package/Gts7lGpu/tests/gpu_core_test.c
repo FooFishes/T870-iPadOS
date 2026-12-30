@@ -30,7 +30,7 @@ static void write_register(void *c, uint32_t reg, uint32_t value) {
 static const struct gpu_io io = {0, read_register, write_register};
 
 /* 复位流程用的模拟总线：收到停止请求后过一段时间才回应 */
-static uint32_t log_reg[16], log_value[16], bus[2], answer_after, clock_us, asked_at[2], reset_from, reset_for;
+static uint32_t log_reg[16], log_value[16], bus[2], answer_after, answer_later, clock_us, asked_at[2], reset_from, reset_for;
 static unsigned logged;
 static uint32_t bus_read(void *c, uint32_t reg) {
   (void)c;
@@ -42,22 +42,25 @@ static void bus_write(void *c, uint32_t reg, uint32_t value) {
   (void)c;
   if (logged < 16) { log_reg[logged] = reg; log_value[logged++] = value; }
   if (reg == GPU_RBBM_GBIF_HALT || reg == GPU_GBIF_HALT) { bus[reg == GPU_GBIF_HALT] = value; asked_at[reg == GPU_GBIF_HALT] = clock_us; }
-  if (reg == GPU_RBBM_SW_RESET_CMD) { if (value) reset_from = clock_us; else reset_for = clock_us - reset_from; }
+  if (reg == GPU_RBBM_SW_RESET_CMD) { if (value) reset_from = clock_us; else { reset_for = clock_us - reset_from; answer_after = answer_later; } }
 }
 static void bus_delay(void *c, unsigned us) { (void)c; clock_us += us; }
 static void test_reset(void) {
   static const struct gpu_io bus_io = {0, bus_read, bus_write};
-  static const uint32_t expected[8][2] = {{GPU_RBBM_INT_0_MASK, 0}, {GPU_CP_SQE_CNTL, 3}, {GPU_RBBM_GBIF_HALT, 1}, {GPU_GBIF_HALT, 1}, {GPU_GBIF_HALT, 2},
-    {GPU_GBIF_HALT, 0}, {GPU_RBBM_SW_RESET_CMD, 1}, {GPU_RBBM_SW_RESET_CMD, 0}};
-  for (unsigned round = 0; round < 40; round++) {
-    /* 前 20 轮总线会回应，后 20 轮不回应：要能放弃，并且仍然完成复位 */
-    int silent = round >= 20;
-    logged = 0; reset_for = 0; clock_us = 0; answer_after = silent ? 1u << 30 : round * 7;
+  /* 后五步只在复位之前总线没有回应时才有：再停一次，确认旧的访问已经结束 */
+  static const uint32_t expected[13][2] = {{GPU_RBBM_INT_0_MASK, 0}, {GPU_CP_SQE_CNTL, 3}, {GPU_RBBM_GBIF_HALT, 1}, {GPU_GBIF_HALT, 1}, {GPU_GBIF_HALT, 2},
+    {GPU_GBIF_HALT, 0}, {GPU_RBBM_SW_RESET_CMD, 1}, {GPU_RBBM_SW_RESET_CMD, 0},
+    {GPU_RBBM_INT_0_MASK, 0}, {GPU_CP_SQE_CNTL, 3}, {GPU_RBBM_GBIF_HALT, 1}, {GPU_GBIF_HALT, 1}, {GPU_GBIF_HALT, 2}};
+  for (unsigned round = 0; round < 60; round++) {
+    /* 前 20 轮总线会回应，中间 20 轮复位以后才回应，最后 20 轮始终不回应：要能放弃，而且不能说成功 */
+    int silent = round >= 20, never = round >= 40;
+    unsigned steps = silent ? 13 : 8;
+    logged = 0; reset_for = 0; clock_us = 0; answer_after = silent ? 1u << 30 : round * 7; answer_later = never ? 1u << 30 : round % 20 * 7;
     unsigned result = gpu_core_reset(&bus_io, bus_delay);
-    check(result == (silent ? 7u : 0u), "总线的回应");
-    check(logged == 8, "复位的步骤数");
-    for (unsigned i = 0; i < 8 && i < logged; i++) check(log_reg[i] == expected[i][0] && log_value[i] == expected[i][1], "复位的步骤");
-    check(reset_for >= 100 && clock_us <= 3200, "复位的时间");
+    check(result == (never ? 7u : 0u), "总线的回应");
+    check(logged == steps, "复位的步骤数");
+    for (unsigned i = 0; i < steps && i < logged; i++) check(log_reg[i] == expected[i][0] && log_value[i] == expected[i][1], "复位的步骤");
+    check(reset_for >= 100 && clock_us <= (never ? 6300 : silent ? 3700 : 3200), "复位的时间");
   }
 }
 

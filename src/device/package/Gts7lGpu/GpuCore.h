@@ -62,7 +62,10 @@ struct gpu_ring {
 /* 让总线停止接受新的请求，并等已经发出的完成，顺序同 Linux 的 a6xx_bus_clear_pending_transactions。
    返回没有回应的步骤（位 0 到 2），0 表示都停下了。之后由 gpu_core_setup 或 gpu_core_reset 恢复 */
 unsigned gpu_core_halt_bus(const struct gpu_io *io, void (*delay)(void *cookie, unsigned us));
-/* 停下命令处理器和总线，再复位图形核心。之后要从 gpu_core_setup 重新开始。返回值同上 */
+/* 不再执行命令、不再产生中断，并停下总线。返回值同上。用于放弃使用图形核心 */
+unsigned gpu_core_stop(const struct gpu_io *io, void (*delay)(void *cookie, unsigned us));
+/* 停下命令处理器和总线，再复位图形核心。返回 0 表示总线确认过没有在途的访问，之后从 gpu_core_setup 重新开始。
+   返回其他值表示复位以后总线仍然没有回应：不能证明旧的访问已经结束，图形核心保持停止，它用过的内存都不能再动 */
 unsigned gpu_core_reset(const struct gpu_io *io, void (*delay)(void *cookie, unsigned us));
 /* 写入微码、环形缓冲区的地址并启动命令处理器 */
 void gpu_core_start(const struct gpu_io *io, const struct gpu_ring *ring, uint64_t microcode);

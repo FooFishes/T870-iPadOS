@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "GpuService.h"
+#include "GpuCoherence.h"
 #include "GpuCore.h"
 #include "GpuStreams.h"
 #include "NativeAdrenoABI.h"
@@ -58,6 +59,7 @@ NativeAdrenoSubmit submissions;
 NativeAdrenoTimer timer;
 unsigned outputBits;
 bool prepared;
+uint32_t lastFence;   // 发布之前最后一次提交的编号
 
 // ---- 回调 ----
 
@@ -165,16 +167,45 @@ volatile bool interruptsOn;
 IOReturn restart(void *, NativeAdrenoRing *target, uint32_t completed) {
   uint64_t begin = microseconds(nullptr);
   gpu_service_log("before the restart");
-  unsigned silent = gpu_core_reset(&coreIo, delay);
+  // 总线没有确认停下时，之前的命令可能还在写内存：不能清空命令环，也不能让公共组件释放任何内存。返回错误后它会永久保留全部内存
+  if (unsigned silent = gpu_core_reset(&coreIo, delay)) {
+    LOG("restart: FAILED, the bus did not stop (%x), the GPU stays off", silent);
+    return kIOReturnTimeout;
+  }
   setUpCore();
   IOReturn status = target->restart(completed);
-  if (status) { LOG("restart: ring error %x", status); return status; }
+  if (status) { gpu_core_stop(&coreIo, delay); LOG("restart: ring error %x", status); return status; }
   gpu_ring hardware = {words(Ring), GpuRingIova, GpuRingBytes, 0, 0, GpuMemptrsIova};
   gpu_core_start(&coreIo, &hardware, GpuSqeIova);
-  bool ok = initializeProcessor() && leaveSecureMode();
+  if (!initializeProcessor() || !leaveSecureMode()) {
+    unsigned silent = gpu_core_stop(&coreIo, delay);
+    LOG("restart: FAILED, the processor does not start, bus %x, the GPU stays off", silent);
+    return kIOReturnIOError;
+  }
   if (interruptsOn) at.gpu->write(4 * GPU_RBBM_INT_0_MASK, errorBits | fenceBit);
-  LOG("restart: %s, bus %x, %llu us", ok ? "done" : "FAILED", silent, microseconds(nullptr) - begin);
-  return ok ? kIOReturnSuccess : kIOReturnIOError;
+  LOG("restart: done, %llu us", microseconds(nullptr) - begin);
+  return kIOReturnSuccess;
+}
+
+// 提交并等它完成。只在发布之前用
+bool execute(const uint32_t *commands, uint32_t count, uint32_t *seen) {
+  uint32_t fence = 0;
+  if (ring.submit(commands, count, &fence)) return false;
+  lastFence = fence;
+  return ring.wait(fence, &ringClock, 100000, seen) == NativeAdrenoRingFenceComplete;
+}
+bool nothing(uint32_t *seen) {
+  const uint32_t zero = 0;
+  uint32_t space[16];
+  gpu_ring commands = {space, 0, sizeof space, 0, 0, 0};
+  return gpu_ring_packet(&commands, 0, GPU_OP_NOP, &zero, 1) && execute(space, commands.next, seen);
+}
+// 发布之前有命令没有做完：复位，再确认能继续工作
+bool recover(const char *what) {
+  uint32_t seen = 0;
+  const bool ok = !restart(nullptr, &ring, lastFence) && nothing(&seen);
+  LOG("%s did not finish, after the restart: %s, fence %u of %u", what, ok ? "working" : "NOT working", seen, lastFence);
+  return ok;
 }
 
 // 图形核心的实际频率：CP 的 0 号计数器数的是核心时钟
@@ -190,6 +221,11 @@ unsigned coreKilohertz() {
 unsigned gpu_service_halt() { return gpu_core_halt_bus(&coreIo, delay); }
 
 void gpu_service_log(const char *when) {
+void gpu_service_give_up() {
+  interruptsOn = false;
+  LOG("the GPU is not used, bus %x", gpu_core_stop(&coreIo, delay));
+}
+
   LOG("%s: read %x write %x, status %08x %08x, interrupts %08x, cp fault %08x interrupts %08x protect %08x status1 %08x, ib %08x%08x %x", when,
       readRegister(GPU_CP_RB_RPTR), readRegister(GPU_CP_RB_WPTR), readRegister(GPU_RBBM_STATUS), readRegister(GPU_RBBM_STATUS3),
       readRegister(GPU_RBBM_INT_0_STATUS), readRegister(GPU_CP_HW_FAULT), readRegister(GPU_CP_INTERRUPT_STATUS), readRegister(GPU_CP_PROTECT_STATUS),
@@ -250,22 +286,20 @@ bool gpu_service_start_interrupts() {
   uint64_t core = 0;
   at.gpu->write(4 * GPU_RBBM_INT_CLEAR_CMD, 0xffffffff);
   IOReturn status = armcpu_spi_attach(gpuInterrupt, false, interrupted, nullptr, &line, &core);
-  if (status) { LOG("interrupt %u: error %x", gpuInterrupt, status); return false; }
-  at.gpu->write(4 * GPU_RBBM_INT_0_MASK, errorBits | fenceBit);
-  interruptsOn = true;
+  if (!status) {
+    interruptsOn = true;
+    at.gpu->write(4 * GPU_RBBM_INT_0_MASK, errorBits | fenceBit);
+  }
   barrier();
   // 提交一次空的完成标志，确认中断能到
-  uint32_t fence = 0, seen = 0;
+  uint32_t seen = 0;
   uint64_t before = native_adreno_fence_wake[1];
-  const uint32_t nothing = 0;
-  uint32_t space[16];
-  gpu_ring commands = {space, 0, sizeof space, 0, 0, 0};
-  if (!gpu_ring_packet(&commands, 0, GPU_OP_NOP, &nothing, 1)) return false;
-  status = ring.submit(space, commands.next, &fence);
-  if (!status) ring.wait(fence, &ringClock, 100000, &seen);
+  const bool finished = nothing(&seen);
   IOSleep(2);
-  LOG("interrupt %u: line %x core %llx, fence %u of %u error %x, arrived %llu", gpuInterrupt, line, core, seen, fence, status, native_adreno_fence_wake[1] - before);
-  return native_adreno_fence_wake[1] != before;
+  const uint64_t arrived = native_adreno_fence_wake[1] - before;
+  LOG("interrupt %u: line %x core %llx, fence %u of %u error %x, arrived %llu", gpuInterrupt, line, core, seen, lastFence, status, arrived);
+  if (finished && !arrived) LOG("interrupts do not arrive, finished work is found by polling");
+  return finished || recover("interrupt test");
 }
 
 bool gpu_service_prepare(const GpuServiceWindows &windows, unsigned firmwareSlot, const uint8_t *microcode, size_t bytes) {
@@ -333,23 +367,25 @@ bool gpu_service_leave_secure_mode() {
 // 一致性自检。设备树没有给 GPU 的 SMMU 写 dma-coherent，那说的是页表的读取；数据访问是否一致由页表里的属性决定，
 // Linux 的 a650 条目把它列为支持（ADRENO_QUIRK_HAS_CACHED_COHERENT）。这里在本机上实测，不靠推断。
 // coherent 为假时用不经过缓存的映射做对照：那种映射应当读到旧数据，否则说明测试分辨不出差别
-struct Coherence { unsigned lines, readNew, readOld, writeSeen, written; };
-static bool measureCoherence(bool coherent, Coherence *result) {
+enum class Measured { Yes, NoMemory, Stopped };   // NoMemory：映射不了或者取消不了，GPU 本身没有停
+constexpr unsigned coherenceTries = 3;
+// 每次测量用一块。GPU 没有做完命令时，它可能还会读写这块内存，所以不取消映射也不释放，一直留着
+static NativeAdrenoMemory testMemory[2 * coherenceTries];
+static Measured measureCoherence(bool coherent, NativeAdrenoMemory &memory, gpu_coherence *result) {
   constexpr unsigned Lines = 64, Step = lineBytes / 4, Rounds = 16, Batch = 32, PageWords = 1024;
   NativeAdrenoVm *vm = NativeAdrenoGpuContextVm();
-  NativeAdrenoMemory memory;
   const uint64_t iova = 0x40000000;   // 远离片上缓存占用的低地址和内核的其他内存，测完就取消
   uint64_t handle = 0;
   *result = {};
   IOReturn status = vm ? memory.allocate(2 * 4 * PageWords, outputBits, true, 0x10000) : kIOReturnNotReady;
   if (!status) status = vm->map(&memory, 0, iova, ArmSmmu4KRead | ArmSmmu4KWrite, coherent, coherent ? 3 : 2, &handle);
-  if (status) { LOG("coherence test: memory error %x", status); memory.release(); return false; }
+  if (status) { LOG("coherence test: memory error %x", status); memory.release(); return Measured::NoMemory; }
   volatile uint32_t *from = static_cast<volatile uint32_t *>(memory.mapping()), *to = from + PageWords;
   const uint64_t fromIova = iova, toIova = iova + 4 * PageWords;
   // 让 GPU 对每一行执行一条命令：copy 时从 from 复制到 to，否则直接写入 to
-  auto execute = [&](bool copy, uint32_t value) {
+  auto touchLines = [&](bool copy, uint32_t value) {
     for (unsigned first = 0; first < Lines; first += Batch) {
-      uint32_t space[256], fence = 0, seen = 0;
+      uint32_t space[256], seen = 0;
       gpu_ring commands = {space, 0, sizeof space, 0, 0, 0};
       for (unsigned i = first; i < first + Batch; i++) {
         uint64_t source = fromIova + i * lineBytes, target = toIova + i * lineBytes;
@@ -357,8 +393,7 @@ static bool measureCoherence(bool coherent, Coherence *result) {
         const uint32_t store[3] = {move[1], move[2], value + i};
         if (!(copy ? gpu_ring_packet(&commands, 0, GPU_OP_MEM_TO_MEM, move, 5) : gpu_ring_packet(&commands, 0, GPU_OP_MEM_WRITE, store, 3))) return false;
       }
-      if (!gpu_ring_packet(&commands, 0, GPU_OP_WAIT_MEM_WRITES, nullptr, 0) || ring.submit(space, commands.next, &fence) ||
-          ring.wait(fence, &ringClock, 100000, &seen) != NativeAdrenoRingFenceComplete) return false;
+      if (!gpu_ring_packet(&commands, 0, GPU_OP_WAIT_MEM_WRITES, nullptr, 0) || !execute(space, commands.next, &seen)) return false;
     }
     return true;
   };
@@ -370,7 +405,7 @@ static bool measureCoherence(bool coherent, Coherence *result) {
     dropLines(nullptr, from, 2 * 4 * PageWords);
     for (unsigned i = 0; i < Lines; i++) from[i * Step] = fresh + i;
     barrier();
-    ran = execute(true, 0);
+    ran = touchLines(true, 0);
     dropLines(nullptr, to, 4 * PageWords);
     for (unsigned i = 0; ran && i < Lines; i++) {
       uint32_t value = to[i * Step];
@@ -382,27 +417,34 @@ static bool measureCoherence(bool coherent, Coherence *result) {
     for (unsigned i = 0; i < Lines; i++) to[i * Step] = old + i;
     cleanLines(nullptr, to, 4 * PageWords);
     for (unsigned i = 0; i < Lines; i++) (void)to[i * Step];
-    ran = ran && execute(false, stored);
+    ran = ran && touchLines(false, stored);
     for (unsigned i = 0; ran && i < Lines; i++) result->writeSeen += to[i * Step] == stored + i;
     dropLines(nullptr, to, 4 * PageWords);
     for (unsigned i = 0; ran && i < Lines; i++) result->written += to[i * Step] == stored + i;
   }
-  IOReturn removed = vm->unmap(handle);
+  IOReturn removed = ran ? vm->unmap(handle) : kIOReturnBusy;
   if (!removed) memory.release();
-  LOG("coherence test, %s mapping: %s, %u lines, GPU read %u new %u old, CPU saw %u of %u writes, unmap %x", coherent ? "coherent" : "plain", ran ? "ran" : "FAILED",
-      result->lines, result->readNew, result->readOld, result->writeSeen, result->written, removed);
-  return ran && !removed;
+  LOG("coherence test, %s mapping: %s, %u lines, GPU read %u new %u old, CPU saw %u of %u writes, unmap %x", coherent ? "coherent" : "plain",
+      ran ? "ran" : "FAILED, its memory is kept", result->lines, result->readNew, result->readOld, result->writeSeen, result->written, removed);
+  return !ran ? Measured::Stopped : removed ? Measured::NoMemory : Measured::Yes;
 }
 
-void gpu_service_test_coherence() {
+bool gpu_service_test_coherence() {
   uint32_t wanted = 1;
   PE_parse_boot_argn("gts7l-gpu-coherent", &wanted, sizeof wanted);
-  Coherence plain, cached;
-  if (!wanted || !measureCoherence(false, &plain) || !measureCoherence(true, &cached)) return;
-  bool works = cached.lines && cached.readNew == cached.lines && cached.writeSeen == cached.lines && cached.written == cached.lines;
-  native_adreno_io_coherent = works;
-  LOG("coherent memory %s, the plain mapping %s", works ? "on" : "off",
-      plain.readNew == plain.lines && plain.writeSeen == plain.lines ? "looked the same" : "differed as expected");
+  gpu_coherence_verdict verdict = GPU_UNCLEAR;
+  for (unsigned i = 0; wanted && verdict == GPU_UNCLEAR && i < coherenceTries; i++) {
+    gpu_coherence plain, cached;
+    Measured measured = measureCoherence(false, testMemory[2 * i], &plain);
+    if (measured == Measured::Yes) measured = measureCoherence(true, testMemory[2 * i + 1], &cached);
+    // 没有打开一致内存时，公共组件按原来的办法清理缓存，只是慢一些
+    if (measured == Measured::Stopped) return recover("coherence test");
+    if (measured == Measured::NoMemory) return true;
+    verdict = gpu_coherence_judge(&plain, &cached);
+    if (verdict == GPU_COHERENT) native_adreno_io_coherent = 1;
+    LOG("coherent memory %s, the plain mapping %s", verdict == GPU_COHERENT ? "on" : "off", verdict == GPU_UNCLEAR ? "looked the same" : "differed as expected");
+  }
+  return true;
 }
 
 bool gpu_service_test_restart() {

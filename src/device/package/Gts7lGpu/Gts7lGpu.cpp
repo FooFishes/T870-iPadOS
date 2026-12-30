@@ -438,14 +438,16 @@ void startGraphics(uint32_t id0, uint32_t id1) {
   const GpuServiceWindows view = {&gpu, &windows[A650GpuWinGmu], &smmu(), 0x10000};
   if (!gpu_service_prepare(view, 1, gts7l_gpu_sqe_start, static_cast<size_t>(gts7l_gpu_sqe_end - gts7l_gpu_sqe_start))) return;
   coreRunning = true;
-  if (!gpu_service_start_core() || level < 8) return;
+  // 从这里开始，GPU 哪一步停住了都不登记服务：系统没有 GPU 时仍能由 CPU 显示画面，有一个不工作的 GPU 反而会卡住
+  if (!gpu_service_start_core()) return gpu_service_give_up();
+  if (level < 8) return;
   LOG("step 7: secure mode");
-  if (!startZap() || !gpu_service_leave_secure_mode() || level < 9) return;
+  if (!startZap() || !gpu_service_leave_secure_mode()) return gpu_service_give_up();
+  if (level < 9) return;
   LOG("step 8: service");
   uint32_t hang = 0;
-  if (PE_parse_boot_argn("gts7l-gpu-hang", &hang, sizeof(hang)) && hang && !gpu_service_test_restart()) return;
-  gpu_service_start_interrupts();   // 收不到中断时公共组件会改用定时查看，不影响继续
-  gpu_service_test_coherence();
+  if (PE_parse_boot_argn("gts7l-gpu-hang", &hang, sizeof(hang)) && hang && !gpu_service_test_restart()) return gpu_service_give_up();
+  if (!gpu_service_start_interrupts() || !gpu_service_test_coherence()) return gpu_service_give_up();
   if (!gpu_service_publish() || level < 10) return;
   LOG("step 9: Metal");
   gpu_service_publish_metal();

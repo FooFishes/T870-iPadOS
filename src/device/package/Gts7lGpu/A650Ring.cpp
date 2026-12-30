@@ -379,11 +379,15 @@ IOReturn NativeAdrenoRing::busHalt(bool gx_off, unsigned spins) {
 IOReturn NativeAdrenoRing::drainBus(uint32_t *ack) {
   if (!attached_ || poisoned_ || !ack) return kIOReturnNotReady;
   ack[0] = ack[1] = 0;
+  bool drained = true;
   for (unsigned s = 0; s < 2; s++) {
     if (io_.write32(io_.cookie, GPU_GBIF_HALT, s ? 3 : 1)) return poison();
     for (unsigned i = 0; i < 20000 && !(ack[s] & (1u << s)); i++) if (io_.read32(io_.cookie, GPU_GBIF_HALT + 1, &ack[s])) return poison();
+    drained = drained && (ack[s] & (1u << s));
   }
-  return io_.write32(io_.cookie, GPU_GBIF_HALT, 0) ? poison() : kIOReturnSuccess;
+  // 没有回应就不能说已经停下。总线仍要放开：上游只在记录现场时用它，之后 GPU 可能还要继续
+  if (io_.write32(io_.cookie, GPU_GBIF_HALT, 0)) return poison();
+  return drained ? kIOReturnSuccess : kIOReturnTimeout;
 }
 
 // ---- 抢占和第二个环：没有实现，上游不启用抢占时不会用到 ----
