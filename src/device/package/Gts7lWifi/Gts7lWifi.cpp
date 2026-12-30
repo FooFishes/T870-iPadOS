@@ -161,7 +161,8 @@ void rest(unsigned ms) { IOSleep(ms); }
 void delay(unsigned us) { IODelay(us); }
 void report(int level, const char *line) { if (level < 7) LOG("%s%s", level < 4 ? "error: " : level == 4 ? "warning: " : "", line); }
 
-// 适配层认定状态已经不可信。让这个线程永远停下，系统的其余部分继续运行
+// 启动失败，或者适配层认定状态已经不可信。让这个线程永远停下，系统的其余部分继续运行。
+// 不收回共享内存：网卡是不是已经不再写它，这时无法确认
 void halt() {
   LOG("the driver gave up");
   logFaults();
@@ -290,8 +291,11 @@ void scanned() {
   nw_wifi_irq_mode(1);
   const int result = nw_wifi_start(&platform, &board);
   LOG("start: %d, stage %u", result, nw_wifi_stats.stage);
+  // 各层已经停止并清理，再处理事件会用到已经释放的东西
+  if (result) { pcie::logErrors(); halt(); }
+  const uint64_t started = milliseconds();
   uint64_t nextScan = 0, nextReport = 0, rounds = 0;
-  constexpr uint32_t ready = 4;
+  constexpr uint32_t ready = 4, patience = 60000;
   uint32_t stage = 0;
   for (;; rounds++) {
     gatherEvents();
@@ -319,8 +323,10 @@ void scanned() {
       nextScan = now + 30000;
       LOG("scan requested: %d", nw_wifi_scan(nullptr, 0));
     }
-    // 有中断时，别的线程的请求和网卡的消息都会叫醒这里，只是以防万一才定期醒来
-    const unsigned wait = nw_wifi_wait_ms(armcpu_spi_count(messageInterrupt) ? 100 : 2);
+    // 有中断时，别的线程的请求和网卡的消息都会叫醒这里，只是以防万一才定期醒来。
+    // 网卡一分钟后还没有准备好，多半不会好了，不值得一直每 2 毫秒询问一次
+    const bool patient = armcpu_spi_count(messageInterrupt) || (stage < ready && now - started > patience);
+    const unsigned wait = nw_wifi_wait_ms(patient ? 100 : 2);
     if (wait) pause(wait);
   }
 }

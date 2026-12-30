@@ -31,7 +31,10 @@ void wifi_system_lost(int reason);
 // 由使用者提供
 void wifi_system_event(uint32_t code, const void *data, size_t length);
 void wifi_system_link(int up);                                         // 网络接口应当报告的连接状态
-void wifi_system_address(const uint8_t *address);                      // 下次连接使用的网卡地址，NULL 表示原来的
+void wifi_system_address(const uint8_t *address);                      // 下次连接使用的网卡地址，NULL 表示原来的。这时还不告诉系统
+void wifi_system_address_changed(const uint8_t *address);              // 请求已被接受，让系统看到的网络接口也改用这个地址
+void wifi_system_lock(void);                                           // 请求和网卡的消息来自不同的线程。持有时会调用这里的其他函数和组件的接口
+void wifi_system_unlock(void);
 int wifi_system_channel(int index, struct wifi_channel *channel);      // 0 表示有这一项
 int wifi_system_country(uint8_t code[2]);                              // 0 表示知道所在国家
 #ifdef __cplusplus

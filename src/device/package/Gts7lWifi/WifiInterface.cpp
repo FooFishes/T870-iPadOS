@@ -45,6 +45,7 @@ static_assert(sizeof(Request) == 40);
 ifnet_t card;
 uint8_t hardwareAddress[addressBytes], currentAddress[addressBytes];
 bool linked;
+IOLock *stateLock;                                                     // 见 WifiSystem.c。请求和网卡的线程都会等它，拿着它时不能等网卡
 
 // ---- 数据 ----
 
@@ -268,9 +269,13 @@ extern "C" void wifi_system_event(uint32_t code, const void *data, size_t length
   kev_post_msg(&event);
 }
 
-extern "C" void wifi_system_address(const uint8_t *address) {
+extern "C" void wifi_system_lock(void) { IOLockLock(stateLock); }
+extern "C" void wifi_system_unlock(void) { IOLockUnlock(stateLock); }
+
+extern "C" void wifi_system_address(const uint8_t *address) { wifi_card_address(address ? address : hardwareAddress); }
+
+extern "C" void wifi_system_address_changed(const uint8_t *address) {
   if (!address) address = hardwareAddress;
-  wifi_card_address(address);
   if (card && memcmp(currentAddress, address, addressBytes)) {
     memcpy(currentAddress, address, addressBytes);
     LOG("%s address: %d", address == hardwareAddress ? "own" : "private", ifnet_set_lladdr(card, address, addressBytes));
@@ -285,6 +290,7 @@ extern "C" void wifi_system_link(int up) {
 }
 
 void wifi::handlers(struct nw_wifi_events *events) {
+  stateLock = IOLockAlloc();
   events->scan_done = wifi_system_scanned; events->connect_done = joined; events->link_lost = lost;
   events->rx_packet = receive; events->rx_flush = deliver;
 }

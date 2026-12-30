@@ -74,7 +74,13 @@ AT(join, ssid, 0x10); AT(join, bssid, 0x30); AT(join, key, 0x48); AT(join, ie, 0
 // 请求可能来自不同的线程。这些值各自独立，读到旧值也没有害处
 static int next_network;                                              // 系统一项一项地取扫描结果，这是下一项
 static uint32_t join_result = 1;                                          // 动态库按这个数字查表得到错误，1 是成功
-static int powered = 1, linked;
+
+// 以下几项一起改变，改变和报告都要拿着锁（wifi_system_lock）。
+// 网卡的消息来自另一个线程，发出以后、送到之前，系统可能已经换了网络或关了 Wi-Fi。没有锁，迟到的“连接成功”会在关闭之后才报告，系统以为还连着
+static int powered = 1;                                               // 系统要求的
+static enum { JOIN_NONE, JOIN_WAITING, JOIN_DONE } attempt;           // 系统最近一次要求加入网络，进行到哪里。失败以后仍是 WAITING：组件会先报告被断开，再报告确切的原因
+static int linked;                                                    // 已经告诉系统的
+static struct { int own; uint8_t bytes[6]; } address = {.own = 1};    // 现在使用的网卡地址，own 表示网卡原来的
 static struct nw_bss_info chosen;                                     // 正在使用的接入点，见 CURRENT_NETWORK
 static char only[33];                                                 // 见 wifi_system_only
 
@@ -129,6 +135,8 @@ static int connected(struct nw_wifi_status *status) {
   nw_wifi_status_get(status);
   return status->state == NW_STA_UP;
 }
+// 打开失败时组件自己停在关闭状态，不另外通知
+static int radio_on(const struct nw_wifi_status *status) { return powered && status->state != NW_STA_OFF; }
 
 static int channels(struct wifi_request *request) {
   struct { uint32_t version, count; struct channel list[]; } *list = (void *)request->data;
@@ -202,7 +210,7 @@ int wifi_system_get(struct wifi_request *request) {
     return answer(request, able, sizeof(able));
   }
   case POWER: {
-    const uint32_t power[6] = {1, 1, (uint32_t)powered};
+    const uint32_t power[6] = {1, 1, (uint32_t)radio_on(&status)};
     return answer(request, power, sizeof(power));
   }
   case SCAN_RESULT: {
@@ -223,7 +231,7 @@ int wifi_system_get(struct wifi_request *request) {
     // 系统在连上的瞬间查不到当前网络，会丢弃这次连接，一直显示没有联网
     int i = 0;
     while (!nw_wifi_bss_get(i, &found) && memcmp(found.bssid, status.bssid, 6)) i++;
-    if (nw_wifi_bss_get(i, &found)) found = chosen;
+    if (nw_wifi_bss_get(i, &found)) { wifi_system_lock(); found = chosen; wifi_system_unlock(); }
     if (memcmp(found.bssid, status.bssid, 6)) return E_NOT_CONNECTED;
     describe(&found, (struct network *)request->data);
     request->length = sizeof(struct network);
@@ -242,6 +250,20 @@ int wifi_system_get(struct wifi_request *request) {
   return E_UNSUPPORTED;
 }
 
+struct link { uint8_t down, unused[3]; int32_t rssi; int16_t snr, noise; uint32_t unused2; uint8_t unexpected, unused3[3]; uint32_t reason, detail, unused4; };
+_Static_assert(sizeof(struct link) == 32, "");
+
+// 告诉系统连接已经断开。只在网卡确实不再使用原来的连接以后调用，要拿着锁
+static void lose(int reason) {
+  const struct link link = {.down = 1, .unexpected = reason != 0, .reason = (uint32_t)reason};
+  if (!linked) return;
+  linked = 0;
+  wifi_system_link(0);
+  wifi_system_event(WIFI_EVENT_SSID, NULL, 0);
+  wifi_system_event(WIFI_EVENT_BSSID, NULL, 0);
+  wifi_system_event(WIFI_EVENT_LINK, &link, sizeof(link));
+}
+
 static int join(const struct join *wanted) {
   if (!wanted->ssid_length || wanted->ssid_length > 32 || !allowed(wanted->ssid, wanted->ssid_length)) return E_INVALID;
   if (!powered) return E_DOWN;
@@ -257,11 +279,22 @@ static int join(const struct join *wanted) {
       memcpy(password, wanted->key, length = wanted->key_length);
     } else return E_INVALID;
   } else if (wanted->upper || wanted->lower != AUTH_OPEN || wanted->key_length) return E_UNSUPPORTED;
-  wifi_system_lost(0);                                                // 换网络时先离开原来的
-  wifi_system_address(wanted->flags & JOIN_PRIVATE_ADDRESS && (wanted->address[0] & 3) == 2 ? wanted->address : NULL);
+  // 网卡在加入新网络前才更换地址，所以要在提出请求之前准备好
+  const uint8_t *private = wanted->flags & JOIN_PRIVATE_ADDRESS && (wanted->address[0] & 3) == 2 ? wanted->address : NULL;
+  wifi_system_address(private);
   const int result = nw_wifi_connect(wanted->ssid, wanted->ssid_length, NULL, length ? password : NULL, length);
   for (volatile char *at = password; at < password + sizeof(password); at++) *at = 0;
-  return result ? E_BUSY : 0;
+  if (result) {                                                       // 没有被接受，原来的连接还在
+    wifi_system_address(address.own ? NULL : address.bytes);
+    return E_BUSY;
+  }
+  // 组件接受请求的同时就停用了原来的连接
+  lose(0);
+  address.own = !private;
+  if (private) memcpy(address.bytes, private, sizeof(address.bytes));
+  wifi_system_address_changed(private);
+  attempt = JOIN_WAITING;
+  return 0;
 }
 
 void wifi_system_describe_join(const struct wifi_request *request, char *text, size_t size) {
@@ -271,16 +304,18 @@ void wifi_system_describe_join(const struct wifi_request *request, char *text, s
            wanted->pmk_length, wanted->flags);
 }
 
-int wifi_system_set(struct wifi_request *request) {
+static int set(struct wifi_request *request) {
   switch (request->type) {
   case POWER: {
+    struct nw_wifi_status status;
     const uint32_t *power = (const uint32_t *)(const void *)request->data;
     if (!power || request->length < 12) return E_INVALID;
     const int on = power[2] != 0;
-    if (on == powered) return 0;
-    wifi_system_lost(0);
-    powered = on; next_network = 0;
+    nw_wifi_status_get(&status);
+    if (on == powered && on == radio_on(&status)) return 0;           // 上次没有打开成功时，再要求一次就再试一次
+    powered = on; next_network = 0; attempt = JOIN_NONE;
     nw_wifi_power(on);
+    lose(0);
     wifi_system_event(WIFI_EVENT_POWER, NULL, 0);
     return 0;
   }
@@ -296,13 +331,19 @@ int wifi_system_set(struct wifi_request *request) {
     return nw_wifi_scan(ssid, length) ? E_BUSY : 0;
   }
   case ASSOCIATE: return request->data && request->length >= sizeof(struct join) ? join((const struct join *)request->data) : E_INVALID;
-  case DISASSOCIATE: nw_wifi_disconnect(); wifi_system_lost(0); return 0;
+  case DISASSOCIATE: attempt = JOIN_NONE; nw_wifi_disconnect(); lose(0); return 0;
   case ABORT_SCAN: case SCANCACHE_CLEAR: return 0;                    // 扫描很快会自己结束，结果每次都是新的
   }
   return E_UNSUPPORTED;
 }
+int wifi_system_set(struct wifi_request *request) {
+  wifi_system_lock();
+  const int error = set(request);
+  wifi_system_unlock();
+  return error;
+}
 
-void wifi_system_chosen(const struct nw_bss_info *network) { chosen = *network; }
+void wifi_system_chosen(const struct nw_bss_info *network) { wifi_system_lock(); chosen = *network; wifi_system_unlock(); }
 
 void wifi_system_scanned(void) {
   const uint32_t status = 0;
@@ -310,18 +351,21 @@ void wifi_system_scanned(void) {
   wifi_system_event(WIFI_EVENT_SCANNED, &status, sizeof(status));
 }
 
-struct link { uint8_t down, unused[3]; int32_t rssi; int16_t snr, noise; uint32_t unused2; uint8_t unexpected, unused3[3]; uint32_t reason, detail, unused4; };
-_Static_assert(sizeof(struct link) == 32, "");
-
-void wifi_system_joined(int result) {
+// 组件报告加入网络的结果。它发出消息以后，系统可能已经提出了别的请求，那时组件的状态也已经改变，用状态认出过期的消息
+static void joined(int result) {
   static const uint8_t meanings[] = {
     [NW_RES_OK] = 1, [NW_RES_NOT_FOUND] = 2, [NW_RES_TIMEOUT] = 9, [NW_RES_REJECTED] = 5, [NW_RES_BAD_KEY] = 21, [NW_RES_UNSUPPORTED] = 3, [NW_RES_FAILED] = 2,
   };
   struct nw_wifi_status status;
+  const int up = connected(&status), trying = status.state == NW_STA_AUTH || status.state == NW_STA_ASSOC || status.state == NW_STA_KEYS;
+  if (result == NW_RES_OK ? !up : up || trying) return;
+  // 连接以后更换密钥失败时，组件不报告断开，只报告一次失败
+  if (attempt == JOIN_DONE && result != NW_RES_OK) return lose(1);
+  if (attempt != JOIN_WAITING) return;
   join_result = result >= 0 && result <= NW_RES_FAILED ? meanings[result] : 2;
-  if (result == NW_RES_OK && connected(&status)) {
+  if (result == NW_RES_OK) {
     const struct link link = {.rssi = status.signal_dbm};
-    linked = 1;
+    attempt = JOIN_DONE; linked = 1;
     wifi_system_link(1);
     wifi_system_event(WIFI_EVENT_SSID, NULL, 0);
     wifi_system_event(WIFI_EVENT_BSSID, NULL, 0);
@@ -329,13 +373,5 @@ void wifi_system_joined(int result) {
     wifi_system_event(WIFI_EVENT_LINK, &link, sizeof(link));
   } else wifi_system_event(WIFI_EVENT_JOINED, NULL, 0);
 }
-
-void wifi_system_lost(int reason) {
-  const struct link link = {.down = 1, .unexpected = reason != 0, .reason = (uint32_t)reason};
-  if (!linked) return;
-  linked = 0;
-  wifi_system_link(0);
-  wifi_system_event(WIFI_EVENT_SSID, NULL, 0);
-  wifi_system_event(WIFI_EVENT_BSSID, NULL, 0);
-  wifi_system_event(WIFI_EVENT_LINK, &link, sizeof(link));
-}
+void wifi_system_joined(int result) { wifi_system_lock(); joined(result); wifi_system_unlock(); }
+void wifi_system_lost(int reason) { wifi_system_lock(); lose(reason); wifi_system_unlock(); }
