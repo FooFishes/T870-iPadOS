@@ -20,7 +20,7 @@
  
  /*
   * Bounds of the kernelcache; used for accounting.
-@@ -1483,6 +1496,83 @@
+@@ -1483,6 +1496,93 @@
  
  SECURITY_READ_ONLY_LATE(static unsigned int) ptov_index = 0;
  
@@ -57,12 +57,15 @@
 +{
 +	const pmap_paddr_t last = gPhysBase + mem_size;
 +	DTEntry chosen;
-+	const uint8_t *list;
++	const uint8_t *list = NULL;
 +	unsigned int list_size;
 +
 +	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
 +	    SecureDTGetProperty(chosen, "darwinboot-memory-excluded", (void const **)&list, &list_size) != kSuccess) {
-+		return;
++		list_size = 0;
++	}
++	if (list_size % 16 != 0) {
++		panic("the list of reserved memory is damaged, %u bytes", list_size);
 +	}
 +	for (unsigned int at = 0; at + 16 <= list_size; at += 16) {
 +		uint64_t base, size;
@@ -91,6 +94,13 @@
 +			memory_holes[kept++] = memory_holes[i];
 +		}
 +	}
++	/*
++	 * A window of more than 4 GiB always spans the dump area. Without a list the kernel would hand out memory that
++	 * the firmware still uses, and corrupt something much later.
++	 */
++	if (kept == 0 && mem_size > 0x100000000ULL) {
++		panic("0x%llx bytes of memory and no list of the reserved parts", (unsigned long long)mem_size);
++	}
 +	memory_hole_count = kept;
 +	memory_hole_bytes = arm_vm_memory_hole_bytes(gPhysBase);
 +
@@ -104,7 +114,7 @@
  #define ROUND_L1(addr) (((addr) + ARM_TT_L1_OFFMASK) & ~(ARM_TT_L1_OFFMASK))
  #define ROUND_TWIG(addr) (((addr) + ARM_TT_TWIG_OFFMASK) & ~(ARM_TT_TWIG_OFFMASK))
  
-@@ -1514,7 +1604,22 @@
+@@ -1514,7 +1614,22 @@
  	assert((temp_ptov_table[ptov_index].va & ARM_PGMASK) == 0);
  	temp_ptov_table[ptov_index].len = round_page(len);
  	pa_offset = temp_ptov_table[ptov_index].va - orig_va;
@@ -128,7 +138,7 @@
  	++ptov_index;
  }
  
-@@ -1945,6 +2050,7 @@
+@@ -1945,6 +2060,7 @@
  	 * to trampoline to KVA. this requires only 3 pages to stay resident.
  	 */
  	first_avail_phys = avail_start = args->topOfKernelData;
@@ -136,7 +146,7 @@
  
  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
  	arm_replace_identity_map();
-@@ -2207,8 +2313,8 @@
+@@ -2207,8 +2323,8 @@
  		flush_mmu_tlb();
  	}
  
