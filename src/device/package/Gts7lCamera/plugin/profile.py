@@ -13,7 +13,8 @@ PRESETS = {'High': '1080p30', '1920x1080': '1080p30', '1280x720': '720p30', '640
 
 
 def camera(name):
-    formats = {key: {'Width': w, 'Height': h, 'CaptureStreamFormat': 'Main', 'CaptureStillsFromVideoStream': True} for key, (w, h) in SIZES.items()}
+    # 不能写 CaptureStillsFromVideoStream：那样照片从视频输出里取，应用只有预览和拍照时，CMCapture 会因为视频输出没有格式而抛出异常
+    formats = {key: {'Width': w, 'Height': h, 'CaptureStreamFormat': 'Main'} for key, (w, h) in SIZES.items()}
     formats['Common'] = {'AEMaxGain': 16, 'TemporalNoiseReductionMode': 0}
     presets = {f'AVCaptureSessionPreset{key}': {'DeviceFormat': value, 'MinFrameRate': 15, 'MaxFrameRate': RATE} for key, value in PRESETS.items()}
     presets['Common'] = {'VideoCodec': 'avc1', 'MinFrameRate': 15, 'MaxFrameRate': RATE, 'VideoCompressionProperties': {'MaxKeyFrameIntervalDuration': 1}}

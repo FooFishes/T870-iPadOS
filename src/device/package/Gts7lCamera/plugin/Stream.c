@@ -4,8 +4,9 @@
 #include "Link.h"
 #include "Values.h"
 
-// 系统从一个镜头可以要几路画面。照片从视频画面里取（profile.py 的 CaptureStillsFromVideoStream），不单独拍
+// 系统从一个镜头可以要几路画面：两路连续的，一路照片。照片只在系统要的时候才给
 #define OUTPUTS 3
+#define STILL 2
 static CFStringRef output_name(int i) { return i == 0 ? CFSTR("PrimaryScaler") : i == 1 ? CFSTR("SecondaryScaler") : CFSTR("StillImage"); }
 
 typedef void (^PixelBufferHandler)(CVPixelBufferRef, CMTime);
@@ -167,6 +168,22 @@ static void configure(struct stream *s, int i, CFTypeRef value) {
            pool ? "client's" : "own");
 }
 
+static void copy_entry(const void *key, const void *value, void *into) { CFDictionarySetValue(into, key, value); }
+// 系统可以只给出一路，甚至只给出其中一项（例如照片的缓冲区数量）。没有提到的保持原样，否则正在使用的预览会被关掉
+static CFMutableDictionaryRef merged(const struct values *v, CFStringRef key, CFDictionaryRef change) {
+  CFDictionaryRef before = CFDictionaryGetValue(v->current, key);
+  CFMutableDictionaryRef all = before ? CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, before) : dictionary();
+  for (int i = 0; i < OUTPUTS; i++) {
+    CFTypeRef one = CFDictionaryGetValue(change, output_name(i)), old = CFDictionaryGetValue(all, output_name(i));
+    if (!one) continue;
+    if (!old || CFGetTypeID(one) != CFDictionaryGetTypeID() || CFGetTypeID(old) != CFDictionaryGetTypeID()) { CFDictionarySetValue(all, output_name(i), one); continue; }
+    CFMutableDictionaryRef both = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, old);
+    CFDictionaryApplyFunction(one, copy_entry, both);
+    put(all, output_name(i), both);
+  }
+  return all;
+}
+
 static OSStatus stream_set(CMBaseObjectRef object, CFStringRef key, CFTypeRef value) {
   struct stream *s = storage(object);
   pthread_mutex_lock(&s->lock);
@@ -179,8 +196,12 @@ static OSStatus stream_set(CMBaseObjectRef object, CFStringRef key, CFTypeRef va
       if (one) replace(&s->outputs[i].handlers, CFGetTypeID(one) == CFDictionaryGetTypeID() ? one : NULL);
     }
   } else {
-    status = values_set(&s->values, key, value);
-    if (!status && CFEqual(key, CFSTR("VideoOutputConfigurations"))) for (int i = 0; i < OUTPUTS; i++) configure(s, i, map ? CFDictionaryGetValue(value, output_name(i)) : NULL);
+    const bool configurations = key && CFEqual(key, CFSTR("VideoOutputConfigurations"));
+    CFMutableDictionaryRef all = configurations && map ? merged(&s->values, key, value) : NULL;
+    status = values_set(&s->values, key, all ? all : value);
+    for (int i = 0; !status && configurations && i < OUTPUTS; i++)
+      if (!all || CFDictionaryGetValue(value, output_name(i))) configure(s, i, all ? CFDictionaryGetValue(all, output_name(i)) : NULL);
+    if (all) CFRelease(all);
     if (!status && map && CFEqual(key, CFSTR("VideoOutputsEnabled"))) {
       for (int i = 0; i < OUTPUTS; i++) {
         CFTypeRef one = CFDictionaryGetValue(value, output_name(i));
@@ -317,7 +338,7 @@ static void *run(void *context) {
       CFDictionaryRef metadata = describe_frame(&c, &f, &e.balance, s->index);
       if (exposure_update(&e, &stats)) link_exposure(e.lines, e.gain);
       const CMTime when = CMClockMakeHostTimeFromSystemUnits(f.host_time);
-      for (int i = 0; i < OUTPUTS; i++) deliver(s, i, &c, &picture, when, metadata);
+      for (int i = 0; i < STILL; i++) deliver(s, i, &c, &picture, when, metadata);
       CFRelease(metadata);
       if (++frames == 1 || frames == 30 || !(frames % 300)) {
         link_log("frame %u (sequence %u, %u dropped): %llu us to develop, luma %u, bright %u, exposure %u lines gain %u, balance %u %u, sent %u %u %u, failed %u",
