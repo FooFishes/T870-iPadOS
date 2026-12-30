@@ -1,4 +1,4 @@
-// 运行整个驱动：串口停住、DMA 出错。run.sh 对每个情形各运行一次，SHOW=1 时显示驱动的日志
+// 运行整个驱动：串口停住、DMA 出错、蓝牙服务断开再连接、队列满。run.sh 对每个情形各运行一次，SHOW=1 时显示驱动的日志
 #include "bluetooth_fakes.h"
 #include "BluetoothProtocol.h"
 #include "../Gts7lPcie/PcieDevice.h"
@@ -235,10 +235,86 @@ void again() {
   CHECK(!engine.reused && chip.starts > 2 && chip.starts <= 7);
 }
 
+// 断开再连接。前一个连接的命令、回答和收到一半的包，后一个都不能见到
+void reconnect() {
+  boot();
+  uint32_t unit = 0;
+  for (unsigned wait = 0; wait < 60; wait++) {
+    chip.gap = wait % 3 ? 4000 : 0; chip.delay = 3000;
+    CHECK(!join(++unit) && !put(unit, command(BT_LE_SCAN, {1, 0})));
+    for (int i = 0; i < 6; i++) CHECK(!put(unit, command(BT_READ_ADDRESS)));
+    after(wait * 0.7);
+    leave(unit);
+    if (wait & 1) after(wait % 7);
+    CHECK(!join(++unit) && !put(unit, command(BT_READ_VERSION)));
+    after(200);
+    const Client &next = clients.back();
+    CHECK(next.packets.size() == 1 && answers(next, BT_READ_VERSION) == 1);
+    leave(unit);
+    after(100);
+  }
+  CHECK(chip.starts == 1);
+}
+
+// 断开以后不再发送旧的命令
+void abandoned() {
+  boot();
+  CHECK(!join(1));
+  engine.slow = 20000;
+  for (int i = 0; i < 50; i++) CHECK(!put(1, command(BT_READ_ADDRESS)));
+  after(30);
+  leave(1);
+  const unsigned before = chip.commands;
+  after(2000);
+  CHECK(chip.commands <= before + 3);                               // 正在发送的一条，最多还有刚取出的一条，和一条复位
+}
+
+// 队列满的时候写入的线程在等。这时连接断开、又有新的连接，旧的内容不能进入新的队列
+void full() {
+  boot();
+  CHECK(!join(1));
+  engine.slow = 40000;
+  const Bytes large = [] { Bytes b(1000, 7); b[0] = 2; b[1] = b[2] = 0; b[3] = 995 & 0xff; b[4] = 995 >> 8; return b; }();
+  while (true) { Bytes bytes; for (int i = 0; i < 8; i++) bytes.insert(bytes.end(), large.begin(), large.end()); const uint64_t began = scheduler.now; CHECK(!put(1, bytes)); if (scheduler.now - began > 100000) break; }
+  static errno_t late = -1;
+  scheduler.start([](void *, int) { late = put(1, Bytes(12000, 1)); });
+  after(20);
+  CHECK(late == -1);
+  leave(1);
+  engine.slow = 0;
+  CHECK(!join(2) && !put(2, command(BT_READ_VERSION)));
+  after(1500);
+  CHECK(late == ENOTCONN && clients.back().packets.size() == 1 && answers(clients.back(), BT_READ_VERSION) == 1);
+}
+
+// 重新连接时芯片不回答复位：重启芯片。新的连接还没有开始用，不必知道
+void deaf() {
+  boot();
+  CHECK(!join(1) && !put(1, command(BT_LE_SCAN, {1, 0})));
+  after(20);
+  chip.unanswered = 1;
+  leave(1);
+  CHECK(!join(2) && !put(2, command(BT_READ_VERSION)));
+  after(6000);
+  CHECK(chip.starts == 2 && clients.back().packets.size() == 1 && answers(clients.back(), BT_READ_VERSION) == 1);
+}
+
+// 复位没有回答，重启芯片也没有用：已经连上的新连接要知道
+void dead() {
+  boot();
+  CHECK(!join(1));
+  chip.dead = true;
+  leave(1);
+  CHECK(!join(2));
+  after(30000);
+  CHECK(chip.starts == 4 && errors(clients.back()) == 1 && put(2, command(BT_RESET)) == EIO);
+}
+
 int main(int, char **arguments) {
   static const struct { const char *name; void (*run)(); } all[] = {
     {"normal", normal}, {"timeout", [] { unsent(false, true); }}, {"bus", [] { unsent(true, true); }}, {"abort", [] { unsent(false, false); }},
-    {"busy", [] { unstoppable(false); }}, {"dma", [] { unstoppable(true); }}, {"again", again},
+    {"busy", [] { unstoppable(false); }}, {"dma", [] { unstoppable(true); }}, {"again", again}, {"reconnect", reconnect}, {"abandoned", abandoned},
+    {"full", full}, {"deaf", deaf}, {"dead", dead},
   };
   for (const auto &one : all) {
     if (arguments[1] && strcmp(arguments[1], one.name)) continue;

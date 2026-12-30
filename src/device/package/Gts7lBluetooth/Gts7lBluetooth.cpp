@@ -202,7 +202,7 @@ kern_ctl_ref control;
 IOLock *lock;                                                      // 保护下面几项
 uint32_t client;                                                   // 连接的编号，0 表示没有
 uint32_t queueHead, queueTail;
-bool restart;                                                      // 刚连接，丢掉以前没拼完、没交出去的包
+bool restart;                                                      // 刚断开，丢掉以前没拼完、没交出去的包，见 bt_relay_restart
 bool broken;                                                       // 芯片或串口出错而且还没有恢复：不接受连接和数据
 bool wanted;                                                       // 这期间有人想用，可以再试一次
 constexpr unsigned queueBytes = 32768;                             // 2 的整数次方
@@ -231,7 +231,7 @@ errno_t connectClient(kern_ctl_ref, struct sockaddr_ctl *address, void **) {
   IOLockLock(lock);
   const errno_t error = broken ? ENXIO : client ? EBUSY : 0;
   if (broken) wanted = true;
-  if (!error) { client = address->sc_unit; queueHead = queueTail = 0; restart = true; }
+  if (!error) { client = address->sc_unit; queueHead = queueTail = 0; }
   IOLockUnlock(lock);
   LOG("%s: %s", proc_best_name(current_proc()), !error ? "connected" : error == EBUSY ? "refused, already in use" : "refused, the chip has failed");
   if (error != EBUSY) wake();
@@ -239,19 +239,21 @@ errno_t connectClient(kern_ctl_ref, struct sockaddr_ctl *address, void **) {
 }
 errno_t disconnectClient(kern_ctl_ref, uint32_t unit, void *) {
   IOLockLock(lock);
-  if (client == unit) client = 0;
+  if (client == unit) { client = 0; queueHead = queueTail = 0; restart = true; }
   IOLockUnlock(lock);
   LOG("disconnected");
+  wake();
   return 0;
 }
-errno_t receiveClient(kern_ctl_ref, uint32_t, void *, mbuf_t packet, int) {
+errno_t receiveClient(kern_ctl_ref, uint32_t unit, void *, mbuf_t packet, int) {
   size_t length = 0;
   for (mbuf_t part = packet; part; part = mbuf_next(part)) length += mbuf_len(part);
   errno_t error = ENOBUFS;
   for (int i = 0; i < 1000 && length <= queueBytes && error == ENOBUFS; i++) {
     if (i) IOSleep(1);
     IOLockLock(lock);
-    if (broken) { error = EIO; wanted = true; }
+    if (client != unit) error = ENOTCONN;                          // 等待的时候断开了：队列已经属于后一个连接
+    else if (broken) { error = EIO; wanted = true; }
     else if (queueBytes - (queueHead - queueTail) >= length) {
       for (size_t at = 0; at < length;) {
         const uint32_t to = queueHead % queueBytes;
@@ -265,7 +267,7 @@ errno_t receiveClient(kern_ctl_ref, uint32_t, void *, mbuf_t packet, int) {
   }
   mbuf_freem(packet);
   if (error == ENOBUFS) LOG("%zu bytes from the system were not accepted", length);
-  if (error != ENOBUFS) wake();
+  if (error != ENOBUFS && error != ENOTCONN) wake();
   return error;
 }
 // 系统按串口的习惯读取和设置 termios。速率由驱动决定，这里只需要接受
@@ -316,20 +318,23 @@ bool deliver(const uint8_t *packet, uint32_t length) {
 constexpr struct bt_relay_port relayPort = {.from_system = fromSystem, .from_chip = fromChip, .sending = sending, .send = send, .deliver = deliver};
 struct bt_relay relay;
 
-// 有包没有发完：停止收发，重启芯片，再告诉系统要重新初始化。重启不成功，或者不到一分钟又出错，就一直停用，
+// 有包没有发完，或者芯片不再回答：停止收发，重启芯片，再告诉系统要重新初始化。重启不成功，或者不到一分钟又出错，就一直停用，
 // 此后有人想用时再试。每分钟最多试一轮
 uint64_t nextRepair;
 void repair() {
-  LOG("restarting the chip: %s", broken ? "trying again" : "a packet was not sent");
+  // 前一个连接已经结束，后一个的命令还没有发给芯片：重启成功就等于划清了界限，后一个不需要知道
+  const bool between = relay.clearing && !broken;
+  LOG("restarting the chip: %s", port.failed() ? "a packet was not sent" : broken ? "trying again" : "it did not answer a reset");
   IOLockLock(lock);
   wanted = false;
-  broken = true; queueHead = queueTail = 0; outgoing.have = 0;
+  if (!between) { broken = true; queueHead = queueTail = 0; outgoing.have = 0; }
   IOLockUnlock(lock);
   const bool early = milliseconds() < nextRepair, ok = !early && startChip();
   if (!early) nextRepair = milliseconds() + 60000;
   IOLockLock(lock);
   broken = !ok;
-  bt_relay_revive(&relay, client);
+  if (!ok) queueHead = queueTail = 0;
+  bt_relay_revive(&relay, client && !(between && ok));
   IOLockUnlock(lock);
   LOG("%s", ok ? "the chip works again" : "the chip did not recover, the interface is disabled");
 }
@@ -346,7 +351,7 @@ void repair() {
     const bool again = broken && wanted;
     IOLockUnlock(lock);
     if (fresh) bt_relay_restart(&relay);
-    if (!broken ? port.failed() : again && milliseconds() >= nextRepair) repair();
+    if (!broken ? port.failed() || relay.silent : again && milliseconds() >= nextRepair) repair();
     const uint64_t now = milliseconds();
     const uint32_t wait = bt_relay_step(&relay, &relayPort, now);
     if (now >= nextReport) {

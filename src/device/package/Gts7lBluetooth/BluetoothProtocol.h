@@ -60,6 +60,10 @@ struct bt_relay {
   bool connected;                                                      // 由使用者填写：系统的蓝牙服务已经连接
   bool owes;                                                           // 芯片在问能不能发送，等串口空出来时回答
   bool blocked;                                                        // 系统来不及读
+  bool clearing, asked;                                                // 正在和前一个连接划清界限，见 bt_relay_restart；已经发出复位命令
+  bool silent;                                                         // 芯片没有回答这个复位命令。使用者要重启芯片，再调用 bt_relay_revive
+  uint32_t resets;                                                     // 发给了芯片、还没有回答的复位命令，包括系统自己发的
+  uint64_t limit;                                                      // 最晚什么时候回答
   uint32_t links, stalls, longest;                                     // 连着几个设备；系统来不及读的次数，最长的一次有多少毫秒
   uint64_t moved, blocked_since;                                       // 毫秒
 };
@@ -70,7 +74,10 @@ struct bt_relay_port {
   void (*send)(const uint8_t *packet, uint32_t length);                // 开始发送，不等发完
   bool (*deliver)(const uint8_t *packet, uint32_t length);             // 交给系统。返回 false 表示系统来不及读，稍后再试
 };
-void bt_relay_restart(struct bt_relay *relay);                         // 蓝牙服务重新连接：丢掉要交给前一个的包
+// 蓝牙服务断开了：丢掉要交给它的包，然后给芯片发一条复位命令。命令按次序执行，所以复位的回答之前的内容都属于前一个连接，全部丢掉；
+// 其中没收完的包也要接着收完，只清掉已有的一半，后一半会被当成新的包。这期间不取系统的命令，新的连接要等到划清以后才开始
+enum { BT_RESET_LIMIT = 2000 };                                        // 毫秒，和 Linux 等一条命令的时间相同
+void bt_relay_restart(struct bt_relay *relay);
 // 芯片已经断电重启，以前的内容都不会再来。report：告诉系统芯片出过错（标准的“硬件错误”事件），它要重新初始化
 void bt_relay_revive(struct bt_relay *relay, bool report);
 uint32_t bt_relay_step(struct bt_relay *relay, const struct bt_relay_port *port, uint64_t now);   // 返回之后等几毫秒，0 表示马上再来

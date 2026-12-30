@@ -146,14 +146,17 @@ static void put(struct bt_relay *r, const uint8_t *packet, uint32_t length) {
 
 static void empty(struct bt_relay *r) { r->first = r->count = r->links = 0; r->blocked = false; }
 
-void bt_relay_restart(struct bt_relay *r) { empty(r); }
+void bt_relay_restart(struct bt_relay *r) { empty(r); r->clearing = true; r->asked = false; }
 
 void bt_relay_revive(struct bt_relay *r, bool report) {
   static const uint8_t broken[] = {BT_EVENT, BT_HARDWARE_ERROR, 1, 0};
   empty(r);
-  r->owes = false;
+  r->owes = r->clearing = r->asked = r->silent = false;
+  r->resets = 0;
   if (report) put(r, broken, sizeof(broken));
 }
+
+static bool is_reset(const uint8_t *packet, uint32_t length) { return length >= 4 && packet[0] == BT_COMMAND && half(packet + 1) == BT_RESET; }
 
 uint32_t bt_relay_step(struct bt_relay *r, const struct bt_relay_port *port, uint64_t now) {
   uint8_t *packet;
@@ -164,20 +167,32 @@ uint32_t bt_relay_step(struct bt_relay *r, const struct bt_relay_port *port, uin
     port->send(&awake, 1);
     r->owes = false; moved = sending = true;
   }
-  if (!sending && r->count < BT_WAITING && (length = port->from_system(&packet))) {
+  if (r->clearing && !r->asked && !sending) {
+    uint8_t reset[BT_COMMAND_BYTES];
+    port->send(reset, bt_command(reset, BT_RESET, NULL, 0));
+    r->resets++; r->limit = now + BT_RESET_LIMIT;
+    r->asked = moved = sending = true;
+  }
+  if (!r->clearing && !sending && r->count < BT_WAITING && (length = port->from_system(&packet))) {
     uint8_t event[BT_ANSWER_BYTES];
     const uint32_t answer = bt_answer(packet, length, event);
     moved = true;
     if (answer) put(r, event, answer);
-    else { bt_adapt(packet, length); port->send(packet, length); }
+    else { bt_adapt(packet, length); r->resets += is_reset(packet, length); port->send(packet, length); }
   }
   if (r->count < BT_WAITING - BT_WAITING_ANSWERS && (length = port->from_chip(&packet))) {
     moved = true;
+    uint8_t status;
+    if (r->resets && bt_answers(packet, length, BT_RESET, &status)) r->resets--;
     if (packet[0] >= BT_AWAKE) r->owes |= packet[0] == BT_WAKE;
-    else {
+    else if (!r->clearing) {
       if (packet[0] == BT_EVENT) { count_links(&r->links, packet, length); bt_disguise(packet, length); }
       put(r, packet, length);
     }
+  }
+  if (r->clearing && r->asked) {
+    if (!r->resets) r->clearing = false;
+    else if (now > r->limit) r->silent = true;
   }
   while (r->count && !blocked) {
     if (port->deliver(r->waiting[r->first].bytes, r->waiting[r->first].length)) { r->first = (r->first + 1) % BT_WAITING; r->count--; }
@@ -187,6 +202,6 @@ uint32_t bt_relay_step(struct bt_relay *r, const struct bt_relay_port *port, uin
   if (blocked && now - r->blocked_since > r->longest) r->longest = (uint32_t)(now - r->blocked_since);
   r->blocked = blocked;
   if (moved) { r->moved = now; return 0; }
-  if (blocked || sending) return 1;
+  if (blocked || sending || r->clearing) return 1;
   return r->connected ? bt_pause(now - r->moved, r->links) : 20;
 }
