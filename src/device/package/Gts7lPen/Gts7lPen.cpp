@@ -29,6 +29,8 @@
 
 extern "C" bool gts7l_display_blank(void);        // Gts7lDisplay，屏幕是否已熄灭
 extern "C" void gts7l_pen_stroke(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ms);
+extern "C" void gts7l_pen_button(uint32_t x, uint32_t y);
+extern "C" void gts7l_pen_hover(bool on);
 extern "C" void gts7l_cover(bool closed);
 
 namespace {
@@ -59,36 +61,87 @@ struct DigitizerData {
   int32_t zenith, azimuth;
 };
 constexpr uint32_t digitizerSize = 0x68, digitizerType = 11, stylus = 0, polar = 1;
+constexpr uint32_t inRange = 1u << 16, rangeChanged = 1u << 0;       // options 和 mask 里的位
+// 手势事件的数据。Apple Pencil 用它报告轻点两下笔杆：手势 0，次数 2。应用默认切换到橡皮擦
+struct GestureData { uint32_t size, type, options, depth, gesture, taps; };
+constexpr uint32_t gestureType = 39;
+struct EventObject { void *table; uint64_t references; void *data; OSArray *children; uint64_t reserved[4]; uint64_t types; };
+bool buttonWasDown;
 struct pen_sample current;                         // 正在发送的状态，与 extend 在同一次调用里使用
 
-// IOHIDEventDriver 丢掉倾角，把压力和高度换算成 0 到 1。系统要的是弧度、克和毫米，发出事件之前改好
+// IOHIDEventDriver 丢掉倾角，把压力和高度换算成 0 到 1，还把有压力当作按下了第一个键。
+// 系统要的是弧度、克和毫米，发出事件之前改好
 void extend(IOService *driver, void *event, IOOptionBits options);
 gts7l_event_hook hook = {extend, nullptr, {}};
+
+// 笔的侧键当作轻点两下。这个事件已经发完，临时改成手势事件再发一次，然后恢复，系统照常释放它。
+// 发送时系统只看数据里的大小和子事件，当场复制到各个队列
+void tap(IOService *driver, EventObject *event, IOOptionBits options) {
+  auto *gesture = static_cast<GestureData *>(event->data);
+  const GestureData savedData = *gesture;
+  OSArray *savedChildren = event->children;
+  const uint64_t savedTypes = event->types;
+  *gesture = {sizeof(GestureData), gestureType, 0, savedData.depth, 0, 2};
+  event->children = nullptr;
+  event->types = 1ull << gestureType;
+  hook.original(driver, event, options);
+  *gesture = savedData;
+  event->children = savedChildren;
+  event->types = savedTypes;
+  LOG("side button sent as a double tap");
+}
 
 void extend(IOService *driver, void *event, IOOptionBits options) {
   auto field = [](void *object, unsigned offset) { return *reinterpret_cast<void **>(static_cast<uint8_t *>(object) + offset); };
   auto *children = OSDynamicCast(OSArray, static_cast<OSObject *>(field(event, 0x18)));
+  auto *whole = static_cast<DigitizerData *>(field(event, 0x10));
+  if (whole->size != digitizerSize || whole->type != digitizerType) { hook.original(driver, event, options); return; }
+  // 见 deliver：笔离开时收到的是悬停事件，在这里改成“离开范围”
+  auto leave = [](DigitizerData *data) { if (!current.near) { data->options &= ~inRange; data->mask |= rangeChanged; } };
+  const uint32_t buttons = current.tip | current.button << 1 | current.eraser << 2;
+  whole->buttons = buttons;
+  leave(whole);
   const struct pen_direction direction = pen_direction(current.tilt_x, current.tilt_y);
   for (unsigned i = 0; children && i < children->getCount(); i++) {
     auto *data = static_cast<DigitizerData *>(field(children->getObject(i), 0x10));
     if (data->size != digitizerSize || data->type != digitizerType || data->transducer != stylus) continue;
+    leave(data);
+    data->buttons = buttons;
     data->pressure = pen_grams(current.pressure);
     data->z = pen_height(current.distance);
     data->orientation = polar;
     data->zenith = direction.zenith;
     data->azimuth = direction.azimuth;
-    if (worthLogging(++samples)) LOG("event %llu: mask %x, buttons %x, index %u, %d g, tilt %lld/%lld mrad", samples, data->mask, data->buttons, data->index,
-                                     data->pressure >> 16, (data->zenith * 1000LL) >> 16, (data->azimuth * 1000LL) >> 16);
+    // 落笔、抬笔、靠近、离开都记下，移动只记一部分
+    if (worthLogging(++samples) || (data->mask & 3))
+      LOG("event %llu: %s, mask %x, buttons %x, %d g, tilt %lld/%lld mrad", samples, data->options & inRange ? "near" : "away", data->mask, data->buttons,
+          data->pressure >> 16, (data->zenith * 1000LL) >> 16, (data->azimuth * 1000LL) >> 16);
   }
   hook.original(driver, event, options);
+  const bool pressed = current.button && !buttonWasDown;
+  buttonWasDown = current.button;
+  if (pressed) tap(driver, static_cast<EventObject *>(event), options);
 }
 
 void deliver(const struct pen_sample &sample) {
+  static_assert(offsetof(EventObject, types) == 0x40 && offsetof(EventObject, children) == 0x18);
   uint8_t report[PEN_REPORT_SIZE];
   if (sample.near != penNear) LOG("pen %s", sample.near ? "near" : "gone");
+  const bool leaving = penNear && !sample.near;
   penNear = sample.near;
   if (!pen) return;
+  const uint8_t height = current.distance;
   current = sample;
+  if (leaving) {
+    // 笔已经不接触屏幕时，IOHIDEventDriver 不发出“离开范围”的事件，悬停的光标会一直留着。
+    // 先报告一次悬停，由 extend 改成离开；下面真正的离开只更新驱动自己记住的状态。
+    // 与上一个完全相同的报告会被忽略，所以改动高度，extend 会写回正确的值
+    struct pen_sample last = sample;
+    last.near = true;
+    last.distance = static_cast<uint8_t>(height ^ 1);
+    pen_encode(&last, report);
+    gts7l_hid_send(pen, report, sizeof(report));
+  }
   pen_encode(&sample, report);
   gts7l_hid_send(pen, report, sizeof(report));
 }
@@ -224,8 +277,8 @@ public:
     return running;
   }
 
-  // 有数据时芯片把中断引脚拉低，读走一个包就松开
-  void poll() {
+  // 有数据时芯片把中断引脚拉低，读走一个包就松开。返回多少毫秒之后再来看
+  unsigned poll() {
     uint8_t data[PEN_PACKET_SIZE];
     // 熄屏时让芯片停下，省电，也不会被笔碰亮
     if (gts7l_display_blank() == running) {
@@ -235,14 +288,15 @@ public:
     }
     if (high(interrupt)) {
       if (pen_expire(&tracker, milliseconds())) { LOG("no data from the pen any more"); deliver(tracker.now); }
-      return;
+      return !running ? 50 : penNear ? 1 : 8;
     }
     if (!bus.receive(PEN_ADDRESS, data, sizeof(data))) {
       if (worthLogging(++failures)) LOG("read failed %llu times, bus status %08x", failures, bus.lastError);
-      return;
+      return 20;
     }
     if (worthLogging(++packets)) LOG("packet %llu: kind %u, state %x", packets, data[0] & 15, data[0] >> 4);   // 不记位置
     if (pen_update(&tracker, data, milliseconds())) deliver(tracker.now);
+    return 1;
   }
 };
 
@@ -254,7 +308,7 @@ void runPen(void *parameter, wait_result_t) {
   chip.inspect();
   if (level < 2 || !chip.power() || level < 3 || !chip.identify() || level < 4) return;
   if (!publishPen() || !chip.begin()) return;
-  for (;;) { chip.poll(); IOSleep(penNear ? 1 : 8); }
+  for (;;) IOSleep(chip.poll());
 }
 
 void runCover(void *parameter, wait_result_t) {
@@ -285,13 +339,36 @@ void begin(const char *argument, thread_continue_t body) {
 
 extern "C" bool gts7l_pen_near(void) { return penNear; }
 
-// 自动演示的一笔，坐标的单位是像素
+// 自动演示，坐标的单位是像素：在同一点悬停并按一下侧键，或者画一笔
+extern "C" void gts7l_pen_button(uint32_t x, uint32_t y) {
+  struct pen_sample sample = {};
+  sample.x = static_cast<uint16_t>(x * PEN_WIDTH / 1600);
+  sample.y = static_cast<uint16_t>(y * PEN_WIDTH / 1600);
+  sample.distance = 40;
+  for (int i = 0; i < 40; i++) {
+    sample.near = i < 39;
+    sample.button = i >= 15 && i < 25;
+    deliver(sample);
+    IOSleep(8);
+  }
+}
+
 extern "C" void gts7l_pen_stroke(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ms) {
   auto scaled = [](uint32_t pixel) { return static_cast<uint16_t>(pixel * PEN_WIDTH / 1600); };
   const uint16_t from[] = {scaled(x0), scaled(y0)}, to[] = {scaled(x1), scaled(y1)};
   const int steps = static_cast<int>(max(ms / 8, 2u));
   struct pen_sample sample;
   for (int i = 0; pen_stroke(&sample, i, steps, from, to); i++) { deliver(sample); IOSleep(8); }
+}
+
+// 停在屏幕中央上方，或者离开。用来检查手掌的触摸是否被忽略
+extern "C" void gts7l_pen_hover(bool on) {
+  struct pen_sample sample = {};
+  sample.near = on;
+  sample.x = PEN_WIDTH / 2;
+  sample.y = PEN_HEIGHT / 2;
+  sample.distance = 40;
+  deliver(sample);
 }
 
 extern "C" void gts7l_cover(bool closed) {

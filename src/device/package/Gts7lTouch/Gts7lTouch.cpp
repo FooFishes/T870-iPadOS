@@ -12,6 +12,9 @@
 //       t秒:横.纵          点一下
 //       t秒:横.纵.横.纵[.毫秒]   从一处划到另一处，默认 200 毫秒
 //       t秒:p横.纵.横.纵[.毫秒]  用手写笔画一笔（Gts7lPen）
+//       t秒:p横.纵          手写笔悬停在这里，按一下侧键
+//       t秒:n1、t秒:n0      手写笔靠近并停住、离开；靠近时手指不起作用
+//       t秒:n2             手指上滑到一半时手写笔靠近，这次滑动应当取消
 //       t秒:c1、t秒:c0      合上、打开保护壳
 //       t秒:k按键          按一下实体按键：1 主屏幕，2 电源，4 音量上，8 音量下，12 两个一起按（旋转屏幕）
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -49,6 +52,8 @@ extern "C" void gts7l_screenshot(uint32_t number);   // Gts7lDisplay
 extern "C" bool gts7l_display_blank(void);           // 同上，屏幕是否已熄灭
 extern "C" void gts7l_buttons(uint8_t pressed);
 extern "C" void gts7l_pen_stroke(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ms);   // Gts7lPen
+extern "C" void gts7l_pen_button(uint32_t x, uint32_t y);
+extern "C" void gts7l_pen_hover(bool on);
 extern "C" void gts7l_cover(bool closed);
 extern "C" uintptr_t gts7l_event_driver_vtable[];   // IOHIDEventDriver 的虚函数表，由构建脚本绑定
 
@@ -198,10 +203,11 @@ void deliver(const struct nvt_contact *contacts, int count) {
   if (worthLogging(++reports)) LOG("report %llu: %d fingers", reports, count);   // 不记位置，屏幕键盘上的位置就是输入的内容
 }
 
-void slide(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ms) {
+void slide(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ms, bool penArrives = false) {
   const int steps = static_cast<int>(max(ms / 12, 1u)), dx = static_cast<int>(x1 - x0), dy = static_cast<int>(y1 - y0);
   for (int i = 0; i <= steps; i++) {
     struct nvt_contact c = {0, 5, static_cast<uint16_t>(static_cast<int>(x0) + dx * i / steps), static_cast<uint16_t>(static_cast<int>(y0) + dy * i / steps)};
+    if (penArrives && i == steps / 2) gts7l_pen_hover(true);
     deliver(&c, 1);
     wakeOnDoubleTap(&c, 1);
     IOSleep(12);
@@ -277,6 +283,12 @@ public:
     if (*at == ':' && at[1] == 'k') { at += 2; number(&key); }
     if (*at == ':' && at[1] == 'w') { at += 2; LOG("script at %u s, screenshot %u: typing", now, shots + 1); type(); shotDue = now + 5; advance(); return; }
     if (*at == ':' && at[1] == 'c') { at += 2; if (number(&key)) gts7l_cover(key != 0); key = 0; }
+    if (*at == ':' && at[1] == 'n') {
+      at += 2;
+      if (number(&key) && key == 2) { slide(800, 2550, 800, 1200, 400, true); gts7l_pen_hover(false); }
+      else gts7l_pen_hover(key != 0);
+      key = 0;
+    }
     const bool drawing = *at == ':' && at[1] == 'p';
     if (drawing) at++;
     if (drawing || *at == ':') do at++; while (count < 5 && number(&v[count]) && ++count && *at == '.');
@@ -284,6 +296,7 @@ public:
     if (key) { gts7l_buttons(static_cast<uint8_t>(key)); IOSleep(100); gts7l_buttons(0); }
     const bool inside = v[0] < TOUCH_WIDTH && v[2] < TOUCH_WIDTH && v[1] < TOUCH_HEIGHT && v[3] < TOUCH_HEIGHT;
     if (drawing && count >= 4 && inside) { gts7l_pen_stroke(v[0], v[1], v[2], v[3], count == 5 ? v[4] : 400); count = 0; }
+    if (drawing && count == 2 && inside) { gts7l_pen_button(v[0], v[1]); count = 0; }
     if (count == 2 && inside) slide(v[0], v[1], v[0], v[1], 72);
     // 第三个数是连续点按的次数
     if (count == 3 && inside) for (uint32_t i = 0; i < v[2] && i < 5; i++) { slide(v[0], v[1], v[0], v[1], 72); IOSleep(100); }

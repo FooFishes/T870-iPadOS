@@ -143,6 +143,8 @@ artwork-display-gamut = "sRGB"
 # 没有主屏幕按钮，用上滑手势
 [adt.buttons.u32]
 home-button-type = 2
+# 有这一项时 MobileGestalt 才报告机器有霍尔传感器，backboardd 才处理保护壳的合上和打开（package/Gts7lPen）。系统只看它是否存在
+function-button_halleffect = 1
 
 [adt.buttons.strings]
 button-names = ["hold", "voldown", "volup"]
