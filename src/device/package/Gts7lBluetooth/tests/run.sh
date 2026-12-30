@@ -19,10 +19,15 @@ driver() {
   for name in "$tree/Gts7lBluetooth" "$tree/SerialPort" bluetooth_driver_test; do ${CXX:-g++} -std=gnu++20 $flags -c "$name.cpp" -o "$work/$(basename "$name").o" & jobs+=($!); done
   for name in "${jobs[@]}"; do wait "$name"; done
   ${CXX:-g++} -fsanitize=address,undefined -pthread "$work"/{BluetoothProtocol,Gts7lBluetooth,SerialPort,bluetooth_driver_test}.o -o "$work/driver"
-  jobs=()
-  for name in $("$work/driver"); do { "$work/driver" "$name" > "$work/$name.txt" 2>&1 || { echo "$name: FAILED"; cat "$work/$name.txt"; exit 1; }; } & jobs+=($!); done
-  for name in "${jobs[@]}"; do wait "$name" || result=1; done
-  [ $result = 0 ] && echo "整个驱动：${#jobs[@]} 个情形通过"
+  # 每次四个。每个最多 20 秒，正常时不到 1 秒
+  read -ra parts <<< "$("$work/driver")"
+  local at
+  for ((at = 0; at < ${#parts[@]}; at += 4)); do
+    jobs=()
+    for name in "${parts[@]:at:4}"; do { timeout 20 "$work/driver" "$name" > "$work/$name.txt" 2>&1 || { echo "$name: FAILED"; cat "$work/$name.txt"; exit 1; }; } & jobs+=($!); done
+    for name in "${jobs[@]}"; do wait "$name" || result=1; done
+  done
+  [ $result = 0 ] && echo "整个驱动：${#parts[@]} 个情形通过"
   return $result
 }
 result=0

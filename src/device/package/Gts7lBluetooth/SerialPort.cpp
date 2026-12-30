@@ -23,7 +23,7 @@ enum : unsigned {
 constexpr unsigned dmaTx = 0xc30, dmaRx = 0xd30;                 // 发送和接收各有一组同样的寄存器
 enum : unsigned { dmaLow = 0, dmaHigh = 4, dmaAttribute = 8, dmaLength = 0xc, dmaStatus = 0x10, dmaClear = 0x14, dmaEnable = 0x1c, dmaReceived = 0x24, dmaReset = 0x28 };
 constexpr uint32_t protocolSerial = 2, startCommand = 1u << 27, manageFlow = 1u << 7, cancelCommand = 1u << 2, cancelDone = 1u << 4;
-constexpr uint32_t abortCommand = 1u << 1, abortDone = 1u << 5, sendActive = 1u << 0;
+constexpr uint32_t abortCommand = 1u << 1, abortDone = 1u << 5, sendActive = 1u << 0, receiveActive = 1u << 12;
 constexpr uint32_t dmaDone = 1u << 0, dmaEnd = 1u << 1, dmaBusError = 1u << 2, dmaResetDone = 1u << 3;
 constexpr unsigned rxOffset = 4096;                              // 缓冲区前半发送，后半接收
 }  // namespace
@@ -102,21 +102,18 @@ void SerialPort::waitForBytes() {
   engine.write(dmaRx + dmaHigh, static_cast<uint32_t>(at >> 32));
   engine.write(dmaRx + dmaAttribute, 0);
   engine.write(dmaRx + dmaLength, batch);
+  listening = true;
 }
 
-void SerialPort::stopReceiving() {
-  engine.write(receiveStatusClear, ~0u);
-  engine.write(receiveControl, cancelCommand);
-  for (int i = 0; i < 100 && !(engine.read(receiveStatus) & cancelDone); i++) IODelay(10);
-  engine.write(dmaRx + dmaReset, 1);
-  for (int i = 0; i < 100 && !(engine.read(dmaRx + dmaStatus) & dmaResetDone); i++) IODelay(10);
-  engine.write(dmaRx + dmaClear, ~0u);
-  engine.write(receiveStatusClear, ~0u);
+// 还没有把缓冲区交给 DMA 时，它写不到我们的内存，不必确认
+bool SerialPort::stopReceiving() {
+  if (stop(true)) listening = false;
+  return !listening;
 }
 
 bool SerialPort::setSpeed(uint32_t baud) {
   const bool fast = baud > 115200;
-  stopReceiving();
+  if (!stopReceiving()) { deaf = true; return false; }
   // 115200 × 16 × 4 = 7.3728 MHz；3200000 × 16 = 51.2 MHz
   if (fast ? !setClock(samples == 16 ? 64 : 128, 375) : !setClock(384, 15625)) return false;
   const uint32_t divider = (fast ? 1 : 64 / samples) << 4 | 1;
@@ -135,34 +132,39 @@ bool SerialPort::waitFor(unsigned offset, uint32_t bit) {
   return engine.read(offset) & bit;
 }
 
-// 让正在进行的发送停下来，确认引擎和 DMA 都空闲以后才返回 true。先取消，不行再中止，然后复位发送用的 DMA：
-// 次序和期限来自 Linux 的 qcom_geni_serial_stop_tx_dma 和 geni_i2c_tx_fsm_rst，本机的 Gts7lTouch/I2cBus.cpp 也是这样
-bool SerialPort::stopSending() {
-  if (engine.read(engineState) & sendActive) {
-    engine.write(sendStatusClear, ~0u);
-    engine.write(sendControl, cancelCommand);
-    if (!waitFor(sendStatus, cancelDone)) {
-      engine.write(sendControl, abortCommand);
-      waitFor(sendStatus, abortDone);
+// 让正在进行的发送或接收停下来，确认引擎和 DMA 都空闲以后才返回 true。先取消，不行再中止，然后复位这一边的 DMA：
+// 次序和期限来自 Linux 的 qcom_geni_serial_stop_tx_dma、qcom_geni_serial_stop_rx_dma 和 geni_i2c_tx_fsm_rst，本机的 Gts7lTouch/I2cBus.cpp 也是这样
+bool SerialPort::stop(bool receiving) {
+  const unsigned control = receiving ? receiveControl : sendControl, status = receiving ? receiveStatus : sendStatus;
+  const unsigned clear = receiving ? receiveStatusClear : sendStatusClear, dma = receiving ? dmaRx : dmaTx;
+  const uint32_t active = receiving ? receiveActive : sendActive;
+  if (engine.read(engineState) & active) {
+    engine.write(clear, ~0u);
+    engine.write(control, cancelCommand);
+    waitFor(status, cancelDone);
+    if (engine.read(engineState) & active) {
+      engine.write(control, abortCommand);
+      waitFor(status, abortDone);
     }
   }
-  engine.write(dmaTx + dmaClear, ~0u);
-  engine.write(dmaTx + dmaReset, 1);
-  const bool reset = waitFor(dmaTx + dmaStatus, dmaResetDone);
-  const bool idle = reset && !(engine.read(engineState) & sendActive);
-  if (!idle) logState("the sender did not stop");
-  engine.write(dmaTx + dmaClear, ~0u);
-  engine.write(sendStatusClear, ~0u);
+  engine.write(dma + dmaClear, ~0u);
+  engine.write(dma + dmaReset, 1);
+  const bool reset = waitFor(dma + dmaStatus, dmaResetDone);
+  const bool idle = reset && !(engine.read(engineState) & active);
+  if (!idle) logState(receiving ? "the receiver did not stop" : "the sender did not stop");
+  engine.write(dma + dmaClear, ~0u);
+  engine.write(clear, ~0u);
   return idle;
 }
 
 bool SerialPort::recover() {
-  if (stuck && stopSending()) { stuck = false; inFlight = 0; }
-  return !stuck;
+  if (inFlight) { stuck = !stop(false); if (!stuck) inFlight = 0; }
+  if (deaf) deaf = !stopReceiving();
+  return !failed();
 }
 
 bool SerialPort::begin(const uint8_t *data, unsigned length) {
-  if (stuck || inFlight || !length || length > batch) return false;
+  if (failed() || inFlight || !length || length > batch) return false;
   memcpy(bytes, data, length);
   barrier();
   engine.write(sendStatusClear, ~0u);
@@ -189,7 +191,7 @@ bool SerialPort::sending() {
   // 引擎还在读缓冲区，不能接着放下一个包。这里就让它停下，免得一直占着总线
   stuck = true;
   logState("send");
-  const bool stopped = stopSending();
+  const bool stopped = stop(false);
   LOG("a packet of %u bytes was not sent: %s, the sender %s", inFlight, refused ? "bus error" : "timeout", stopped ? "stopped" : "is still busy");
   return false;
 }
@@ -201,9 +203,17 @@ bool SerialPort::send(const uint8_t *data, unsigned length) {
 }
 
 unsigned SerialPort::receive(uint8_t *data) {
+  if (deaf) return 0;
   const uint32_t state = engine.read(dmaRx + dmaStatus);
   if (!(state & (dmaDone | dmaEnd | dmaBusError))) return 0;
-  if (state & dmaBusError) logState("receive");
+  if (state & dmaBusError) {
+    // 这一批的内容和长度都不可信。丢掉以后接不上原来的包，所以不在这里重新开始接收，见 failed
+    deaf = true;
+    logState("receive");
+    const bool stopped = stopReceiving();
+    LOG("a batch was dropped: bus error, the receiver %s", stopped ? "stopped" : "is still busy");
+    return 0;
+  }
   unsigned length = engine.read(dmaRx + dmaReceived) & 0xffffff;
   if (length > batch) length = batch;
   barrier();

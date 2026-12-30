@@ -51,6 +51,7 @@ struct Chip {
   bool on = false, fast = false, dead = false;                     // dead：不再回答
   bool scanning = false;                                           // 不断发来 40 字节的事件，直到复位
   unsigned starts = 0, resets = 0, commands = 0, unanswered = 0;   // unanswered：不回答接下来的几次复位
+  Bytes refusal;                                                   // 不为空时，用这个事件回答下一次复位，芯片没有真的复位
   uint64_t delay = 200;                                            // 收到命令多久以后回答，微秒
   uint64_t gap = 0;                                                // 一个包发到一半时停顿多久
   std::deque<std::pair<uint64_t, uint8_t>> out;                    // 每个字节什么时候到达
@@ -66,7 +67,7 @@ struct Chip {
     say(event, after);
   }
   void power(bool to) {
-    if (to && !on) { *this = {.on = true, .dead = dead, .starts = starts + 1, .resets = resets, .commands = commands, .unanswered = unanswered, .delay = delay, .gap = gap}; }
+    if (to && !on) { *this = {.on = true, .dead = dead, .starts = starts + 1, .resets = resets, .commands = commands, .unanswered = unanswered, .refusal = refusal, .delay = delay, .gap = gap}; }
     if (!to) { on = scanning = false; out.clear(); }
   }
   void feed(uint8_t byte, bool atFast) {
@@ -79,6 +80,7 @@ struct Chip {
     if (opcode == QCA_PATCH) { if (p[5] != QCA_SEGMENT) complete(opcode, {0, QCA_SEND}, delay); return; }
     if (opcode == QCA_SPEED) { fast = true; return; }
     if (opcode == BT_READ_VERSION) return complete(opcode, {0, 11, 0, 0, 11, 0x1d, 0, 0xee, 0x5d}, delay);
+    if (opcode == BT_RESET && !refusal.empty()) { say(refusal, delay); refusal.clear(); return; }
     if (opcode == BT_RESET) { resets++; scanning = false; if (unanswered) { unanswered--; return; } }
     if (opcode == BT_LE_SCAN) { scanning = p[4]; nextScan = scheduler.now; }
     complete(opcode, {0}, delay);
@@ -94,14 +96,20 @@ struct Engine {
   bool active = false, fast = false, receiving = false;
   bool stuck = false, busError = false;                            // 对方一直不让发；下一次发送时 DMA 出错
   bool cancels = true, aborts = true, resets = true;               // 这几种停止的办法有没有用
+  bool reading = false, busErrorIn = false;                        // 接收的命令正在进行；接收的 DMA 出错，直到它被复位
+  bool cancelsIn = true, abortsIn = true, resetsIn = true;
   unsigned reused = 0;                                             // 引擎还在读缓冲区的时候，内容或者命令被改了
-  uint32_t status = 0, dma = 0, dmaIn = 0, received = 0, length = 0;
+  unsigned overlapped = 0;                                         // 接收还没有停下，就又开始一次，或者改了速率
+  uint64_t accesses = 0, moment = 0;                               // 时间没有前进时读写了多少次寄存器
+  uint32_t status = 0, dma = 0, statusIn = 0, dmaIn = 0, received = 0, length = 0;
   uint64_t done = 0, slow = 0;                                     // slow：每个包多用多少微秒
   Bytes sending;
 
   void feed(size_t count) { for (size_t i = 0; i < count; i++) chip.feed(sending[i], fast); }
   void stop(uint32_t bit) { if (active) { feed(length / 2); active = false; } status |= bit; }
   void advance() {
+    if (moment != scheduler.now) { moment = scheduler.now; accesses = 0; }
+    limit(accesses, 10000, "registers without waiting");
     chip.advance();
     if (active && !sending.empty() && memcmp(shared, sending.data(), length)) { reused++; sending.assign(shared, shared + length); }
     if (active && !sending.empty() && !stuck && scheduler.now >= done) {
@@ -113,15 +121,19 @@ struct Engine {
   uint32_t read(unsigned offset) {
     advance();
     switch (offset) {
-    case 0x40: return active;
+    case 0x40: return active | reading << 12;
     case 0x68: return 0x203;
     case 0xe28: return 0x20204800;
     case 0x610: return status;
-    case 0x640: return 1u << 4;
+    case 0x640: return statusIn;
     case 0xc40: return dma;
     case 0xd54: return received;
     case 0xd40:
-      if (receiving && !chip.out.empty() && chip.out.front().first <= scheduler.now) {
+      if (receiving && busErrorIn) {                                // 留下的内容恰好像一个完整的回答
+        static const uint8_t rest[] = {4, 0x0e, 4, 1, BT_READ_ADDRESS & 0xff, BT_READ_ADDRESS >> 8, 0};
+        memcpy(shared + 4096, rest, received = sizeof rest);
+        dmaIn |= 4;
+      } else if (receiving && !chip.out.empty() && chip.out.front().first <= scheduler.now) {
         for (received = 0; received < 2048 && !chip.out.empty() && chip.out.front().first <= scheduler.now; chip.out.pop_front()) shared[4096 + received++] = chip.out.front().second;
         receiving = false; dmaIn |= 3;
       }
@@ -139,9 +151,15 @@ struct Engine {
     case 0xc3c: sending.assign(shared, shared + length); done = scheduler.now + slow + length * 10ull * 1000000 / (fast ? 3200000 : 115200); break;
     case 0xc44: dma &= ~value; break;
     case 0xc58: if (resets) { dma |= 8; } break;
-    case 0xd3c: receiving = true; dmaIn = 0; break;
+    case 0x630: overlapped += reading; reading = true; break;
+    case 0x634:
+      if ((value & 4) && cancelsIn) { reading = false; statusIn |= 1 << 4; }
+      if ((value & 2) && abortsIn) { reading = false; statusIn |= 1 << 5; }
+      break;
+    case 0x648: statusIn &= ~value; break;
+    case 0xd3c: overlapped += receiving; receiving = true; dmaIn = 0; break;
     case 0xd44: dmaIn &= ~value; break;
-    case 0xd58: dmaIn |= 8; receiving = false; break;
+    case 0xd58: if (resetsIn) { dmaIn |= 8; receiving = busErrorIn = false; } break;
     }
   }
 } engine;
@@ -152,7 +170,7 @@ uint32_t readRegister(uint64_t address) {
 }
 void writeRegister(uint64_t address, uint32_t value) {
   if (address >= 0x998000 && address < 0x99c000) engine.write(static_cast<unsigned>(address - 0x998000), value);
-  if (address == 0x117738) engine.fast = value == 64;
+  if (address == 0x117738) { engine.fast = value == 64; engine.overlapped += engine.reading || engine.receiving; }
   if (address == 0xf54c004) chip.power(value & 2);
 }
 
@@ -188,7 +206,7 @@ void normal() {
   after(50);
   CHECK(answers(clients[0], BT_RESET) == 1 && answers(clients[0], BT_READ_VERSION) == 1 && clients[0].packets.size() == 2 && join(2) == EBUSY);
   after(61000);
-  CHECK(logged("rounds in a minute") == 1 && chip.starts == 1 && !engine.reused);
+  CHECK(logged("rounds in a minute") == 1 && chip.starts == 1 && !engine.reused && !engine.overlapped);
 }
 
 // 一个包没有发完。芯片只收到一半，所以要重新启动它，并告诉系统；期间不能再碰缓冲区
@@ -226,6 +244,49 @@ void unstoppable(bool resets) {
   CHECK(!join(3) && !put(3, command(BT_READ_VERSION)));
   after(100);
   CHECK(answers(clients[1], BT_READ_VERSION) == 1 && clients[1].packets.size() == 1);
+}
+
+// 接收的 DMA 出错。这一批不能交给系统，而且不知道下一个包从哪里开始，所以也要重新启动芯片。这时可能正好有一个包在发送
+void garbled(bool cancels) {
+  boot();
+  CHECK(!join(1) && !put(1, command(BT_READ_VERSION)));
+  after(50);
+  CHECK(clients[0].packets.size() == 1);
+  engine.slow = 40000; engine.cancelsIn = cancels;
+  CHECK(!put(1, command(BT_READ_ADDRESS)));
+  after(5);
+  CHECK(engine.active);
+  engine.busErrorIn = true;
+  after(20);
+  engine.slow = 0;
+  after(10000);
+  CHECK(!answers(clients[0], BT_READ_ADDRESS) && !engine.overlapped && !engine.reused);
+  CHECK(chip.starts == 2 && errors(clients[0]) == 1);
+  CHECK(!put(1, command(BT_READ_VERSION)));
+  after(50);
+  CHECK(answers(clients[0], BT_READ_VERSION) == 2 && clients[0].packets.size() == 3);
+}
+
+// 接收停不下来：DMA 可能还在写缓冲区。不能再开始一次接收，也不能改速率，整个接口停用，以后好了再恢复
+void overrun(bool cancels) {
+  boot();
+  CHECK(!join(1));
+  engine.busErrorIn = true; engine.cancelsIn = engine.abortsIn = cancels; engine.resetsIn = false;
+  after(8000);
+  CHECK(!engine.overlapped && chip.starts == 1 && errors(clients[0]) == 1 && clients[0].packets.size() == 1 && put(1, command(BT_READ_ADDRESS)) == EIO);
+  engine.busErrorIn = false; engine.cancelsIn = engine.abortsIn = engine.resetsIn = true;
+  after(70000);
+  CHECK(!put(1, command(BT_READ_VERSION)));
+  after(50);
+  CHECK(answers(clients[0], BT_READ_VERSION) == 1 && !engine.overlapped);
+}
+
+// 开机时就停不下来：第二次设置速率要报告失败，不能当成已经换好
+void speed() {
+  engine.cancelsIn = engine.abortsIn = engine.resetsIn = false;
+  gts7l_bluetooth_start();
+  after(30000);
+  CHECK(!engine.overlapped && !logged("interface registered") && logged("not started") == 1);
 }
 
 // 每次重启以后很快又出错：每分钟最多重启一轮
@@ -306,6 +367,25 @@ void deaf() {
   CHECK(chip.starts == 2 && clients.back().packets.size() == 1 && answers(clients.back(), BT_READ_VERSION) == 1);
 }
 
+// 芯片没有复位成功：拒绝，回答里没有结果，或者只说已经开始。这时没有分界，也要重启芯片，不能接着发新的连接的命令
+void refused() {
+  static const Bytes ways[] = {{4, 0x0e, 4, 1, 3, 0x0c, 0x0c}, {4, 0x0f, 4, 0x0c, 1, 3, 0x0c}, {4, 0x0e, 3, 1, 3, 0x0c}, {4, 0x0f, 4, 0, 1, 3, 0x0c}};
+  boot();
+  uint32_t unit = 0;
+  for (const Bytes &way : ways) {
+    const unsigned before = chip.starts, resets = chip.resets;
+    CHECK(!join(++unit) && !put(unit, command(BT_LE_SCAN, {1, 0})));
+    after(20);
+    chip.refusal = way;
+    leave(unit);
+    CHECK(!join(++unit) && !put(unit, command(BT_READ_VERSION)));
+    after(6000);
+    CHECK(chip.starts == before + 1 && chip.resets > resets && clients.back().packets.size() == 1 && answers(clients.back(), BT_READ_VERSION) == 1);
+    leave(unit);
+    after(61000);
+  }
+}
+
 // 复位没有回答，重启芯片也没有用：已经连上的新连接要知道
 void dead() {
   boot();
@@ -328,7 +408,8 @@ int main(int, char **arguments) {
   static const struct { const char *name; void (*run)(); } all[] = {
     {"normal", normal}, {"timeout", [] { unsent(false, true); }}, {"bus", [] { unsent(true, true); }}, {"abort", [] { unsent(false, false); }},
     {"busy", [] { unstoppable(false); }}, {"dma", [] { unstoppable(true); }}, {"again", again}, {"reconnect", reconnect}, {"abandoned", abandoned},
-    {"full", full}, {"deaf", deaf}, {"dead", dead}, {"memory", memory},
+    {"garbled", [] { garbled(true); }}, {"garbled-abort", [] { garbled(false); }}, {"overrun", [] { overrun(false); }}, {"overrun-dma", [] { overrun(true); }}, {"speed", speed},
+    {"full", full}, {"deaf", deaf}, {"refused", refused}, {"dead", dead}, {"memory", memory},
   };
   for (const auto &one : all) {
     if (arguments[1] && strcmp(arguments[1], one.name)) continue;

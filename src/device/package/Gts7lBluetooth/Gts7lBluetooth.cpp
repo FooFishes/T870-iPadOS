@@ -323,13 +323,13 @@ bool deliver(const uint8_t *packet, uint32_t length) {
 constexpr struct bt_relay_port relayPort = {.from_system = fromSystem, .from_chip = fromChip, .sending = sending, .send = send, .deliver = deliver};
 struct bt_relay relay;
 
-// 有包没有发完，或者芯片不再回答：停止收发，重启芯片，再告诉系统要重新初始化。重启不成功，或者不到一分钟又出错，就一直停用，
+// 有包没有发完、没有收好，或者芯片没有复位成功：停止收发，重启芯片，再告诉系统要重新初始化。重启不成功，或者不到一分钟又出错，就一直停用，
 // 此后有人想用时再试。每分钟最多试一轮
 uint64_t nextRepair;
 void repair() {
   // 前一个连接已经结束，后一个的命令还没有发给芯片：重启成功就等于划清了界限，后一个不需要知道
   const bool between = relay.clearing && !broken;
-  LOG("restarting the chip: %s", port.failed() ? "a packet was not sent" : broken ? "trying again" : "it did not answer a reset");
+  LOG("restarting the chip: %s", port.failed() ? "the serial port failed" : broken ? "trying again" : "it did not confirm a reset");
   IOLockLock(lock);
   wanted = false;
   if (!between) { broken = true; queueHead = queueTail = 0; outgoing.have = 0; }
@@ -357,7 +357,7 @@ void repair() {
     const uint32_t peak = queuePeak, waits = queueWaits, longest = queueLongest;
     IOLockUnlock(lock);
     if (fresh) bt_relay_restart(&relay);
-    if (!broken ? port.failed() || relay.silent : again && milliseconds() >= nextRepair) repair();
+    if (!broken ? port.failed() || relay.failed : again && milliseconds() >= nextRepair) repair();
     const uint64_t now = milliseconds();
     const uint32_t wait = bt_relay_step(&relay, &relayPort, now);
     if (now >= nextReport) {

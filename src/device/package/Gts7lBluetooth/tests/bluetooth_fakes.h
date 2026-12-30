@@ -1,5 +1,6 @@
 // 让整个蓝牙驱动在电脑上运行：内核函数、串口引擎和芯片都由这里模仿。
-// 时间是模拟的，只在睡眠和等待时往前走；几个线程轮流运行，同一时刻只有一个，所以每次的结果都一样，也不用真的等
+// 时间是模拟的，只在睡眠和等待时往前走；几个线程轮流运行，同一时刻只有一个，所以每次的结果都一样，也不用真的等。
+// 驱动卡在循环里也是一种失败：下面的操作都有次数上限（limit），到了就结束，不会一直占用内存
 #pragma once
 #include <errno.h>
 #include <stddef.h>
@@ -19,6 +20,7 @@
 
 [[noreturn]] void failed(int line, const std::string &what);
 #define CHECK(x) do { if (!(x)) failed(__LINE__, #x); } while (0)
+inline void limit(uint64_t &count, uint64_t most, const char *what) { if (++count > most) failed(__LINE__, std::string("too many times: ") + what); }
 
 // ---- 时间和线程 ----
 
@@ -30,6 +32,7 @@ struct Scheduler {
   std::mutex mutex;
   std::condition_variable changed;
   unsigned locks = 0;                                              // 拿着锁的时候不应该睡眠
+  uint64_t blocks = 0;
   void start(void (*body)(void *, int)) {
     std::unique_lock guard(mutex);
     Task *task = &tasks.emplace_back();
@@ -39,6 +42,7 @@ struct Scheduler {
   // 睡到 until，或者被叫醒
   void block(uint64_t until) {
     CHECK(!locks);
+    limit(blocks, 2000000, "sleep");
     std::unique_lock guard(mutex);
     Task *self = current;
     self->wake = self->woken ? now : until;
@@ -71,6 +75,8 @@ inline int kernel_thread_start(void (*body)(void *, wait_result_t), void *, thre
 inline void thread_deallocate(thread_t) {}
 
 template <class... A> void IOLog(const char *format, A... a) {
+  static uint64_t count;
+  limit(count, 20000, "log");
   char line[512];
   snprintf(line, sizeof line, format, a...);
   lines.push_back(line);
