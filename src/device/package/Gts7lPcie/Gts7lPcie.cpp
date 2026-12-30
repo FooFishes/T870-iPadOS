@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: MIT
+// SM-T870 的 0 号 PCIe 控制器，另一端是 Wi-Fi 芯片 QCA6390。
+//
+// 启动参数 gts7l-pcie，数字越大走得越远：
+//   0 或没有   不接触硬件
+//   1          读供电、引脚、时钟的状态，什么都不改
+//   2          另外给网卡和总线供电
+//   3          另外打开控制器的电源和时钟，初始化 PHY
+//   4          另外启动网卡，建立链路，读出它的编号
+//   5          另外给网卡分配地址，读它自己的寄存器
+//
+// CX 供电的档位由引导程序设好，存储、显示和 GPU 都靠它，这里只读不改。
+// 每一步开始前先写一行日志。寄存器访问出错会使内核停止，最后一行日志就是停下的位置。
+#include <kern/thread.h>
+#include <pexpert/pexpert.h>
+#include "Rpmh.h"
+
+#define LOG(format, ...) IOLog("Gts7lPcie: " format "\n", ##__VA_ARGS__)
+
+extern "C" void gts7l_clock_vote(uint32_t bits);  // Gts7lPlatform
+
+namespace {
+Rpmh rpmh;
+Registers clocks, control, phy, port, configuration, device;
+
+// 数值来自本机设备树的 qcom,pcie@1c00000 和 qcom,cnss-qca6490
+constexpr uint64_t clocksBase = 0x100000, controlBase = 0x1c00000, phyBase = 0x1c06000, portBase = 0x60000000, configurationBase = 0x60100000,
+                   memoryBase = 0x60300000, memoryEnd = 0x64000000;
+
+struct Rail { const char *name, *use; uint32_t millivolts; };
+constexpr Rail portRails[] = {{"ldoa5", "PHY", 880}, {"ldoa9", "PHY PLL", 1200}};
+constexpr Rail radioRails[] = {
+  {"smpa6", "core", 950}, {"smpa4", "io", 1800}, {"smpa5", "radio 1", 2040}, {"smpc8", "radio 2", 1350}, {"ldoc5", "antenna switch", 1800},
+};
+struct Bus { const char *name; uint32_t bytes; };
+constexpr Bus buses[] = {{"SN6", 8}, {"SN9", 16}, {"SN12", 16}};
+constexpr uint32_t averageBandwidth = 500000, peakBandwidth = 800000;
+
+// 引脚控制器每个引脚一页。北区和南区的位置不同
+struct Pin { const char *name; uint64_t address; };
+constexpr Pin reset = {"PERST", 0xf900000 + 79 * 0x1000}, clockRequest = {"CLKREQ", 0xf900000 + 80 * 0x1000}, wake = {"WAKE", 0xf900000 + 81 * 0x1000},
+              radioEnable = {"WLAN_EN", 0xf500000 + 90 * 0x1000};
+enum : uint32_t { pullDown = 1, pullUp = 3, firstFunction = 1u << 2, strength16 = 7u << 6, outputEnabled = 1u << 9 };
+
+enum ClockRegister : unsigned {
+  coreReset = 0x6b000, powerSwitch = 0x6b004, auxiliarySource = 0x6b038, phyReset = 0x6c01c, referenceSource = 0x6f014, phyReference = 0x6f02c,
+  radioReference = 0x8c004, memoryUnit = 0x8d058, networkUnit = 0x9000c,
+};
+enum ControlRegister : unsigned {
+  systemControl = 0x00, powerManagement = 0x20, phyControl = 0x40, resetControl = 0x174, writeHalt = 0x1a8, training = 0x1b0,
+  portAddress = 0x350, spaceSize = 0x358, translationAddress = 0x634, deviceType = 0x1000,
+};
+enum PortRegister : unsigned {
+  identity = 0x00, command = 0x04, classCode = 0x08, firstWindow = 0x10, busNumbers = 0x18, linkCapabilities = 0x7c, linkStatus = 0x80,
+  linkControl2 = 0xa0, protection = 0x8bc, translation = 0x1000,
+};
+constexpr unsigned phyStatus = 0x814;
+
+bool configure(const Pin &pin, uint32_t mode, int level) {
+  Registers page;
+  if (!page.adopt(mapPhysical(pin.address, 0x1000, 0))) return false;
+  if (level >= 0) page.write(4, level ? 2 : 0);
+  page.write(0, mode);
+  LOG("%s %03x level %x", pin.name, page.read(0), page.read(4));
+  page.release();
+  return true;
+}
+
+void logPin(const Pin &pin) {
+  Registers page;
+  if (page.adopt(mapPhysical(pin.address, 0x1000))) LOG("%s %03x level %x", pin.name, page.read(0), page.read(4));
+  page.release();
+}
+
+void logRail(const char *name) {
+  struct command_entry entry;
+  uint32_t level = 0, on = 0;
+  if (!rpmh.find(name, &entry)) return LOG("%s is not in the command database", name);
+  const bool read = rpmh.read(entry.address, &level) && rpmh.read(entry.address + 4, &on);
+  LOG("%s at %05x: %s %u, on %x", name, entry.address, read ? "level" : "no answer", level, on);
+}
+
+void logState() {
+  LOG("switch %08x resets %x %x, aux %08x/%08x, reference %08x/%08x %08x, clock reference %08x, units %08x %08x, votes %08x %08x", clocks.read(powerSwitch),
+      clocks.read(coreReset), clocks.read(phyReset), clocks.read(auxiliarySource), clocks.read(auxiliarySource + 4), clocks.read(referenceSource),
+      clocks.read(referenceSource + 4), clocks.read(phyReference), clocks.read(radioReference), clocks.read(memoryUnit), clocks.read(networkUnit),
+      clocks.read(0x52008), clocks.read(0x52018));
+}
+
+template <unsigned N> bool supply(const Rail (&rails)[N]) {
+  RpmhCommand commands[2 * N];
+  for (unsigned i = 0; i < N; i++) {
+    struct command_entry entry;
+    if (!rpmh.find(rails[i].name, &entry)) { LOG("%s is not in the command database", rails[i].name); return false; }
+    commands[2 * i] = {entry.address, rails[i].millivolts};
+    commands[2 * i + 1] = {entry.address + 4, 1};
+  }
+  const bool ok = rpmh.write(commands, 2 * N);
+  for (const Rail &rail : rails) logRail(rail.name);
+  LOG("%s supplies: %s", rails[0].use, ok ? "on" : "NOT confirmed");
+  return ok;
+}
+
+bool openBuses() {
+  for (const Bus &bus : buses) {
+    struct command_entry entry;
+    const uint32_t vote = rpmh.find(bus.name, &entry) ? bus_vote(&entry, bus.bytes, averageBandwidth, peakBandwidth) : 0;
+    const RpmhCommand command = {entry.address, vote};
+    const bool ok = vote && rpmh.write(&command, 1);
+    LOG("bus %s at %05x: vote %08x %s", bus.name, vote ? entry.address : 0, vote, ok ? "accepted" : "FAILED");
+    if (!ok) return false;
+  }
+  return true;
+}
+
+// 等寄存器里的几位变成想要的值，最多 20 毫秒
+bool settles(const Registers &window, unsigned offset, uint32_t mask, uint32_t wanted, const char *what) {
+  for (int i = 0; i < 2000; i++) {
+    if ((window.read(offset) & mask) == wanted) return true;
+    IODelay(10);
+  }
+  LOG("%s did not settle: %08x", what, window.read(offset));
+  return false;
+}
+
+bool chooseSource(unsigned source, uint32_t setting, const char *what) {
+  clocks.write(source + 4, setting);
+  clocks.write(source, clocks.read(source) | 1);
+  return settles(clocks, source, 1, 0, what);
+}
+
+void change(const Registers &window, unsigned offset, uint32_t clear, uint32_t set) { window.write(offset, (window.read(offset) & ~clear) | set); }
+
+bool startController() {
+  change(clocks, powerSwitch, 1, 0);
+  if (!settles(clocks, powerSwitch, 1u << 31, 1u << 31, "power switch")) return false;
+  if (!(clocks.read(0x52018) & 1)) change(clocks, 0x52018, 0, 1);                        // 600 MHz 的 GPLL0，通常已经打开
+  // 辅助时钟 19.2 MHz，PHY 的参考时钟 100 MHz
+  if (!chooseSource(auxiliarySource, 1, "auxiliary clock") || !chooseSource(referenceSource, 1u << 8 | 11, "reference clock")) return false;
+  constexpr unsigned branches[] = {networkUnit, memoryUnit, radioReference, phyReference};
+  for (unsigned branch : branches) change(clocks, branch, 0, 1);
+  gts7l_clock_vote(0x2f);                                                                // 除 PHY 送来的时钟以外的五个
+  if (!settles(clocks, phyReference, 1u << 31, 0, "PHY reference")) return false;
+  clocks.write(coreReset, 1); clocks.write(phyReset, 1);
+  IOSleep(2);
+  clocks.write(coreReset, 0); clocks.write(phyReset, 0);
+  IOSleep(2);
+  logState();
+
+  LOG("controller registers");
+  control.write(deviceType, 4);                                                          // 根端口
+  change(control, phyControl, 1, 0);
+  // 空间设到最大，控制器才按完整的物理地址辨认自己的寄存器；设成 64 MiB 时它只看低 26 位，基址要写 0
+  control.write(spaceSize, 0); control.write(spaceSize + 4, 1u << 31);
+  control.write(portAddress, static_cast<uint32_t>(portBase)); control.write(portAddress + 4, 0);
+  control.write(translationAddress, static_cast<uint32_t>(portBase) + translation); control.write(translationAddress + 4, 0);
+  change(control, systemControl, 1u << 29, 0);
+  change(control, resetControl, 0, 1u << 4);
+  change(control, writeHalt, 0, 1u << 31);
+
+  LOG("PHY, %u values", pcie_phy_setup_count);
+  for (unsigned i = 0; i < pcie_phy_setup_count; i++) phy.write(pcie_phy_setup[i].offset, pcie_phy_setup[i].value);
+  gts7l_clock_vote(1u << 4);
+  if (!settles(phy, phyStatus, 1u << 6, 0, "PHY")) return false;
+  LOG("PHY ready, status %08x", phy.read(phyStatus));
+  return true;
+}
+
+// 把一段地址交给另一端：kind 4 是下一级总线的配置空间，0 是内存
+void translate(unsigned index, uint32_t kind, uint64_t from, uint64_t last, uint32_t target) {
+  const unsigned at = translation + 0x200 * index;
+  port.write(at + 0x08, static_cast<uint32_t>(from)); port.write(at + 0x0c, 0); port.write(at + 0x10, static_cast<uint32_t>(last));
+  port.write(at + 0x14, target); port.write(at + 0x18, 0);
+  port.write(at, kind); port.write(at + 4, 1u << 31);
+  settles(port, at + 4, 1u << 31, 1u << 31, "address window");
+}
+
+bool connectRadio() {
+  LOG("root port %08x class %08x link %08x", port.read(identity), port.read(classCode), port.read(linkCapabilities));
+  if (port.read(identity) == ~0u) return false;                                          // 访问没有落在控制器自己的寄存器上
+  change(port, protection, 0, 1);
+  port.write(firstWindow, 0); port.write(firstWindow + 4, 0);
+  change(port, classCode, 0xffffff00, 0x06040000);
+  change(port, linkControl2, 15, 1);                                                     // 设备树规定第一代速率
+  change(port, protection, 1, 0);
+  port.write(busNumbers, 0x00010100);
+  change(port, command, 0, 7);
+  translate(0, 4, configurationBase, configurationBase + 0xfff, config_target(1, 0, 0));
+  translate(1, 0, memoryBase, memoryEnd - 1, static_cast<uint32_t>(memoryBase));
+
+  if (!configure(radioEnable, pullUp | strength16 | outputEnabled, 1)) return false;
+  IOSleep(20);
+  if (!configure(reset, pullDown | outputEnabled, 1)) return false;
+  IOSleep(10);
+  change(control, training, 0, 1u << 8);
+  bool up = false;
+  int waited = 0;
+  for (; waited < 1000 && !up; waited += 5) { IOSleep(5); up = port.read(linkStatus) >> 29 & 1; }
+  LOG("link %s after %d ms, status %08x, state %08x", up ? "up" : "DOWN", waited, port.read(linkStatus), port.read(0x728));
+  return up;
+}
+
+void run(void *parameter, wait_result_t) {
+  const unsigned steps = static_cast<unsigned>(reinterpret_cast<uintptr_t>(parameter));
+  if (!isThisChip()) return LOG("not an SM8250");
+  LOG("step 1: state");
+  if (!rpmh.start() || !clocks.adopt(mapPhysical(clocksBase, 0xa0000, 0))) return LOG("cannot map the registers");
+  logState();
+  constexpr Pin pins[] = {reset, clockRequest, wake, radioEnable};
+  for (const Pin &pin : pins) logPin(pin);
+  logRail("cx.lvl");
+  for (const Rail &rail : portRails) logRail(rail.name);
+  for (const Rail &rail : radioRails) logRail(rail.name);
+  if (steps < 2) return;
+
+  LOG("step 2: supplies");
+  if (!configure(reset, pullDown | outputEnabled, 0) || !configure(clockRequest, pullUp | firstFunction, -1) || !configure(wake, pullUp, -1)) return;
+  if (!supply(portRails) || !supply(radioRails) || !openBuses() || steps < 3) return;
+
+  LOG("step 3: controller and PHY");
+  if (!control.adopt(mapPhysical(controlBase, 0x3000, 0)) || !phy.adopt(mapPhysical(phyBase, 0x1000, 0)) || !startController() || steps < 4) return;
+
+  LOG("step 4: link");
+  if (!port.adopt(mapPhysical(portBase, 0x2000, 0)) || !configuration.adopt(mapPhysical(configurationBase, 0x1000, 0)) || !connectRadio()) return;
+  LOG("device %08x class %08x subsystem %08x", configuration.read(identity), configuration.read(classCode), configuration.read(0x2c));
+  if (steps < 5 || configuration.read(identity) == ~0u) return;
+
+  LOG("step 5: device registers");
+  configuration.write(firstWindow, ~0u);
+  const uint32_t size = ~(configuration.read(firstWindow) & ~15u) + 1;
+  configuration.write(firstWindow, static_cast<uint32_t>(memoryBase)); configuration.write(firstWindow + 4, 0);
+  change(configuration, command, 0, 2);
+  LOG("window %08x, size %x, command %08x", configuration.read(firstWindow), size, configuration.read(command));
+  if (!device.adopt(mapPhysical(memoryBase, 0x1000, 0))) return;
+  LOG("host interface: length %x version %08x, chip %08x", device.read(0), device.read(8), device.read(0x224));
+}
+}  // namespace
+
+// 由 Gts7lPlatform 在 bsd_init 里调用
+extern "C" void gts7l_pcie_start(void) {
+  uint32_t steps = 0;
+  if (!PE_parse_boot_argn("gts7l-pcie", &steps, sizeof(steps)) || !steps) return;
+  thread_t thread;
+  if (kernel_thread_start(run, reinterpret_cast<void *>(static_cast<uintptr_t>(steps)), &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}

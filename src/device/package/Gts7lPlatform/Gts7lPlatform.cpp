@@ -211,9 +211,26 @@ extern "C" void gts7l_ufs_start (void);  // package/Gts7lUfs
 extern "C" void gts7l_touch_start (void);  // package/Gts7lTouch
 extern "C" void gts7l_gpu_start (void);  // package/Gts7lGpu
 extern "C" void gts7l_power_start (void);  // package/Gts7lPower
+extern "C" void gts7l_pcie_start (void);  // package/Gts7lPcie
+
+// GCC 的 0x152008：每一位代表应用处理器需要一个时钟。I2C 和 PCIe 各占几位，会同时改它
+static IOSimpleLock *voteLock;
+static volatile uint32_t *votes;
+
+extern "C" void gts7l_clock_vote (uint32_t bits)
+{
+  const IOInterruptState state = IOSimpleLockLockDisableInterrupt (voteLock);
+  *votes = *votes | bits;
+  __asm__ volatile ("dsb sy");
+  IOSimpleLockUnlockEnableInterrupt (voteLock, state);
+}
 
 extern "C" void gts7l_platform_start (void)
 {
+  constexpr vm_offset_t voteRegister = 0x152008;
+  voteLock = IOSimpleLockAlloc ();
+  votes = reinterpret_cast<volatile uint32_t *> (ml_io_map (voteRegister & ~PAGE_MASK, PAGE_SIZE) + (voteRegister & PAGE_MASK));
+
   unsigned value = 0;
   if (PE_parse_boot_argn ("ps-hold", &value, sizeof (value)) && value) {
     psHold = reinterpret_cast<volatile uint32_t *> (ml_io_map (value & ~PAGE_MASK, PAGE_SIZE) + (value & PAGE_MASK));
@@ -255,4 +272,5 @@ extern "C" void gts7l_platform_start (void)
   gts7l_last_start ();
   gts7l_touch_start ();
   gts7l_gpu_start ();
+  gts7l_pcie_start ();
 }

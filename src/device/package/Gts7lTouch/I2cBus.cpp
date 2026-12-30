@@ -4,10 +4,11 @@
 
 #define LOG(format, ...) IOLog("Gts7lI2c: " format "\n", ##__VA_ARGS__)
 
+extern "C" void gts7l_clock_vote(uint32_t bits);  // Gts7lPlatform
+
 namespace {
 // 地址写在这里而不在设备树里：上游生成系统用的设备树时，不接受 16 MiB 以下的寄存器地址
-constexpr uint64_t gccClocks = 0x117000, gccCore = 0x123000, gccVote = 0x152000;
-constexpr unsigned voteRegister = 0x008;
+constexpr uint64_t gccClocks = 0x117000, gccCore = 0x123000;
 struct Clock { const char *name; bool core; unsigned status, vote; };
 constexpr Clock sharedClocks[] = {
   {"core 2x", true, 0x008, 9}, {"core", true, 0x000, 8}, {"m-ahb", false, 0x004, 6}, {"s-ahb", false, 0x008, 7},
@@ -40,21 +41,21 @@ constexpr unsigned rxOffset = 2048;                                             
 }  // namespace
 
 bool I2cBus::openClocks() {
-  Registers main, core, vote;
-  bool ok = main.adopt(mapPhysical(gccClocks, 0x1000)) && core.adopt(mapPhysical(gccCore, 0x1000)) && vote.adopt(mapPhysical(gccVote, 0x1000, 0));
+  Registers main, core;
+  bool ok = main.adopt(mapPhysical(gccClocks, 0x1000)) && core.adopt(mapPhysical(gccCore, 0x1000));
   // 时钟源要是 19.2 MHz 的晶振，不分频；引导程序留下的就是这样
   if (ok && (main.read(settings.sourceConfig) & 0x71f) > 1) { LOG("unexpected clock source %08x", main.read(settings.sourceConfig)); ok = false; }
   auto open = [&](const Clock &c) {
     if (!ok) return;
     uint32_t value = 0;
-    vote.write(voteRegister, vote.read(voteRegister) | 1u << c.vote);
+    gts7l_clock_vote(1u << c.vote);
     // 硬件自动开关的时钟空闲时显示为关闭，不用等
     for (int i = 0; i < 200 && ((value = (c.core ? core : main).read(c.status)) & clockOff) && !(value & clockHardwareGated); i++) IODelay(5);
     if ((value & clockOff) && !(value & clockHardwareGated)) { LOG("clock %s did not start (%08x)", c.name, value); ok = false; }
   };
   for (const Clock &c : sharedClocks) open(c);
   open({"engine", false, settings.clockStatus, settings.clockVote});
-  main.release(); core.release(); vote.release();
+  main.release(); core.release();
   return ok;
 }
 
