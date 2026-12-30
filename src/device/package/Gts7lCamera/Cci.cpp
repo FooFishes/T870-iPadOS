@@ -29,6 +29,7 @@ bool resetController(unsigned i) {
   r.write(reset, resetAll);
   bool done = false;
   for (int wait = 0; wait < 1000 && !done; wait++) { done = take(r) & resetDone; if (!done) IODelay(10); }
+  r.write(mask, everything);                           // Linux 在复位之后才写。复位会不会清掉它没有写明，所以前后各写一次
   constexpr uint32_t timing[] = {0x26u << 16 | 0x38, 0x28u << 16 | 0x28, 0x16u << 16 | 0x23, 0x3e, 6u << 4 | 3};
   for (unsigned m = 0; m < 2; m++)
     for (unsigned at = 0; at < 5; at++) r.write(master(m, bitClock) + 4 * at, timing[at]);
