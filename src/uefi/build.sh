@@ -54,6 +54,7 @@ firmware() {
 }
 
 pack() {
+  rm -f "$OUT_DIR/$1" "$OUT_DIR/payload.txt"   # 中途失败时不留下上一次的结果
   [ -s "$DTB" ] || { echo "先运行 src/uefi/select-dtb.py 生成 $DTB"; exit 1; }
   # 系统需要一个设备唯一编号；用随机数，不用真实的芯片编号
   [ -s "$SEED" ] || head -c 4 /dev/urandom | od -An -tx1 | tr -d ' ' > "$SEED"
@@ -76,8 +77,10 @@ pack() {
 # 把设备层副本里的测试参数换成 $1
 kernel_args() {
   local default='"ps-hold=0xc264000", "autoreset=60", "gts7l-pmgr=1", "gts7l-ufs=1"'
-  grep -q "$default" "$OUT_DIR/device/board.toml"
-  sed -i "s/$default/$1/" "$OUT_DIR/device/board.toml"
+  grep -qF "$default" "$OUT_DIR/device/board.toml"
+  # 参数里可以有路径，斜杠等字符要先转义
+  sed -i "s/$default/$(printf '%s' "$1" | sed 's/[\\&\/]/\\&/g')/" "$OUT_DIR/device/board.toml"
+  grep -qF "$1" "$OUT_DIR/device/board.toml"
 }
 
 # QEMU 的中断控制器、CPU 编号和 UFS 控制器与真机不同，用一份只改了这几处的设备层副本
@@ -102,6 +105,7 @@ case ${1:-} in
   boot)
     # 第二个参数可以换掉默认的内核参数，例如从 iPadOS 分区启动：
     #   boot '"ps-hold=0xc264000", "autoreset=150", "gts7l-pmgr=1", "gts7l-ufs=2"'
+    rm -f "$OUT_DIR/boot.img"
     if [ -n "${2:-}" ]; then
       rm -rf "$OUT_DIR/device"
       cp -r "$IPADOS/src/device" "$OUT_DIR/device"
