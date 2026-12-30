@@ -2,6 +2,9 @@
 //
 // 启动参数 gts7l-trace=N：记录进程号不大于 N 的进程的 BSD 系统调用。没有或为 0 时不记录。
 // 每次调用在进入和返回时各记一行；停住的调用只有进入的一行。
+//
+// 启动参数 gts7l-paths=程序名:文字：记录这个程序对路径里含这段文字的文件做的调用和结果，每次一行，
+// getattrlist 还列出请求的属性和返回内容的开头。用来弄清系统对某个文件的判断。
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
 extern "C" {
@@ -13,6 +16,8 @@ void gts7l_trace_syscall (int done, int code, const void *arguments, long long r
 }
 
 static unsigned  mLastPid;
+static char      mPathWatch[128];   // 程序名，后面紧跟文字，以 0 隔开
+static size_t    mPathText;         // 文字的位置，0 表示不记录
 
 // 返回第几个参数是路径，没有时返回 -1
 static int pathArgument (int code)
@@ -31,8 +36,33 @@ static int pathArgument (int code)
   }
 }
 
+static void TracePath (int code, const uint64_t *a, long long result)
+{
+  char       name[33] = {}, text[256] = {}, extra[560] = {};
+  size_t     length = 0;
+  const int  path = pathArgument (code);
+  if (path < 0) { return; }
+  proc_selfname (name, sizeof (name));
+  if ((strcmp (name, mPathWatch) != 0) || (copyinstr (a[path], text, sizeof (text), &length) != 0) ||
+      (strnstr (text, &mPathWatch[mPathText], sizeof (text)) == nullptr)) {
+    return;
+  }
+  if (code == 220) {
+    uint32_t  wanted[6] = {}, got[52] = {};
+    const bool  readable = copyin (a[1], wanted, sizeof (wanted)) == 0;
+    int         used = snprintf (extra, sizeof (extra), " want%s %x %x %x %x %x:", readable ? "" : " ?", wanted[1], wanted[2], wanted[3], wanted[4], wanted[5]);
+    if ((result >= 0) && (copyin (a[2], got, a[3] < sizeof (got) ? a[3] : sizeof (got)) == 0)) {
+      for (uint32_t i = 0; (i < sizeof (got) / 4) && (i < got[0] / 4) && (used < (int)sizeof (extra) - 10); i++) {
+        used += snprintf (extra + used, sizeof (extra) - used, " %x", got[i]);
+      }
+    }
+  }
+  IOLog ("PATH %s %d(%llx, %llx, %llx, %llx) %s = %lld%s\n", name, code, a[0], a[1], a[2], a[3], text, result, extra);
+}
+
 extern "C" void gts7l_trace_syscall (int done, int code, const void *arguments, long long result)
 {
+  if ((mPathText != 0) && done) { TracePath (code, static_cast<const uint64_t *> (arguments), result); }
   int pid = proc_selfpid ();
   if ((mLastPid == 0) || (pid <= 0) || ((unsigned)pid > mLastPid)) {
     return;
@@ -64,6 +94,11 @@ extern "C" void gts7l_trace_syscall (int done, int code, const void *arguments, 
 extern "C" void gts7l_trace_start (void)
 {
   PE_parse_boot_argn ("gts7l-trace", &mLastPid, sizeof (mLastPid));
+  char  *colon = PE_parse_boot_argn ("gts7l-paths", mPathWatch, sizeof (mPathWatch)) ? strchr (mPathWatch, ':') : nullptr;
+  if ((colon != nullptr) && (colon[1] != 0)) {
+    *colon = 0;
+    mPathText = (size_t)(colon + 1 - mPathWatch);
+  }
 }
 
 // ---- 停住的线程 ----
