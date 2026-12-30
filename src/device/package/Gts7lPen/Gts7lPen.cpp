@@ -67,6 +67,9 @@ constexpr uint32_t inRange = 1u << 16, rangeChanged = 1u << 0;       // options 
 // 手势事件的数据。Apple Pencil 用它报告轻点两下笔杆：手势 0，次数 2。应用默认切换到橡皮擦
 struct GestureData { uint32_t size, type, options, depth, gesture, taps; };
 constexpr uint32_t gestureType = 39;
+// 选项的最高 8 位是阶段，4 表示结束。backboardd 丢弃阶段为 0 的手势（“filtering out generic event with zero phase”）；
+// 用“开始”的话它会一直等结束，之后的手势都送给同一个程序
+constexpr uint32_t phaseEnded = 4u << 24;
 struct EventObject { void *table; uint64_t references; void *data; OSArray *children; uint64_t reserved[4]; uint64_t types; };
 bool buttonWasDown;
 struct pen_sample current;                         // 正在发送的状态，与 extend 在同一次调用里使用
@@ -83,7 +86,7 @@ void tap(IOService *driver, EventObject *event, IOOptionBits options) {
   const GestureData savedData = *gesture;
   OSArray *savedChildren = event->children;
   const uint64_t savedTypes = event->types;
-  *gesture = {sizeof(GestureData), gestureType, 0, savedData.depth, 0, 2};
+  *gesture = {sizeof(GestureData), gestureType, phaseEnded, savedData.depth, 0, 2};
   event->children = nullptr;
   event->types = 1ull << gestureType;
   hook.original(driver, event, options);
