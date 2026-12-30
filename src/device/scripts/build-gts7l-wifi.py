@@ -2,9 +2,10 @@
 """编译 Wi-Fi 驱动：Linux 的 ath11k、mac80211、cfg80211 和 MHI，上游组件 Ath12kWifi 的适配层，以及本机的平台代码。
 
 Linux 的源码由上游组件按固定版本下载（tools/fetch-sources.sh、tools/prepare.sh），不在本仓库里。组件放在 UniXNU 旁边的
-Ath12kWifi 目录，或者用环境变量 ATH12K_WIFI 指定；没有时只生成一个空的入口，内核照样能编译。
+Ath12kWifi 目录，或者用环境变量 ATH12K_WIFI 指定。
 组件自带的清单是给 ath12k 的，这里把其中的芯片驱动换成 ath11k。
 网卡固件来自平板自己的分区备份 t870/firmware/wifi/qca6390，同样不在仓库里。
+组件或固件缺少任何一样就停下。只测试其余部分时用环境变量 WIRELESS=none，这时只生成一个空的入口。
 """
 import hashlib
 import importlib.util
@@ -58,7 +59,12 @@ def clang(source, target, *flags):
 
 def firmware(name):
     roots = [Path(os.environ[key]) / up for key, up in (('IPADOS', '.'), ('UNIXNU_DEVICE', '../..')) if os.environ.get(key)]
-    return next((p for p in (root / 't870/firmware/wifi/qca6390' / name for root in roots) if p.is_file()), None)
+    return next((p for p in (root / 't870/firmware/wifi/qca6390' / name for root in roots) if p.is_file() and p.stat().st_size), None)
+
+
+def missing():
+    parts = [] if (COMPONENT / 'out/mac80211').is_dir() else [f'上游组件 {COMPONENT}']
+    return parts + [f'网卡固件 t870/firmware/wifi/qca6390/{file}' for file in FIRMWARE.values() if not firmware(file)]
 
 
 def driver_tree():
@@ -117,8 +123,8 @@ def folders_of(source):
 
 
 class Inputs:
-    """判断目标文件是否要重新编译。每个目标记下编译器列出的全部输入（源文件和实际用到的头文件，来自 -MD），
-    任何一个的内容变了就重新编译；参数、编译器或者目录里的文件名变了，全部重新编译。"""
+    """判断目标文件是否要重新编译。每个目标记下编译器列出的全部输入（源文件和实际用到的头文件，来自 -MD）和它自己的摘要，
+    任何一个的内容变了，或者目标不见了、被截断了，就重新编译；参数、编译器或者目录里的文件名变了，全部重新编译。"""
 
     def __init__(self, *common):
         self.common, self.seen = '\0'.join(map(str, common)), {}
@@ -136,14 +142,18 @@ class Inputs:
         listing = target.with_suffix('.d')
         if not target.is_file() or not listing.is_file():
             return None
-        names = re.findall(r'(?:\\.|\S)+', listing.read_text().split(':', 1)[1].replace('\\\n', ' '))
+        names = re.findall(r'(?:\\.|\S)+', listing.read_text().partition(':')[2].replace('\\\n', ' '))
         paths = sorted({re.sub(r'\\(.)', r'\1', name).replace('$$', '$') for name in names})
         lines = [self.common, *map(str, flags), *(f'{path} {self.content(path)}' for path in paths)]
         return hashlib.sha256('\0'.join(lines).encode()).hexdigest()
 
+    def stamp(self, target, flags):
+        key = self.key(target, flags)
+        return key and f'{key} {hashlib.sha256(target.read_bytes()).hexdigest()}'
+
     def current(self, target, flags):
-        key, stamp = self.key(target, flags), target.with_suffix('.key')
-        return key is not None and stamp.is_file() and stamp.read_text() == key
+        stamp, saved = self.stamp(target, flags), target.with_suffix('.key')
+        return stamp is not None and saved.is_file() and saved.read_text() == stamp
 
 
 def linux_objects():
@@ -172,7 +182,7 @@ def linux_objects():
             stamp.unlink(missing_ok=True)
             clang(source, partial, *flags[1:], *common, '-MD', '-MF', target.with_suffix('.d'))
             partial.rename(target)
-            stamp.write_text(inputs.key(target, flags))
+            stamp.write_text(inputs.stamp(target, flags))
         return target
 
     sources = list(linux_sources(tree))
@@ -193,9 +203,12 @@ def main():
     platform, ufs = load('build-gts7l-platform.py'), load('build-gts7l-ufs.py')
     archive = OUT / 'libGts7lWifi.a'
     archive.unlink(missing_ok=True)
+    wireless = os.environ.get('WIRELESS') != 'none'
+    if wireless and (parts := missing()):
+        raise SystemExit(f'没有 {"、".join(parts)}。不要无线时写 WIRELESS=none')
     ufs.compile_object(platform, SOURCE / 'NetworkStack.cpp', OUT / 'NetworkStack.o')
-    if not (COMPONENT / 'out/mac80211').is_dir():
-        print(f'没有 {COMPONENT}，不包含 Wi-Fi 驱动')
+    if not wireless:
+        print('WIRELESS=none，不包含 Wi-Fi 驱动')
         (OUT / 'none.c').write_text('void gts7l_wifi_start(void) {}\n')
         subprocess.run(['xcrun', 'ar', 'rcs', archive, clang(OUT / 'none.c', OUT / 'none.o'), OUT / 'NetworkStack.o'], check=True)
         return
@@ -208,8 +221,8 @@ def main():
     lines = ['.section __DATA,__const']
     for name, file in FIRMWARE.items():
         path = firmware(file)
-        print(f'{file}：{path or "没有，网卡不能启动"}')
-        lines += ['.p2align 4', f'.globl _gts7l_wifi_{name}_start', f'_gts7l_wifi_{name}_start:', *([f'.incbin "{path}"'] if path else []),
+        print(f'{file}：{path}')
+        lines += ['.p2align 4', f'.globl _gts7l_wifi_{name}_start', f'_gts7l_wifi_{name}_start:', f'.incbin "{path}"',
                   f'.globl _gts7l_wifi_{name}_end', f'_gts7l_wifi_{name}_end:', '.quad 0']
     (OUT / 'firmware.S').write_text('\n'.join(lines) + '\n')
     subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-Wno-incompatible-sysroot', '-c', OUT / 'firmware.S', '-o', OUT / 'firmware.o'], check=True)
