@@ -33,8 +33,10 @@ static void forward(uint8_t type, void *message) {
   static uint32_t lines;
   char *text = os_log_copy_message_string(message);
   if (!text) return;
-  // 只要相机的：CMCapture 的每一行都以 <<<< 类名 >>>> 开头。其他内容（声音设备的名称等）不写
-  const bool ours = contains(text, "<<<< BW") || contains(text, "<<<< FigCapture") || contains(text, "<<<< FigVideoCapture");
+  // 只要相机的：CMCapture 的每一行都以 <<<< 类名 >>>> 开头。其他内容（声音设备的名称等）不写。
+  // 照片和录像还要经过别的库的编码器，它们只写断言和错误码，这两种行里没有名称之类的内容
+  const bool ours = contains(text, "<<<< BW") || contains(text, "<<<< FigCapture") || contains(text, "<<<< FigVideoCapture") ||
+                    (type >= 16 && contains(text, "<<<< ") && (contains(text, "Fig assert") || contains(text, "signalled err")));
   if (ours && (type >= 16 || !noise(text)) && __atomic_load_n(&lines, __ATOMIC_RELAXED) < 600) {
     simplify(text, true);
     if (link_log("os %02x: %.400s", type, text)) __atomic_add_fetch(&lines, 1, __ATOMIC_RELAXED);
