@@ -24,8 +24,10 @@ enum DecoderRegister : unsigned { csidVersion = 0x00, csidReset = 0x10, receiver
 constexpr uint64_t firstAddress = 0x10000000, addressStep = 0x2000000;
 constexpr uint32_t tableBytes = 0x40000;
 constexpr unsigned firstBank = 12, addressSpaceId = 0x1d;
-// IFE 的 8 个编号：0x800、0x801、0x840、0x841，以及各自加 0x400
-constexpr uint16_t streams[] = {0x800, 0x801, 0x840, 0x841, 0xc00, 0xc01, 0xc40, 0xc41};
+// 设备树给 IFE 四个编号，各自连同加 0x400 的一个（掩码 0x400），没有写明 IFE-lite 用哪一个。
+// 平板的固件只接受末位是 0 的两个（v145），另外两个各试一次。硬件用了没登记的编号时，receiver_log 会写出它是哪一个
+constexpr uint16_t streams[] = {0x800, 0x840, 0x801, 0x841}, eitherHalf = 0x400;
+constexpr unsigned neededStreams = 2;
 
 Registers lite, phy;
 SmmuBank bank;
@@ -42,30 +44,33 @@ template <typename Test> bool until(Test test, unsigned microseconds) {
 
 // ---- 内存映射 ----
 
-bool registerOne(uint16_t stream, uint16_t mask) {
+bool registerOne(uint16_t stream, uint16_t mask, int attempts) {
   for (unsigned i = 0; i < bank.entries; i++)
     if (gpu_smr_overlaps(bank.smr[i], stream, mask)) { LOG("SMMU stream %x/%x already used by entry %u: %08x %08x", stream, mask, i, bank.smr[i], bank.s2cr[i]); return false; }
   int tried = 0;
-  for (int entry = static_cast<int>(bank.entries) - 1; entry >= 0 && tried < 4; entry--) {
+  for (int entry = static_cast<int>(bank.entries) - 1; entry >= 0 && tried < attempts; entry--) {
     if (bank.smr[entry] & (GPU_SMR_VALID | 0x7fff)) continue;
     tried++;
     const uint32_t match = gpu_smr(stream, mask);
     const bool placed = bank.attach(static_cast<unsigned>(entry), match);
     LOG("SMMU entry %d: stream %x/%x -> bank %u %s", entry, stream, mask, bank.number, placed ? "accepted" : "refused");
-    if (placed) { bank.smr[entry] = match; return true; }
+    if (placed) { bank.smr[entry] = match; bank.s2cr[entry] = gpu_s2cr(bank.number); return true; }
   }
   return false;
 }
-// 看管登记表的固件可能不接受一项匹配多个编号，所以从一项全包开始，逐步拆开
 bool registerStreams() {
-  if (registerOne(0x800, 0x441)) return true;
-  bool all = true;
-  for (unsigned i = 0; i < 4 && all; i++) all = registerOne(streams[i], 0x400);
-  if (all) return true;
-  unsigned placed = 0;
-  for (uint16_t stream : streams) placed += registerOne(stream, 0);
-  LOG("%u of 8 camera streams registered one by one", placed);
-  return placed != 0;
+  bool ok = true;
+  for (unsigned i = 0; i < sizeof(streams) / sizeof(*streams); i++) {
+    const bool needed = i < neededStreams, placed = registerOne(streams[i], eitherHalf, needed ? 4 : 1);
+    if (needed) ok &= placed;
+  }
+  return ok;
+}
+
+// SMMU 记下的上一次没有匹配任何登记的访问，编号在最后一个数的低 15 位。cr0 的第 10 位为 0 时，这样的访问会不经映射直接通过
+void logUnmatched(const char *when) {
+  LOG("%s: SMMU cr0 %08x, unmatched access %08x at %08x%08x, details %08x %08x", when, bank.smmu.read(0x00), bank.smmu.read(0x48), bank.smmu.read(0x44), bank.smmu.read(0x40),
+      bank.smmu.read(0x50), bank.smmu.read(0x54));
 }
 
 bool openBank(const ArmSmmu4KConfig *config, const ArmSmmu4KResult *tables) {
@@ -73,6 +78,7 @@ bool openBank(const ArmSmmu4KConfig *config, const ArmSmmu4KResult *tables) {
   const bool ready = bank.program(config, tables, firstBank, addressSpaceId);
   const ArmSmmu4KProgramResult &r = bank.result;
   LOG("SMMU bank %u: status %d phase %u, sctlr %08x tcr %08x ttbr %llx", bank.number, bank.status, r.phase, r.readback.sctlr, r.readback.tcr, r.readback.ttbr0);
+  logUnmatched("before");
   return ready && registerStreams();
 }
 
@@ -267,5 +273,6 @@ void receiver_log(const char *when) {
   if (!live) return LOG("%s: the receiver is off", when);
   LOG("%s: csid receiver %08x stream %08x, ife %08x bus %08x, SMMU fault %08x at %llx reason %08x", when, csid(receiverStatus), csid(streamStatus), lite.read(liteStatus),
       lite.read(busStatus), bank.fault(), bank.faultAddress(), bank.faultReason());
+  logUnmatched(when);
   csid(receiverClear, ~0u); csid(streamClear, ~0u); csid(csidCommand, 1);
 }
