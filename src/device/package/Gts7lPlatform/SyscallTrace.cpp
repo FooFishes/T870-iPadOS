@@ -6,6 +6,8 @@
 // 启动参数 gts7l-paths=程序名:文字：记录这个程序对路径里含这段文字的文件做的调用和结果，每次一行，
 // getattrlist 还列出请求的属性和返回内容的开头。用来弄清系统对某个文件的判断。
 // 紧接着的 FROM 行是调用者的用户态调用栈，用 src/system/stuck.py 换成函数名。
+//
+// 不需要启动参数：程序自己中止（abort）时，把原因记进日志。系统的崩溃报告只写「abort() called」，没有异常的文字。
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
 extern "C" {
@@ -87,8 +89,36 @@ static void TracePath (int code, const uint64_t *a, long long result, const uint
   IOLog ("FROM %s[%d:0] %d(%llx, %llx, %llx, %llx) 0s:%s\n", name, proc_selfpid (), code, a[0], a[1], a[2], a[3], extra);
 }
 
+// 程序中止之前，系统库把原因的地址写在自己的 __crash_info 段里：第一个 8 字节是版本，第二个是文字的地址。
+// 下面的地址都取自 iPadOS 17.7.11（21H461）的系统库缓存，用 src/system/dsc.py 查到。缓存每次开机装在不同的位置，
+// 由中止时所在的函数 __pthread_kill 算出差多少；差值不是整页，或者版本不对，说明系统换了，就不读
+static void AbortReason (const uint64_t *caller)
+{
+  static const uint64_t  killReturn = 0x1cb78af74, page = 0x4000, version = 5;
+  static const uint64_t  notes[] = {0x1ed77b650, 0x1efb39768, 0x1ed9e7968};   // CoreFoundation（异常）、libc++abi、libsystem_c（assert）
+  static uint32_t        lines;
+  const uint64_t         slide = caller[0] - killReturn;
+  if ((slide % page != 0) || (slide >> 32 != 0)) { return; }
+  for (uint64_t at : notes) {
+    uint64_t  note[2] = {};
+    char      name[33] = {}, text[512] = {};
+    size_t    length = 0;
+    if ((copyin (at + slide, note, sizeof (note)) != 0) || (note[0] != version) || (note[1] == 0)) { continue; }
+    const int  error = copyinstr (note[1], text, sizeof (text), &length);
+    if ((error != 0) && (error != ENAMETOOLONG)) { continue; }
+    text[sizeof (text) - 1] = 0;
+    for (char *c = text; *c != 0; c++) { if (*c == '\n') { *c = ' '; } }
+    proc_selfname (name, sizeof (name));
+    // 有的后台程序会不停地重新启动又中止，所以限制行数
+    if (__atomic_add_fetch (&lines, 1, __ATOMIC_RELAXED) <= 60) { IOLog ("ABORT %s[%d]: %s\n", name, proc_selfpid (), text); }
+    return;
+  }
+}
+
 extern "C" void gts7l_trace_syscall (int done, int code, const void *arguments, long long result, const uint64_t *caller)
 {
+  // 328 是 __pthread_kill(线程, 信号)，信号 6 是 SIGABRT
+  if ((code == 328) && !done && (static_cast<const uint64_t *> (arguments)[1] == 6)) { AbortReason (caller); }
   if ((mPathText != 0) && done) { TracePath (code, static_cast<const uint64_t *> (arguments), result, caller); }
   int pid = proc_selfpid ();
   if ((mLastPid == 0) || (pid <= 0) || ((unsigned)pid > mLastPid)) {
