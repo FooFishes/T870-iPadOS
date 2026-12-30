@@ -16,7 +16,7 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `package/Gts7lPcie` | 0 号 PCIe 控制器，另一端是 Wi‑Fi 芯片 QCA6390：经 RPMh 供电，打开时钟和 PHY，建立链路。`PcieDevice.h` 是给网卡驱动用的接口 |
 | `package/Gts7lWifi` | Wi‑Fi 驱动里属于本机的部分：给网卡划定 96 MiB 内存窗口、接收中断、启动 Linux 的 ath11k；`WifiStation.c` 和 `WifiKeys.c` 负责选择网络和 WPA2 握手；`WifiInterface.cpp` 和 `NetworkStack.cpp` 向 iPadOS 提供网卡 `en0`，`WifiSystem.c` 回答系统的查询、扫描和连接请求。正在开发，默认关闭 |
 | `package/Gts7lBluetooth` | 蓝牙驱动：经串口启动 QCA6390、装入固件和设置，再用内核控制接口 `com.apple.uart.sk.bluetooth` 交给 iPadOS 的 `bluetoothd`。博通专用的命令由驱动回答“不支持”。协议部分是纯 C，在 `tests/` 里有电脑上的测试 |
-| `package/Gts7lDsp` | 启动传感器处理器（SLPI）和音频处理器（ADSP），经公共内存和它们通信，给前者提供配置文件，读出加速度、陀螺仪、磁场和光线。`RemoteProcessor.h` 是给其他驱动用的接口。协议部分是纯 C，在 `tests/` 里有电脑上的测试。还没有在平板上运行过，默认关闭 |
+| `package/Gts7lDsp` | 启动传感器处理器（SLPI）和音频处理器（ADSP），经公共内存和它们通信，给前者提供配置文件，读出加速度、陀螺仪、磁场和光线。`RemoteProcessor.h` 是给其他驱动用的接口。协议部分是纯 C，在 `tests/` 里有电脑上的测试。加速度计、陀螺仪和磁力计已在平板上读到，光线传感器还没有回应。默认关闭 |
 | `package/Gts7lPen` | S Pen 和保护壳：经 I2C 读 WACOM W9021，作为内置的手写笔交给系统，应用看到的和 Apple Pencil 相同；霍尔传感器作为 Smart Cover 交给系统。数据包和坐标的计算是纯 C，用 `tests/run.sh` 检查 |
 | `package/Gts7lMotion` | 把方向、运动和光线读数作为系统的事件服务交给 iPadOS；苹果的设备由协处理器判断方向，这里在内核里判断。`MotionSample.h` 是给传感器驱动用的接口 |
 | `package/Gts7lGpu` | Adreno 650 驱动：供电、GMU、GPU 的 SMMU、命令处理器、中断。内存管理、进程隔离和用户接口用上游的 `drivers/Adreno740`，命令环和 SMMU 上下文是自己写的。硬件之外的计算是纯 C，在 `tests/` 里有电脑上的测试 |
@@ -40,11 +40,12 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `gts7l-wifi-only=名称` | 测试用：只列出并只允许加入这一个网络，无人值守时不会误连别人的网络 |
 | `gts7l-wifi-log=掩码` | 打开 ath11k 的调试日志，数值是它的 `ath11k_debug_mask` |
 | `gts7l-bluetooth=N` | 1 只启动蓝牙芯片；2 另外交给 iPadOS 使用；0 关闭（默认） |
-| `gts7l-dsp=N` | 协处理器启动到第几步：1 只读状态，2 供电，3 装载固件并启动，4 等它就绪，5 GLINK 通道，6 消息网络和服务列表，7 给传感器进程提供文件，8 读传感器，9 另外每秒把读数写进日志；0 关闭（默认） |
+| `gts7l-dsp=N` | 协处理器启动到第几步：1 只读状态，2 供电，3 装载固件并启动，4 等它就绪，5 GLINK 通道，6 消息网络和服务列表，7 给传感器进程提供文件，8 读传感器，采样率按系统的要求（`Gts7lMotion`），没有程序需要时停下，平时用这一级；9 供测试：没有程序需要也采样，并把读数、文件请求和状态写进日志；0 关闭（默认） |
 | `gts7l-dsp-use=N` | 开机时启动哪一颗：1 传感器处理器（默认），2 音频处理器，3 两颗，0 等别的驱动需要时才启动 |
 | `gts7l-mic=N` | 内置麦克风启动到第几步：1 只读 SMMU 登记表，2 启动 ADSP 并询问状态（另外需要 `gts7l-dsp=5`），3 请 ADSP 供电供时钟，4 读引脚和时钟寄存器，5 设置麦克风和解调器，6 启动音频端口，7 录 10 秒并记录音量，8 交给 iPadOS；0 关闭（默认）。1 到 7 做完后恢复原状。还没有在平板上运行过 |
 | `gts7l-audio=1` | 测试用：向 iPadOS 登记一个麦克风，内容是 439 Hz 的测试音，不碰硬件，模拟器里也能用 |
 | `gts7l-audio-out=1` | 有麦克风时另外登记一个没有声音的扬声器 |
+| `gts7l-dsp-light=1` | 启动传感器处理器之前打开光线传感器的 3.0 V 供电（`ldoc10`）。还没有验证，默认只记录它的状态 |
 | `gts7l-health=1` | 定时把温度、电量和频率记进 `gts7l-health.txt` |
 | `gts7l-trace=N` | 记录进程号不大于 N 的进程的系统调用 |
 | `gts7l-stuck=名称/名称` | 报告这些程序里停住超过 10、30、90、270 秒的线程和调用栈，用 `src/system/stuck.py` 换成函数名 |

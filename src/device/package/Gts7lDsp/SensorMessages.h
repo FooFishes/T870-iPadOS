@@ -36,6 +36,14 @@ struct sensor_attributes { char name[32], vendor[32], type[32]; int available, s
 int sensor_attributes(const uint8_t *payload, size_t bytes, struct sensor_attributes *out);
 uint32_t sensor_error(const uint8_t *payload, size_t bytes);
 
+// 系统要求的间隔（微秒，0 表示不需要）换成采样率。传感器会选不低于它的最近一档；太快太慢都没有用，限制在 5 到 200 赫兹
+uint32_t sensor_hertz(uint32_t microseconds);
+
+// 传感器报告里的时间是 19.2 MHz 的系统计数器，和内核时间差一个固定的数，这个数事先不知道。
+// 消息在路上只会变晚，所以见过的最小差值最接近它。返回测量时的内核时间，不会晚于 now
+struct sensor_clock { int known; uint64_t offset; };
+uint64_t sensor_time(struct sensor_clock *c, uint64_t now, uint64_t ticks);
+
 // float 的二进制内容换成千分之一为单位的整数，超出范围时取边界。内核日志不能打印小数
 int32_t sensor_milli(uint32_t bits);
 

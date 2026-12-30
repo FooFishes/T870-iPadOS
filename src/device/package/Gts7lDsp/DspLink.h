@@ -23,6 +23,7 @@ struct Link {
   volatile uint32_t *stateOut, *stateIn;
   uint32_t stateSeen;                 // 协处理器的状态位，变化时写日志
   bool powerReleased, failed;
+  bool verbose;                       // 就绪以后也写详细的状态，供测试
   struct glink *glink;
   IOLock *lock;                       // 保护 glink 和 queue
   DspChannel channels[GLINK_CHANNELS];

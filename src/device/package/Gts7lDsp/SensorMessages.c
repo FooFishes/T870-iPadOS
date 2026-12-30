@@ -124,6 +124,19 @@ size_t sensor_rate_payload(uint8_t *out, size_t room, uint32_t hertz) {
   return w.at <= room ? w.at : 0;
 }
 
+uint32_t sensor_hertz(uint32_t microseconds) {
+  if (!microseconds) return 0;
+  const uint32_t hertz = (1000000 + microseconds / 2) / microseconds;
+  return hertz < 5 ? 5 : hertz > 200 ? 200 : hertz;
+}
+uint64_t sensor_time(struct sensor_clock *c, uint64_t now, uint64_t ticks) {
+  enum { second = 19200000 };
+  const uint64_t delta = now - ticks;
+  /* 差值变小：找到了更准的。大出一秒以上：内核时间被调过，重新开始 */
+  if (!c->known || (int64_t)(delta - c->offset) < 0 || delta - c->offset > second) { c->known = 1; c->offset = delta; }
+  return now - (delta - c->offset);
+}
+
 /* ---- 报告 ---- */
 
 int sensor_report(const uint8_t *fields, size_t bytes, void (*each)(void *context, const struct sensor_event *e), void *context) {

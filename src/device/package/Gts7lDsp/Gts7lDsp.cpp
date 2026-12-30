@@ -45,7 +45,7 @@ void arrived(unsigned client, unsigned signal) {
 void serveSensors(void *context, wait_result_t) {
   auto *link = static_cast<dsp::Link *>(context);
   if (!dsp::startFileServer(link)) LOG("sensors: no file service");
-  else if (level >= 8) dsp::startSensors(link, level >= 9);
+  else if (level >= 8) dsp::startSensors(link);
 }
 
 // 启动一颗处理器，走到 level 为止。返回它的 GLINK 是否可用
@@ -55,6 +55,7 @@ bool bringUp(Processor which) {
   const dsp::Facts &f = facts[index];
   uint32_t state;
   link.facts = &f;
+  link.verbose = level >= 9;
   if (!dsp::openShared()) return false;
   const bool already = link.running(&state);
   LOG("%s: state block %s, state %x, %zu bytes of firmware", f.name, link.stateIn ? "exists" : "is missing", state, static_cast<size_t>(f.firmwareEnd - f.firmware));

@@ -31,6 +31,7 @@ ABSENT = {
 # 函数会被 bl 直接调用，跳不到地址 0，所以给一个只返回固定值的实现，值的选取使调用者按“没有这个功能”处理
 CONSTANTS = {
     'sheng_sched_has_active_gpu_render': (0, 'GPU 是否正在渲染'),
+    'gts7l_motion_interval': (0, 'Gts7lMotion：系统要求的采样间隔，0 是不需要'),
     # 以下由上游 GPU 驱动（drivers/Adreno740）引用
     'sheng_sched_note_gpu_client_thread': (0, '调度器对 GPU 程序线程的提示'),
     'native_pmap_user_mappings': (0, '诊断：释放内存时还有没有程序映射着它，0 是没有'),

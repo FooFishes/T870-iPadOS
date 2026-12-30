@@ -93,6 +93,19 @@ static void requests(void) {
     CHECK(sensor_rate_payload(payload, sizeof payload, hertz) == 5 && payload[0] == 0x0d && !memcmp(payload + 1, &f, 4));
   }
 }
+static void rates(void) {
+  CHECK(!sensor_hertz(0) && sensor_hertz(50000) == 20 && sensor_hertz(10000) == 100 && sensor_hertz(20000) == 50 && sensor_hertz(16667) == 60);
+  CHECK(sensor_hertz(1) == 200 && sensor_hertz(5000) == 200 && sensor_hertz(1000000) == 5 && sensor_hertz(0xffffffff) == 5);
+  // 计数器比内核时间大很多，相减会绕过零
+  struct sensor_clock c = {0, 0};
+  const uint64_t base = 5000000000ull;
+  CHECK(sensor_time(&c, 1000, base) == 1000);                    // 第一个样本没有可比的，当作刚刚测量
+  CHECK(sensor_time(&c, 3000, base + 1500) == 2500);             // 晚到了 500
+  CHECK(sensor_time(&c, 4000, base + 3100) == 4000);             // 到得更快，差值更准
+  CHECK(sensor_time(&c, 5000, base + 4000) == 4900 && c.offset == 4000 - (base + 3100));
+  CHECK(sensor_time(&c, 5000 + 19200000ull * 3, base + 4000) == 5000 + 19200000ull * 3);   // 内核时间跳走
+  CHECK(sensor_time(&c, 6000, base + 5000) == 6000);             // 又跳回来
+}
 static void reports(void) {
   // 两个事件：查询结果、一个样本
   uint8_t data[256], *p = data;
@@ -170,4 +183,4 @@ static void numbers(void) {
   CHECK(sensor_milli(0) == 0 && sensor_milli(0x80000000) == 0 && sensor_milli(0x7f800000) == 0x7fffffff && sensor_milli(0xff800000) == -0x7fffffff);
 }
 
-int main(void) { network(); qmi(); requests(); reports(); attributes(); numbers(); PASS("message"); }
+int main(void) { network(); qmi(); requests(); rates(); reports(); attributes(); numbers(); PASS("message"); }

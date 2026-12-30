@@ -14,6 +14,8 @@ extern "C" const uint8_t gts7l_dsp_files_start[], gts7l_dsp_files_end[];
 
 // 由 Gts7lMotion 提供，见它的 MotionSample.h：种类、三个 float 的二进制内容、测量时的 mach_absolute_time。
 extern "C" void gts7l_motion_sample(int kind, const uint32_t value[3], uint64_t time);
+// 系统希望每隔多少微秒收到一个读数，0 表示没有程序需要
+extern "C" uint32_t gts7l_motion_interval(int kind);
 
 namespace dsp {
 namespace {
@@ -174,10 +176,12 @@ void *resize(void *, void *old, size_t before, size_t after) {
   if ((data || !after) && old) IOFreeData(old, before);
   return data;
 }
+bool detailed;                                    // gts7l-dsp=9
+uint64_t servedSince;                             // 传感器进程开始要文件的时间
 unsigned notes;
 void note(void *, const char *what, const char *name, int result) {
-  // 每次启动会打开很多文件，只写前面一部分，出错的多写一些
-  if (__atomic_fetch_add(&notes, 1, __ATOMIC_RELAXED) < (result ? 600u : 120u)) LOG("sensors: %s %s: %d", what, name, result);
+  // 每次启动会打开很多文件。平时只写出错的；2 是文件不存在，登记表第一次总是这样
+  if ((detailed || (result && result != 2)) && __atomic_fetch_add(&notes, 1, __ATOMIC_RELAXED) < 600) LOG("sensors: %s %s: %d", what, name, result);
 }
 void print(void *, const char *line) { LOG("sensors say: %s", line); }
 
@@ -218,6 +222,7 @@ void serve(void *, wait_result_t) {
 
 bool startFileServer(Link *link) {
   if (rpc) return true;
+  detailed = link->verbose;
   static const struct glink_need need[] = {{0x40, 0x40}};            // 设备树的 qcom,intents
   files = static_cast<dsp_files *>(IOMallocZeroData(sizeof(dsp_files)));
   slotLock = IOLockAlloc();
@@ -256,32 +261,40 @@ bool startFileServer(Link *link) {
   invoke(RPC_SENSORS, false, RPC_CONTROL, rpc_scalars(1, 1, 2), close, busyWait);
   result = invoke(RPC_SENSORS, false, RPC_LISTENER, rpc_scalars(3, 0, 0), nullptr, busyWait);
   LOG("sensors: listener ready: %d", result);
+  servedSince = mach_absolute_time();
   return !result && startThread(serve, nullptr);
 }
 
 // ---- 传感器 ----
 
 namespace {
-enum class Stage { looking, asked, streaming, absent };
+enum class Stage { looking, found, ready, absent };
 struct Sensor {
   const char *type;
   int kind;                                    // Gts7lMotion 的种类
-  uint32_t hertz, port;                        // 0 表示有变化时报告
+  uint32_t testHertz, port;                    // 测试时没有程序需要也用这个采样率
+  bool onChange;                               // 有变化时才报告，采样率只表示开着
   Stage stage;
   sensor_id id;
+  uint32_t hertz;                              // 现在向它要求的采样率，0 是停着
   uint32_t samples, errors;
   struct sensor_sample last;
-  uint64_t lastTicks;
 };
 Sensor sensors[] = {
-  {"accel", 0, 50, 0x4001, Stage::looking, {}, 0, 0, {}, 0}, {"gyro", 1, 50, 0x4002, Stage::looking, {}, 0, 0, {}, 0},
-  {"mag", 2, 25, 0x4003, Stage::looking, {}, 0, 0, {}, 0}, {"ambient_light", 3, 0, 0x4004, Stage::looking, {}, 0, 0, {}, 0},
+  {"accel", 0, 50, 0x4001, false, Stage::looking, {}, 0, 0, 0, {}}, {"gyro", 1, 50, 0x4002, false, Stage::looking, {}, 0, 0, 0, {}},
+  {"mag", 2, 25, 0x4003, false, Stage::looking, {}, 0, 0, 0, {}}, {"ambient_light", 3, 5, 0x4004, true, Stage::looking, {}, 0, 0, 0, {}},
 };
 Link *sensorLink;
 struct qrtr_service sensorService;
 uint32_t transaction;
-bool told;
+struct sensor_clock sensorClock;               // 只在收消息的线程里使用
 int sensorsAwake;
+
+unsigned elapsed() {
+  uint64_t ns;
+  absolutetime_to_nanoseconds(mach_absolute_time() - servedSince, &ns);
+  return static_cast<unsigned>(ns / 1000000);
+}
 
 bool ask(Sensor &s, const sensor_id &id, uint32_t message, const uint8_t *payload, size_t bytes) {
   uint8_t request[256];
@@ -294,23 +307,22 @@ void onEvent(void *context, const sensor_event *event) {
   if (event->message == SENSOR_SAMPLE) {
     struct sensor_sample sample;
     if (!sensor_sample(event->payload, event->bytes, &sample)) { s.errors++; return; }
-    // 时间是 19.2 MHz 的系统计数器。换成内核的时间；相差太多说明不是同一个计数器，用现在的时间
-    uint64_t counter;
-    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(counter));
-    const uint64_t age = counter - event->ticks, now = mach_absolute_time();
     const uint32_t value[3] = {sample.bits[0], sample.count > 1 ? sample.bits[1] : 0, sample.count > 2 ? sample.bits[2] : 0};
-    gts7l_motion_sample(s.kind, value, age < 19200000 ? now - age : now);
+    gts7l_motion_sample(s.kind, value, sensor_time(&sensorClock, mach_absolute_time(), event->ticks));
     s.last = sample;
-    s.lastTicks = event->ticks;
-    s.samples++;
+    if (!s.samples++) LOG("sensors: %s: first sample %d %d %d /1000", s.type, sensor_milli(value[0]), sensor_milli(value[1]), sensor_milli(value[2]));
     return;
   }
   if (event->id.low == sensor_directory.low && event->message == SENSOR_FOUND) {
     char type[32];
     sensor_id ids[SENSOR_FOUND_MOST];
     const unsigned count = sensor_found(event->payload, event->bytes, type, sizeof type, ids);
-    LOG("sensors: %s: %u found", type, count);
-    if (count && s.stage == Stage::looking) { s.id = ids[0]; s.stage = Stage::asked; wakeThread(&sensorsAwake); }
+    if (count && s.stage == Stage::looking) {
+      LOG("sensors: %s: %u found after %u ms, %u bytes written to the registry", type, count, elapsed(), files ? files->written : 0);
+      s.id = ids[0];
+      s.stage = Stage::found;
+      wakeThread(&sensorsAwake);
+    } else if (detailed) LOG("sensors: %s: %u found", type, count);
     return;
   }
   if (event->message == SENSOR_ATTRIBUTES) {
@@ -331,7 +343,20 @@ void onPacket(void *context, const struct qrtr_packet *packet) {
   if (sensor_report(m.fields, m.size, onEvent, &s) < 0) s.errors++;
 }
 
-void look(void *verbose, wait_result_t) {
+// 系统的要求随时会变，每秒看一次。没有程序需要时让传感器停下，它和 SLPI 都可以休息
+void adjust(Sensor &s) {
+  uint32_t wanted = sensor_hertz(gts7l_motion_interval(s.kind));
+  if (wanted ? s.onChange : detailed) wanted = s.testHertz;
+  if (wanted == s.hertz) return;
+  uint8_t payload[8];
+  const bool sent = !wanted ? ask(s, s.id, SENSOR_DISABLE, nullptr, 0)
+                  : s.onChange ? ask(s, s.id, SENSOR_ON_CHANGE, nullptr, 0)
+                  : ask(s, s.id, SENSOR_STREAM, payload, sensor_rate_payload(payload, sizeof payload, wanted));
+  LOG("sensors: %s: %u -> %u Hz%s", s.type, s.hertz, wanted, sent ? "" : ", not sent");
+  if (sent) s.hertz = wanted;
+}
+
+void look(void *, wait_result_t) {
   // 第一次启动时它要先整理登记表，可能要十几秒
   for (unsigned i = 0; i < 600 && !sensorLink->findService(SENSOR_SERVICE, &sensorService); i++) IOSleep(100);
   if (!sensorService.service) {
@@ -346,33 +371,26 @@ void look(void *verbose, wait_result_t) {
       // 刚启动时传感器还没有就绪，隔几秒再问，一分钟后放弃
       if (s.stage == Stage::looking && second % 5 == 0) {
         if (second < 60) { if (!ask(s, sensor_directory, SENSOR_FIND_REQUEST, payload, sensor_find_payload(payload, sizeof payload, s.type))) LOG("sensors: cannot ask for %s", s.type); }
-        else { s.stage = Stage::absent; LOG("sensors: no %s", s.type); }
+        else { s.stage = Stage::absent; LOG("sensors: no %s", s.type); logSensorSupply(); }
       }
-      if (s.stage == Stage::asked) {
-        const bool known = ask(s, s.id, SENSOR_ATTRIBUTES_REQUEST, nullptr, 0);
-        const bool started = s.hertz ? ask(s, s.id, SENSOR_STREAM, payload, sensor_rate_payload(payload, sizeof payload, s.hertz)) : ask(s, s.id, SENSOR_ON_CHANGE, nullptr, 0);
-        LOG("sensors: %s %016llx%016llx: asked %d, started %d", s.type, s.id.high, s.id.low, known, started);
-        s.stage = Stage::streaming;
-      }
+      if (s.stage == Stage::found && ask(s, s.id, SENSOR_ATTRIBUTES_REQUEST, nullptr, 0)) s.stage = Stage::ready;
+      if (s.stage == Stage::ready) adjust(s);
     }
-    if (verbose || !told)
-      for (unsigned i = 0; i < 4; i++) {
-        const Sensor &s = sensors[i];
-        if (s.samples == shown[i]) continue;
-        LOG("sensors: %s %d %d %d /1000, status %u, %u samples (+%u), %u errors, tick %llu", s.type, sensor_milli(s.last.bits[0]), s.last.count > 1 ? sensor_milli(s.last.bits[1]) : 0,
-            s.last.count > 2 ? sensor_milli(s.last.bits[2]) : 0, s.last.status, s.samples, s.samples - shown[i], s.errors, s.lastTicks);
-        shown[i] = s.samples;
-        if (second > 10) told = true;
-      }
+    for (unsigned i = 0; detailed && i < 4; i++) {
+      const Sensor &s = sensors[i];
+      if (s.samples == shown[i]) continue;
+      LOG("sensors: %s %d %d %d /1000, status %u, %u samples (+%u), %u errors", s.type, sensor_milli(s.last.bits[0]), s.last.count > 1 ? sensor_milli(s.last.bits[1]) : 0,
+          s.last.count > 2 ? sensor_milli(s.last.bits[2]) : 0, s.last.status, s.samples, s.samples - shown[i], s.errors);
+      shown[i] = s.samples;
+    }
     pauseThread(&sensorsAwake, 1000);
   }
 }
 }  // namespace
 
-bool startSensors(Link *link, bool verbose) {
-  static int marker;
+bool startSensors(Link *link) {
   if (sensorLink) return true;
   sensorLink = link;
-  return startThread(look, verbose ? &marker : nullptr);
+  return startThread(look, nullptr);
 }
 }  // namespace dsp

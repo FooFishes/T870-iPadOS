@@ -4,5 +4,5 @@
 
 namespace dsp {
 bool startFileServer(Link *link);        // 连接传感器进程，之后它可以读配置、写登记表
-bool startSensors(Link *link, bool verbose);   // 查找传感器并请求数据，verbose 时每秒写一次日志
+bool startSensors(Link *link);           // 查找传感器，按系统的要求请求数据。link->verbose 时每秒写一次读数
 }

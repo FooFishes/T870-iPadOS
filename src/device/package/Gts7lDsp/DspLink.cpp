@@ -107,13 +107,9 @@ void Link::logItems() {
   }
   logStates("our", stateOut);
   logStates("its", stateIn);
-  // 睡过说明它启动完了，在等事情做；最后一次的时间接近现在说明它还活着
-  if (const volatile uint32_t *sleep = sharedItem(facts->host, facts->sleep, 32, false, nullptr)) {
-    uint64_t now;
-    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
-    LOG("%s: slept %u times, last from %llu to %llu, now %llu", facts->name, sleep[1], static_cast<uint64_t>(sleep[3]) << 32 | sleep[2],
-        static_cast<uint64_t>(sleep[5]) << 32 | sleep[4], now);
-  }
+  // 睡过说明它启动完了，在等事情做。时间是它自己的计数器，我们的读法（CNTVCT）和它差一个不知道的数，不能直接比较
+  if (const volatile uint32_t *sleep = sharedItem(facts->host, facts->sleep, 32, false, nullptr))
+    LOG("%s: slept %u times, last from %llu to %llu", facts->name, sleep[1], static_cast<uint64_t>(sleep[3]) << 32 | sleep[2], static_cast<uint64_t>(sleep[5]) << 32 | sleep[4]);
 }
 void Link::checkState() {
   uint32_t state = 0;
@@ -131,7 +127,7 @@ bool Link::waitReady(unsigned milliseconds) {
   for (; waited < milliseconds && !running(&state) && !(state & SMP2P_FATAL); waited += 10) IOSleep(10);
   LOG("%s: waited %u ms", facts->name, waited);
   checkState();
-  logItems();
+  if (verbose || !(state & SMP2P_READY)) logItems();
   if (!(state & SMP2P_READY) || state & SMP2P_FATAL) { LOG("%s: not ready after %u ms, state %x", facts->name, milliseconds, state); logCrash(); return false; }
   // 处理器自己提出供电请求之后，我们的就可以撤销
   for (unsigned i = 0; i < 2000 && !(state & SMP2P_HANDOVER); i += 10) { IOSleep(10); running(&state); }
