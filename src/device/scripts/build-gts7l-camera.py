@@ -15,7 +15,7 @@ from kernel_target import TRIPLE  # noqa: E402
 SOURCE = ROOT / 'kits/gts7lwifi/Gts7lCamera'
 UNIXNU = ROOT.parents[4]
 OUT = ROOT / 'build/gts7l-camera'
-CORE = ('Pattern', 'CameraLogic')
+CORE = ('Pattern', 'CameraLogic', 'Settings')
 DRIVER = ('Gts7lCamera', 'CameraService', 'SyntheticCamera', 'PluginFiles', 'CameraPower', 'Cci', 'Receiver', 'SensorCamera')
 
 

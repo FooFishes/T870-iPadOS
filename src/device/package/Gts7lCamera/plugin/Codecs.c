@@ -1,6 +1,7 @@
 // 从 A10X 起，CMCapture 给每个镜头都写上「支持 HEVC 和 HEIF」，与我们的配置文件无关，相机应用因此拍 HEIC、录 HEVC。
 // 这两种都要硬件编码器，平板上没有，照片在编码时失败（-12782）。JPEG 有系统自带的软件编码，H.264 见 Encoder.c。
-// 应用从镜头提供的格式里选，没有 HEVC 时自己改用 JPEG 和 H.264，所以只要在镜头登记时去掉这几项。
+// 所以在镜头登记时去掉这几项。录像时应用从镜头提供的格式里选，自己改用 H.264；
+// 拍照时它只看「设置 > 相机 > 格式」，选项由内核改成「兼容性最佳」，见 ../PluginFiles.cpp。
 // 来源：对 iPadOS 17.7 的 CMCapture、CMPhoto 和 CameraUI 的反汇编
 #include "Codecs.h"
 #include "Link.h"
