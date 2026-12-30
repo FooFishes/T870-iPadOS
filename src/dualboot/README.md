@@ -60,6 +60,9 @@ python3 src/dualboot/verify.py dual.img t870/backup/partitions/boot.img boot.img
 # 要按日志里的地址查源码时，build.py 加 --elf stage.elf 另存带符号的选择程序；verify.py 加 --elf stage.elf 核对它是不是这个镜像的
 ```
 
+`build.py` 换文件的途中断电，镜像旁边也不会是另一次构建的 ELF。这要靠同步目录：直接在 Windows 上运行，或者输出所在的文件系统不能同步目录时，
+断电后留下哪几步没有保证，要用 `verify.py --elf` 核对，或者重新构建。WSL 的磁盘和 `/mnt/c` 都能同步目录。
+
 `--remember` 决定是否记住上次的选择，逐级打开：
 
 | 值 | 作用 |

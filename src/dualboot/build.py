@@ -9,6 +9,7 @@
 
 iPadOS 的 boot.img 由 src/uefi/build.sh 生成。环境变量 UEFI 是 Mu-Silicium 目录（默认在 WORK 里，WORK 默认 ~/unixnu），从中取屏幕字体。
 输出不能是任何一个输入。先在内存里做好并核对，再换掉原来的输出；失败时原来的文件不变。
+途中断电时，镜像旁边也不会留下另一次构建的 ELF；但在 Windows 上运行，或者输出所在的文件系统不能同步目录时，不保证这一点。
 输出和 boot 分区一样大（68 MiB），含有三星、苹果的程序，不得提交。做好后用 verify.py 检查。
 
 镜像里的内核 = 安卓内核（只改第一条指令）+ 选择程序 + BootShim 和 UEFI + iPadOS 的 payload，整个用 gzip 压缩。
@@ -81,14 +82,17 @@ def separate(*paths):
 
 
 def sync_folder(folder):
-    """等目录里的改名和删除写进磁盘，不然断电后留下的可能是后一步、没有前一步。"""
-    if not hasattr(os, "O_DIRECTORY"):   # Windows 不能打开目录
+    """等目录里的改名和删除写进磁盘，不然断电后留下的可能是后一步、没有前一步。
+
+    Windows 不能打开目录，有的文件系统不能同步目录。这时跳过，断电后留下哪几步没有保证。
+    """
+    if not hasattr(os, "O_DIRECTORY"):
         return
     handle = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(handle)
     except OSError as error:
-        if error.errno != errno.EINVAL:  # 这个文件系统的目录不能同步
+        if error.errno != errno.EINVAL:
             raise
     finally:
         os.close(handle)
@@ -99,6 +103,7 @@ def publish(files):
 
     先写好新的、另存旧的，都在旁边新建文件，写进磁盘并读回核对。换的时候先拿走旧的附属文件，再换镜像，最后放新的附属文件，
     每一步写进磁盘以后才做下一步，所以就算在这中间断电，镜像旁边也不会是另一次构建的附属文件。
+    目录不能同步时（见 sync_folder）只在断电这一点上没有保证，那以后要用 verify.py --elf 核对。
     """
     made, targets = [], [path.resolve() for path, _ in files]
 
