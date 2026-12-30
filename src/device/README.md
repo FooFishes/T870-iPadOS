@@ -54,7 +54,7 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 
 ## Wi‑Fi 驱动的来源
 
-硬件驱动是 Linux 的 ath11k、mac80211 和 cfg80211（GPL‑2.0 或 ISC），由上游组件 `Ath12kWifi` 的兼容层接到 XNU。这些源码不在本仓库里，编译时从上游组件的下载目录读取；没有它们时照样能编译，只是没有 Wi‑Fi。**带有 Wi‑Fi 的内核包含 GPL 代码，和苹果的内核组件链接在一起，只能自己使用，不能分发。**
+硬件驱动是 Linux 的 ath11k、mac80211 和 cfg80211（GPL‑2.0 或 ISC），由上游组件 `Ath12kWifi` 的兼容层接到 XNU。这些源码不在本仓库里，编译时从上游组件的下载目录读取；没有它们时照样能编译，只是没有 Wi‑Fi。对 ath11k 的改动写在 `scripts/build-gts7l-wifi.py` 的 `CHANGES` 里，编译时套用，不改动下载的文件。**带有 Wi‑Fi 的内核包含 GPL 代码，和苹果的内核组件链接在一起，只能自己使用，不能分发。**
 
 固件（`amss.bin`、`m3.bin`、`board.bin`）取自平板自己的分区备份，放在 `t870/firmware/wifi/qca6390`，不在仓库里。
 
