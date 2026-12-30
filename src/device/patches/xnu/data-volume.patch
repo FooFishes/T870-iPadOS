@@ -5,31 +5,30 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  }
  #endif
  
-+/* Shows the bundles in /private/var/ngpu/addons next to those of /System/Library/Extensions, where Metal looks for the
-+ * plugin of a GPU. The system volume itself does not change, and code in the bundles still has to be in a trust cache. */
++/* Shows the entries of the directory source next to those of the directory point (merge), or in their place. Neither
++ * volume changes, and code in source still has to be in a trust cache. */
 +static void
-+gts7l_show_plugins(proc_t p, user_addr_t scratch)
++gts7l_show(proc_t p, user_addr_t scratch, bool merge, const char *what, const char *source, const char *point)
 +{
 +	extern volatile int native_bindfs_boot_mount;
-+	static const char source[] = "/private/var/ngpu/addons", point[] = "/System/Library/Extensions";
 +	vnode_t found = NULLVP;
 +	int32_t result = 0;
 +	int error = vnode_lookup(source, 0, &found, vfs_context_current());
 +
 +	if (error) {
-+		printf("gts7l: no plugins (%d)\n", error);
++		printf("gts7l: no %s (%d)\n", what, error);
 +		return;
 +	}
 +	vnode_put(found);
-+	struct mount_args request = { .type = scratch, .path = scratch + 0x20, .flags = MNT_RDONLY | MNT_UNION, .data = scratch + 0x100 };
++	struct mount_args request = { .type = scratch, .path = scratch + 0x20, .flags = MNT_RDONLY | (merge ? MNT_UNION : 0), .data = scratch + 0x100 };
 +	if ((error = copyout("bindfs", request.type, sizeof("bindfs"))) == 0 &&
-+	    (error = copyout(point, request.path, sizeof(point))) == 0 &&
-+	    (error = copyout(source, request.data, sizeof(source))) == 0) {
++	    (error = copyout(point, request.path, strlen(point) + 1)) == 0 &&
++	    (error = copyout(source, request.data, strlen(source) + 1)) == 0) {
 +		native_bindfs_boot_mount = 1;
 +		error = mount(p, &request, &result);
 +		native_bindfs_boot_mount = 0;
 +	}
-+	printf("gts7l: plugins in %s: %s (%d)\n", point, error ? "failed" : "shown", error);
++	printf("gts7l: %s in %s: %s (%d)\n", what, point, error ? "failed" : "shown", error);
 +}
 +
 +/* Mounts the APFS volume of the ipados-data partition on /private/var. The device comes from package/Gts7lUfs, which
@@ -83,17 +82,29 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	}
 +	printf("gts7l: %s on /private/var: %s (%d)\n", path, error ? "failed" : "mounted", error);
 +	if (!error) {
-+		gts7l_show_plugins(p, scratch);
++		/* Metal looks for the plugin of a GPU in /System/Library/Extensions. */
++		gts7l_show(p, scratch, true, "plugins", "/private/var/ngpu/addons", "/System/Library/Extensions");
 +	}
 +}
 +
  static int
  load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
  {
-@@ -8191,5 +8273,6 @@
+@@ -8191,5 +8273,17 @@
  	boot_progress_stage("SystemOS mount returned");
  	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
  #endif
++	/* Weather, Notes, Calendar and the other removable apps ship in the system volume's own /private/var, which the data
++	 * volume is about to cover. A restore copies them into the data volume and installs them during the first setup, which
++	 * is skipped here. As built-in apps they need no copy and no installation. gts7l-apps=0 leaves them out. */
++	int apps = 1;
++	PE_parse_boot_argn("gts7l-apps", &apps, sizeof(apps));
++	if (apps) {
++		gts7l_show(p, (user_addr_t)scratch_addr, true, "apps", "/private/var/staged_system_apps", "/Applications");
++		/* The system also has a stand-in with the same name for most of these apps, for the time until the restore has
++		 * installed them. Next to one, an app counts as incomplete and the system ignores its widgets. */
++		gts7l_show(p, (user_addr_t)scratch_addr, false, "stand-ins", "/private/var/empty", "/System/Library/AppPlaceholders");
++	}
 +	gts7l_mount_data(p, (user_addr_t)scratch_addr);
  #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
  	boot_progress_stage("Data mount enter");
