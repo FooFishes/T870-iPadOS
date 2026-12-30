@@ -11,7 +11,7 @@ typedef void (*MicSink)(void *context, const int16_t *samples, uint32_t frames);
 //   1 只读：SMMU 登记表
 //   2 启动 ADSP（还需要 gts7l-dsp=5），打开通道，询问它是否就绪
 //   3 请 ADSP 给音频寄存器供电、供时钟，然后撤销
-//   4 读音频寄存器，不写
+//   4 读引脚和时钟寄存器，不写
 //   5 设置引脚、麦克风时钟和解调器，读回，再关闭
 //   6 启动 ADSP 的音频端口，再停止
 //   7 录 10 秒，每秒在日志里记一次音量。不经过 iPadOS

@@ -61,8 +61,9 @@ const uint32_t mic_codec_stop_count = COUNT(mic_codec_stop);
 const struct codec_probe mic_codec_probes[] = {
   {"pin6", PIN(6, 0)}, {"pin7", PIN(7, 0)}, {"pin8", PIN(8, 0)}, {"pin9", PIN(9, 0)},
   {"va clock", VA(0x00)}, {"va counter", VA(0x04)}, {"va top", VA(0x80)}, {"mic clock 0", VA(0x84)}, {"mic clock 1", VA(0x88)}, {"mic reset", VA(0x94)},
-  {"tx clock", TX(0x00)}, {"tx counter", TX(0x04)}, {"tx rate", TX(0x90)}, {"input 0", TX(0x100)}, {"input 1", TX(0x108)},
+  {"tx clock", TX(0x00)}, {"tx counter", TX(0x04)}, {"tx rate", TX(0x90)},
+  {"input 0", TX(0x100)}, {"input 1", TX(0x108)},
   {"path 0", DECODER(0, PATH_CONTROL)}, {"setup 0", DECODER(0, PATH_SETUP)}, {"volume 0", DECODER(0, VOLUME)},
   {"path 1", DECODER(1, PATH_CONTROL)}, {"setup 1", DECODER(1, PATH_SETUP)}, {"volume 1", DECODER(1, VOLUME)},
 };
-const uint32_t mic_codec_probe_count = COUNT(mic_codec_probes);
+const uint32_t mic_codec_probe_count = COUNT(mic_codec_probes), mic_codec_early_count = 13;

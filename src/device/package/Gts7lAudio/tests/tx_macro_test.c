@@ -54,6 +54,10 @@ int main(void)
     run(mic_codec_stop, mic_codec_stop_count, 0);
     assert(!(at(TX_MACRO_BASE) & 1) && !(at(VA_MACRO_BASE) & 1) && !(at(VA_MACRO_BASE + 0x84) & 1) && !(at(AUDIO_PINS_BASE + 0x6000) & 0x200));
   }
+  // 时钟打开之前只读引脚和时钟开关，不读解调器
+  assert(mic_codec_early_count < mic_codec_probe_count);
+  for (uint32_t i = 0; i < mic_codec_probe_count; i++)
+    assert((mic_codec_probes[i].address >= TX_MACRO_BASE + 0x100 && mic_codec_probes[i].address < TX_MACRO_BASE + 0x1000) == (i >= mic_codec_early_count));
   for (uint32_t i = 0; i < mic_codec_probe_count; i++) assert(cell(mic_codec_probes[i].address) && mic_codec_probes[i].name[0]);
   puts("TxMacro 通过");
 }

@@ -24,10 +24,11 @@ struct codec_write { uint32_t address, mask, value, wait; };
 extern const struct codec_write mic_codec_start[], mic_codec_stop[];
 extern const uint32_t mic_codec_start_count, mic_codec_stop_count;
 
-// 日志里记录的寄存器，设置前后各读一次
+// 日志里记录的寄存器。前 mic_codec_early_count 个是引脚和时钟开关，设置之前也可以读；
+// 后面的属于解调器，要等模块的时钟打开（mic_codec_start）以后才读。Linux 和原厂驱动也都是先开时钟
 struct codec_probe { const char *name; uint32_t address; };
 extern const struct codec_probe mic_codec_probes[];
-extern const uint32_t mic_codec_probe_count;
+extern const uint32_t mic_codec_probe_count, mic_codec_early_count;
 
 #ifdef __cplusplus
 }

@@ -105,9 +105,9 @@ struct Codec {
   void start() { on = true; apply(mic_codec_start, mic_codec_start_count); }
   void stop() { apply(mic_codec_stop, mic_codec_stop_count); }
   // 每行四个。先写出名称再读，万一读的时候停住，日志能说明是哪一组
-  void report(const char *when) const {
-    for (uint32_t i = 0; i < mic_codec_probe_count; i += 4) {
-      const uint32_t count = min(4u, mic_codec_probe_count - i);
+  void report(const char *when, uint32_t total = mic_codec_probe_count) const {
+    for (uint32_t i = 0; i < total; i += 4) {
+      const uint32_t count = min(4u, total - i);
       LOG("reading %s from %07x", when, mic_codec_probes[i].address);
       uint32_t v[4] = {};
       const char *n[4] = {"", "", "", ""};
@@ -236,7 +236,7 @@ bool check(uint32_t level) {
   LOG("level 3: power and clocks");
   if (!advance(MIC_CODEC_READY - 1)) return false;
   LOG("votes %x %x, clocks on", session.vote[0], session.vote[1]);
-  if (level >= 4) { LOG("level 4: registers"); codec.report("before"); }
+  if (level >= 4) { LOG("level 4: registers"); codec.report("before", mic_codec_early_count); }
   if (level >= 5) {
     LOG("level 5: microphones and decimators");
     codec.start();
