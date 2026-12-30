@@ -20,7 +20,8 @@ struct Bench {
       uint32_t level;
       uint64_t pause;
       const auto step = state.next(now, &level, &pause);
-      if (step == BacklightState::Rest) { now = end; return; }
+      if (step == BacklightState::Rest && !pause) { now = end; return; }
+      if (step == BacklightState::Rest) { now += pause < end - now ? pause : end - now; continue; }
       if (step == BacklightState::Wait) { expect(pause > 0 && pause <= BacklightState::longestPause, "等待的时间"); now += pause < end - now ? pause : end - now; continue; }
       const bool accepted = now >= busyUntil;
       attempts++;
@@ -31,7 +32,22 @@ struct Bench {
   }
   bool resting() { uint32_t level; uint64_t pause; return state.next(now, &level, &pause) == BacklightState::Rest; }
 };
-constexpr uint64_t second = 1000000;
+constexpr uint64_t second = 1000000, tick = second / 120;
+
+// 系统的渐变：每 1/120 秒一条请求，从 from 到 to 共 steps 步，只发第 first 到 last 步。返回有没有因此亮屏
+bool fade(Bench &b, uint32_t from, uint32_t to, unsigned steps, unsigned first, unsigned last) {
+  bool woke = false;
+  for (unsigned i = first; i <= last; i++) {
+    woke |= b.state.request(b.now, from + (static_cast<int>(to) - static_cast<int>(from)) * static_cast<int>(i) / static_cast<int>(steps), 0);
+    b.run(tick);
+  }
+  return woke;
+}
+Bench lit(uint32_t level) {
+  Bench b;
+  b.state.panel = b.state.target = b.lit = level;
+  return b;
+}
 }  // namespace
 
 int main() {
@@ -129,6 +145,64 @@ int main() {
     expect(b.lit == 90, "从熄屏直接到目标，没有渐变");
     b.run(second);
     expect(b.lit == 90 && b.resting(), "之后不会再按渐变变暗");
+  }
+  // 复核里的情况：熄屏时渐变还没有走完，剩下的请求在各种延迟之后才到
+  for (unsigned lateMs = 0; lateMs < 500; lateMs += 20) {
+    Bench b = lit(180);
+    fade(b, 180, 0, 60, 1, 20);
+    b.state.power(b.now, false);
+    b.run(second / 20);
+    b.brightest = 0;
+    b.run(lateMs * 1000 > second / 20 ? lateMs * 1000 - second / 20 : 1);
+    expect(!b.state.request(b.now, 110, 0), "迟到的一条请求不亮屏");
+    b.run(2 * second);
+    expect(!b.brightest && b.lit == BACKLIGHT_OFF, "迟到的一条请求之后背光仍然关着");
+    expect(b.state.power(b.now, true), "画面来了照常亮屏");
+    b.run(second / 10);
+    expect(b.lit == 110, "亮度是最后一次请求的数值");
+  }
+  {
+    // 渐变长达一秒，熄屏以后还在继续。中间没有停顿，全部算熄屏之前开始的
+    Bench b = lit(300);
+    fade(b, 300, 100, 120, 1, 10);
+    b.state.power(b.now, false);
+    b.run(20000);
+    b.brightest = 0;
+    expect(!fade(b, 300, 100, 120, 11, 120) && !b.brightest, "熄屏以后继续的渐变不亮屏");
+    b.run(second);
+    expect(b.state.request(b.now, 150, 0), "安静一阵以后的请求能亮屏");
+    b.run(second / 10);
+    expect(b.lit == 150, "系统只提高亮度也能亮屏");
+    b.state.power(b.now, true);
+    b.run(20 * second);
+    expect(b.lit == 150 && b.resting(), "画面来了以后一直亮着");
+  }
+  {
+    // v140 真机上的顺序：先渐变到最暗再熄屏，亮屏时从最暗升上来。立刻再亮屏也不用等
+    Bench b = lit(113);
+    fade(b, 113, 0, 12, 1, 12);
+    b.state.power(b.now, false);
+    b.run(second / 10);
+    expect(b.lit == BACKLIGHT_OFF, "渐变到底以后熄屏");
+    expect(fade(b, 0, 113, 24, 1, 24), "到底以后再升高，就是要亮屏");
+    b.run(second / 10);
+    expect(b.lit == 113, "渐变到原来的亮度");
+  }
+  {
+    // 分不清是不是旧请求时先亮起来。一直没有画面，说明不是要亮屏
+    Bench b = lit(180);
+    b.state.power(b.now, false);
+    b.run(2 * second);
+    expect(b.state.request(b.now, 120, 0), "很久以后的一条请求");
+    b.run(second);
+    expect(b.lit == 120, "先亮起来");
+    for (unsigned i = 0; i < 40; i++) { b.state.expired(b.now); b.run(second / 10); }
+    expect(b.lit == BACKLIGHT_OFF, "没有画面就重新关掉");
+    b.run(100 * second);
+    expect(b.resting() && b.lit == BACKLIGHT_OFF, "关掉以后不再动");
+    expect(b.state.power(b.now, true), "以后有画面时照常亮屏");
+    b.run(second / 10);
+    expect(b.lit == 120, "亮度是最后一次请求的数值");
   }
   {
     // 每秒 60 次的小步请求，面板一直忙：发送次数有上限
