@@ -165,6 +165,17 @@ bool openBank(const ArmSmmu4KConfig *config, const ArmSmmu4KResult *tables) {
   return bank.readTable() && confirmed(false);
 }
 
+// 允许接收端写内存之前的最后一次核对，三样在同一处看：登记表、我们的映射表、有没有错误。打开时已经核对过登记，但是配置传感器用了一些时间，
+// 断流以后重新开始时更久。旧的错误刚刚清掉，接收端也刚复位，这时又有错误，说明还有别的访问在用这张表
+bool readyToWrite() {
+  gts7l_smmu_lock();
+  const bool streams = bank.readTable() && confirmed(false), ours = stillOurs();
+  const uint32_t fault = bank.fault() & SmmuBank::faultBits;
+  gts7l_smmu_unlock();
+  if (fault) LOG("SMMU bank %u has a NEW fault %08x at %llx, not starting", bank.number, fault, bank.faultAddress());
+  return streams && ours && !fault;
+}
+
 // ---- 各个部件 ----
 
 void startPhy(const ReceiverInput &in) {
@@ -331,7 +342,7 @@ bool receiver_start(const ReceiverInput &in, int first, int second) {
   if ((!lite.base && !lite.adopt(mapPhysical(liteBase, liteSize, 0))) || !phy.adopt(mapPhysical(phyBase + in.phy * phySize, phySize, 0))) return false;
   LOG("ife-lite version %08x, csid version %08x", lite.read(liteVersion), csid(csidVersion));
   bank.clearFault();
-  if (!resetWriter() || !resetDecoder()) return false;
+  if (!resetWriter() || !resetDecoder() || !readyToWrite()) return false;
   resting = false;
   startWriter(in, first, second);
   startDecoder(in);

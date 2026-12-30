@@ -360,6 +360,38 @@ static void doubting(Client &a) {
   }
 }
 
+// 登记表核对过之后、开始写之前又变了，或者断流以后重新开始时已经变了：每次允许写之前都再看一遍
+static void changing(Client &a) {
+  static const uint32_t other = gpu_smr(0xc00, 0);
+  void (*const changes[])() = {[] { hardware.match[0] = other; }, [] { hardware.target[15] ^= 1; }, [] { hardware.bank = false; }, [] { hardware.returning = 1u << 1; }};
+  auto restore = [] { std::lock_guard<std::recursive_mutex> hold(hardware.mutex); hardware.match[0] = 0; hardware.target[15] = hardware.target[14]; hardware.bank = true; hardware.returning = 0; };
+  CHECK(registered() && !hardware.match[0] && hardware.match[15] && hardware.target[15] == hardware.target[14]);
+  hardware.fault = 1u << 10 | 1u << 31;                    // 以前的错误会清掉；第 10 位是格式，不是错误，平板上一直有
+  for (auto change : changes) {
+    hardware.supplied = change;
+    clear();
+    a.start(0, kIOReturnIOError);
+    CHECK(!hardware.writing && !hardware.count("writer on") && hardware.count("sensor on") == 1 && !hardware.powered);
+    hardware.supplied = nullptr;
+    restore();
+    a.call(CAMERA_STOP, {a.start()});
+  }
+  for (auto change : changes) {
+    const uint64_t n = a.start();
+    CHECK(a.wait(n).sequence);
+    { std::lock_guard<std::recursive_mutex> hold(hardware.mutex); hardware.stalled = true; change(); hardware.steps.clear(); }
+    for (const uint64_t until = ms() + 5000; hardware.count("reset") < 3 && ms() < until;) usleep(2000);
+    CHECK(hardware.count("reset") >= 3 && !hardware.count("writer on"));                                  // 试过重新开始，但没有打开
+    { std::lock_guard<std::recursive_mutex> hold(hardware.mutex); hardware.stalled = false; }
+    restore();
+    camera_frame f = {};
+    for (const uint64_t until = ms() + 5000; !f.sequence && ms() < until;) if (a.call(CAMERA_WAIT, {n}, nullptr, &f)) f = {};
+    CHECK(f.sequence && hardware.count("writer on") == 1);
+    a.call(CAMERA_STOP, {n});
+    a.call(CAMERA_DONE, {n});
+  }
+}
+
 // 启用映射表失败可能占掉一张，所以三次之后不再试。放在最后：这之后相机打不开了
 static void exhausting(Client &a) {
   const int programmed = hardware.programmed;
@@ -460,6 +492,7 @@ int main() {
   remapping(a);
   reopening(a);
   doubting(a);
+  changing(a);
   early(a);
   rates(a);
   exhausting(a);
