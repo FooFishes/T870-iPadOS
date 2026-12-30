@@ -42,6 +42,7 @@ enum mic_step {
 #define MIC_CODEC_READY MIC_AFE_FORMAT   // 到这一步之前的都完成后，编解码器的寄存器可以访问
 const char *mic_step_name(enum mic_step step);
 
+#define MIC_MAX_PERIODS 16u
 struct mic_link {
   uint64_t buffer;              // ADSP 看到的地址，已经包含 SMMU 编号
   uint32_t period_bytes, periods;
@@ -55,10 +56,12 @@ struct mic_link {
   uint32_t expected, token;
   bool waiting;
   uint32_t status;              // 0 成功
-  // 第几次录音，写在读取命令的标记里。停止以后才送到的那些段，标记是旧的，不会当成新的一次的声音
+  // 第几次录音，写在读取命令的标记里。停止的那一刻就换一个，之后才送到的那些段标记是旧的，不会当成新的一次的声音
   uint32_t generation;
   uint32_t lent;                // 哪几段交给了 ADSP 还没有写满，每段一位。全部是 0 就不会再有声音
-  uint32_t stale;               // 收到的旧的段数
+  uint16_t lends;               // 一共交出去多少次，也写在标记里
+  uint32_t issued[MIC_MAX_PERIODS];   // 每一段最近一次交出去时的标记。通知必须带着同一个标记，重复的就不会再算一次
+  uint32_t stale;               // 收到的旧的或者重复的段数
   uint32_t strange;             // 不认识的消息数
   bool probing;                 // 正在试探，任何回答都算
   uint32_t answer, word;        // 试探得到的回答：编号、内容的第一个字
@@ -80,6 +83,8 @@ uint32_t mic_ask(struct mic_link *link, unsigned probe, uint8_t *out, uint32_t c
 uint32_t mic_read(struct mic_link *link, uint32_t index, uint8_t *out, uint32_t capacity);
 // 上面的命令没有发出去。generation 是写命令时的 link->generation
 void mic_read_failed(struct mic_link *link, uint32_t generation, uint32_t index);
+// 系统停止录音了：已经交出去的各段从现在起都不算数，不用等停止命令走完
+void mic_abandon(struct mic_link *link);
 
 enum mic_event { MIC_NOTHING, MIC_ANSWER, MIC_FILLED };
 // 处理收到的一条消息。MIC_ANSWER 时结果在 link->status；MIC_FILLED 时 *index 是写满的段，*bytes 是字节数

@@ -65,17 +65,20 @@ static void test_generations(void)
   for (int i = 0; i < 3; i++) size = dsp_fill(&dsp, old[i]);
   assert(mic_receive(&link, old[0], size, &index, &bytes) == MIC_FILLED && index == 0 && link.lent == 0xFE);
   for (int step = MIC_STEPS - 1; step >= 0; step--) assert(perform(&link, &dsp, step, true));
-  // 还没有开始下一次时送到：这一段确实写满了，由调用者决定不用
-  assert(mic_receive(&link, old[1], size, &index, &bytes) == MIC_FILLED && index == 1);
+  // 停止的那一刻起就不算数，不用等到下一次开始
+  mic_abandon(&link);
+  assert(mic_receive(&link, old[1], size, &index, &bytes) == MIC_NOTHING && link.stale == 1);
   start(&link, &dsp);
   const uint32_t strange = link.strange;
-  assert(mic_receive(&link, old[2], size, &index, &bytes) == MIC_NOTHING && link.stale == 1 && link.lent == 0xFF && link.strange == strange);
+  assert(mic_receive(&link, old[2], size, &index, &bytes) == MIC_NOTHING && link.stale == 2 && link.lent == 0xFF && link.strange == strange);
   size = dsp_fill(&dsp, message);
   assert(mic_receive(&link, message, size, &index, &bytes) == MIC_FILLED && index == 0 && bytes == PERIOD);
-  // 同一段通知两次
-  assert(mic_receive(&link, message, size, &index, &bytes) == MIC_NOTHING && link.strange == strange + 1);
+  // 同一段通知两次：还没有再交出去时，和已经又交出去以后，都只算第一次
+  uint8_t request[APR_MAX_MESSAGE];
+  assert(mic_receive(&link, message, size, &index, &bytes) == MIC_NOTHING && link.stale == 3 && link.lent == 0xFE);
+  dsp_receive(&dsp, request, mic_read(&link, 0, request, sizeof(request)), request);
+  assert(mic_receive(&link, message, size, &index, &bytes) == MIC_NOTHING && link.stale == 4 && link.lent == 0xFF && link.strange == strange);
   // 没有还出去的不算在 ADSP 手里；上一次录音的失败不影响这一次
-  mic_read(&link, 0, message, sizeof(message));
   mic_read_failed(&link, link.generation - 1, 0);
   assert(link.lent == 0xFF);
   mic_read_failed(&link, link.generation, 0);
@@ -84,6 +87,29 @@ static void test_generations(void)
   size = dsp_fill(&dsp, message);
   w32(message + 20, 5);
   assert(mic_receive(&link, message, size, &index, &bytes) == MIC_NOTHING && link.lent == 0xFC);
+}
+
+// 录很久以后标记里的次数会绕回来，正常的通知仍然都算数，每一段的旧通知都不算
+static void test_long_recording(void)
+{
+  struct adsp dsp = {0};
+  struct mic_link link;
+  uint8_t message[APR_MAX_MESSAGE], old[PERIODS][APR_MAX_MESSAGE], request[APR_MAX_MESSAGE];
+  uint32_t index = 0, bytes = 0;
+  mic_link_init(&link, BUFFER, PERIOD, PERIODS);
+  link.generation = 0xFFD;
+  for (int round = 0; round < 5; round++) {
+    start(&link, &dsp);
+    for (uint32_t i = 0; i < 70000; i++) {
+      const uint32_t size = dsp_fill(&dsp, message);
+      if (i >= PERIODS) assert(mic_receive(&link, old[i % PERIODS], size, &index, &bytes) == MIC_NOTHING);
+      assert(mic_receive(&link, message, size, &index, &bytes) == MIC_FILLED && index == i % PERIODS);
+      memcpy(old[index], message, size);
+      dsp_receive(&dsp, request, mic_read(&link, index, request, sizeof(request)), request);
+    }
+    for (int step = MIC_STEPS - 1; step >= 0; step--) assert(perform(&link, &dsp, step, true));
+  }
+  assert(link.stale == 5 * (70000 - PERIODS));
 }
 
 // 等不及的命令，它的回答在下一次发同样的命令以后才来：不算下一次的
@@ -177,6 +203,8 @@ static void test_garbage(void)
     mic_link_init(&link, BUFFER, PERIOD, PERIODS);
     mic_request(&link, (enum mic_step)(round % MIC_STEPS), false, message, sizeof(message));
     link.lent = 0xFF;
+    link.issued[link.token & 0xF] = link.token;         // 让内容的检查也走到
+    link.generation = link.token >> 20;
     static uint8_t exact[64];
     uint32_t size = (seed >> 8) % 65;
     uint8_t *data = exact + sizeof(exact) - size;       // 紧贴末尾，多读一个字节就会报错
@@ -212,6 +240,7 @@ int main(void)
   test_probes();
   test_session();
   test_generations();
+  test_long_recording();
   test_late_answer();
   test_refusal();
   test_garbage();

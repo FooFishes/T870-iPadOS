@@ -76,11 +76,16 @@ const char *mic_step_name(enum mic_step step)
 
 void mic_link_init(struct mic_link *link, uint64_t buffer, uint32_t period_bytes, uint32_t periods)
 {
-  *link = (struct mic_link){.buffer = buffer, .period_bytes = period_bytes, .periods = periods};
+  *link = (struct mic_link){.buffer = buffer, .period_bytes = period_bytes, .periods = periods < MIC_MAX_PERIODS ? periods : MIC_MAX_PERIODS};
 }
 
 static uint32_t next_token(struct mic_link *link, uint32_t token) { return (++link->serial & 0xFFFF) << 16 | token; }
-static uint32_t read_token(const struct mic_link *link, uint32_t index) { return (link->generation & 0xFFFFFF) << 8 | index; }
+// 读取命令的标记：第几次录音（12 位）、第几次交出去（16 位）、哪一段（4 位）
+static uint32_t read_token(const struct mic_link *link, uint32_t index) { return link->generation << 20 | (uint32_t)link->lends << 4 | index; }
+static bool current(const struct mic_link *link, uint32_t token, uint32_t index)
+{
+  return link->lent >> index & 1 && token == link->issued[index] && token >> 20 == (link->generation & 0xFFF);
+}
 
 bool mic_undo_blind(enum mic_step step)
 {
@@ -148,7 +153,7 @@ uint32_t mic_request(struct mic_link *link, enum mic_step step, bool undo, uint8
   case MIC_OPEN:
     m.service = ASM; m.source_port = m.target_port = SESSION_PORT; m.opcode = undo ? ASM_CLOSE : ASM_OPEN_READ;
     if (undo) break;
-    link->generation++;
+    mic_abandon(link);
     link->lent = 0;
     put32(&w, 0); put32(&w, 0); put32(&w, NO_STREAM_PROCESSING); put32(&w, FORMAT_PCM); put16(&w, BITS); put16(&w, 0);
     break;
@@ -226,12 +231,15 @@ uint32_t mic_read(struct mic_link *link, uint32_t index, uint8_t *out, uint32_t 
   if (index >= link->periods) return 0;
   put32(&w, (uint32_t)address); put32(&w, (uint32_t)(address >> 32));
   put32(&w, link->map_handle); put32(&w, link->period_bytes); put32(&w, index);
+  link->lends++;
   struct apr_message m = {.kind = KIND_COMMAND, .service = ASM, .source_port = SESSION_PORT, .target_port = SESSION_PORT,
                           .token = read_token(link, index), .opcode = ASM_READ, .payload = body, .size = sizeof(body)};
   uint32_t length = apr_encode(out, capacity, &m);
-  if (length) link->lent |= 1u << index;
+  if (length) { link->lent |= 1u << index; link->issued[index] = m.token; }
   return length;
 }
+
+void mic_abandon(struct mic_link *link) { link->generation++; }
 
 void mic_read_failed(struct mic_link *link, uint32_t generation, uint32_t index)
 {
@@ -248,9 +256,9 @@ enum mic_event mic_receive(struct mic_link *link, const void *data, uint32_t siz
     // 状态、地址（两个字）、映射编号、数据长度、偏移、时间（两个字）、标志、帧数、序号
     if (m.size < 24) { link->strange++; return MIC_NOTHING; }
     uint64_t address = second | (uint64_t)get32(m.payload + 8) << 32;
-    uint32_t length = get32(m.payload + 16), offset = get32(m.payload + 20), n = m.token & 0xFF;
-    if (n < link->periods && m.token != read_token(link, n)) { link->stale++; return MIC_NOTHING; }
-    if (n >= link->periods || !(link->lent >> n & 1)) { link->strange++; return MIC_NOTHING; }
+    uint32_t length = get32(m.payload + 16), offset = get32(m.payload + 20), n = m.token & 0xF;
+    if (n >= link->periods) { link->strange++; return MIC_NOTHING; }
+    if (!current(link, m.token, n)) { link->stale++; return MIC_NOTHING; }
     // 从这里起这一段回到我们手里，内容不对也一样
     link->lent &= ~(1u << n);
     if (address != link->buffer + (uint64_t)n * link->period_bytes ||
