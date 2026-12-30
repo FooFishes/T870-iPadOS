@@ -30,6 +30,9 @@ extern volatile uint32_t native_legacy_formats[10], native_legacy_swapstat[16]; 
 bool native_aks_state_enabled(void);
 void ramoops_release_screen(void);  // ramoops-console.patch
 void gts7l_backlight_start(void);   // Backlight.cpp
+void gts7l_scanout_start(uint64_t base, uint64_t bytes);  // Scanout.cpp
+void gts7l_scanout_show_first(void);
+void gts7l_scanout_report(void);
 int proc_selfpid(void);
 void proc_selfname(char *buffer, int size);
 }
@@ -122,6 +125,7 @@ void startDisplay() {
   surfaces->release();
   if (IOService *nub = publishFramebuffer(video)) {
     if (enabled("fb-gpu")) startPresenter(nub);
+    if (presenter) gts7l_scanout_start(video.v_baseAddr, video.v_rowBytes * video.v_height);
     launch(native_legacy_display_allocate(), nub, "display");
     nub->release();
   }
@@ -152,7 +156,7 @@ void frameOffered() {
 
 void frameCopied() {
   uint64_t since = __atomic_exchange_n(&copying, 0, __ATOMIC_ACQ_REL), ticks = mach_absolute_time() - since;
-  if (!since) return;   // 由 CPU 复制的画面
+  if (!since) return gts7l_scanout_show_first();   // 由 CPU 复制的画面
   __atomic_fetch_add(&gpuTicks, ticks, __ATOMIC_RELAXED);
   increment(&gpuCopies);
   if (ticks > gpuLongest) gpuLongest = ticks;
@@ -188,6 +192,7 @@ void reportFrames() {
         count > seenCopies ? nanoseconds(ticks - seenTicks) / 1000 / (count - seenCopies) : 0, slow - seenSlow, native_gop_gpu_offers,
         native_gop_gpu_completions, native_gop_gpu_failures, native_gop_gpu_abandoned);
   reportTiming();
+  gts7l_scanout_report();
   memcpy(seen, paths, sizeof(seen));
   since = now, seenFrames = frames, seenTicks = ticks, seenCopies = count, seenSlow = slow;
 }

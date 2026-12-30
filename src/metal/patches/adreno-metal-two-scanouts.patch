@@ -1,0 +1,43 @@
+--- a/GpuScanoutClient.h
++++ b/GpuScanoutClient.h
+@@ -72,6 +72,12 @@
+         presenter_ = new gpupresent::Presenter(device, scanout);
+         note(0x6715);
+         if (!presenter_->ready()) return fail(3, 0);
++        // A mapping with room for a second frame: frames with an odd sequence number go there, and the display driver shows the one that completed.
++        if (length >= 2 * scanout.bytes) {
++            scanout.base = (uint8_t *)scanout.base + scanout.bytes;
++            second_ = new gpupresent::Presenter(device, scanout);
++            if (!second_->ready()) return fail(3, 1);
++        }
+         stats_->step = 4;
+         return true;
+     }
+@@ -101,7 +107,8 @@
+         const uint64_t offeredUs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+         if (NBWaitInFlight) NBWaitInFlight(offeredUs);
+         const uint64_t began = mach_absolute_time();
+-        const gpupresent::Result r = presenter_->present({(const void *)(uintptr_t)swap.address, (size_t)((swap.bytes + page - 1) & ~(page - 1)),
++        gpupresent::Presenter *presenter = second_ && (swap.sequence & 1) ? second_ : presenter_;
++        const gpupresent::Result r = presenter->present({(const void *)(uintptr_t)swap.address, (size_t)((swap.bytes + page - 1) & ~(page - 1)),
+                                                           (size_t)swap.stride, swap.width, swap.height, swap.reserved, swap.format});
+         {
+             static mach_timebase_info_data_t base;
+@@ -110,7 +117,7 @@
+             stats_->totalMs += stats_->lastMs;
+         }
+         stats_->lastResult = (int)r;
+-        if (r == gpupresent::kOk && swap.format == NGP_BGRX8888 && stats_->verified < 4) verify(swap);
++        if (r == gpupresent::kOk && swap.format == NGP_BGRX8888 && stats_->verified < 4 && presenter == presenter_) verify(swap);
+         note(0x6731);   // the GPU copy returned
+         const uint64_t copiedUs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+         NGPComplete done = {swap.sequence, r == gpupresent::kOk ? 0u : 0xe00002bcu /* kIOReturnError */, 0};
+@@ -140,7 +147,7 @@
+     void note(uint32_t value) {if (transport_.mark) transport_.mark(transport_.context, value);}
+     bool fail(int step, int error) {stats_->step = step; stats_->error = error; return false;}
+     Transport transport_ = {};
+-    gpupresent::Presenter *presenter_ = nullptr;
++    gpupresent::Presenter *presenter_ = nullptr, *second_ = nullptr;
+     gpupresent::Scanout scanout_ = {};
+     Stats *stats_ = nullptr;
+ };

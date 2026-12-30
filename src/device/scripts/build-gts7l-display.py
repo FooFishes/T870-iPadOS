@@ -262,14 +262,17 @@ def main():
     def compile_object(source):
         target = OUT / f'{source.stem}.o'
         command, directory = platform.compile_command(source, target)
-        subprocess.run([*command, '-mgeneral-regs-only', '-Wno-unused-parameter', '-DNATIVE_LEGACY_CANCEL_SWAPS=1', '-I', str(OUT)], cwd=directory, check=True)
+        # 把画面交给插件的两个函数由 Scanout.cpp 包一层，组件里的改名
+        renamed = [f'-Dnative_gop_handoff_{name}=component_gop_handoff_{name}' for name in ('call', 'memory')] if source == presenter else []
+        subprocess.run([*command, *renamed, '-mgeneral-regs-only', '-Wno-unused-parameter', '-DNATIVE_LEGACY_CANCEL_SWAPS=1', '-I', str(OUT),
+                        '-I', str(component.parent)], cwd=directory, check=True)
         check_object(target.read_bytes(), target.name)
         return target
 
     component = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
     presenter = component.with_name('NativeGOPPresenter.cpp')
     objects = [compile_object(path) for path in (component, presenter, PACKAGE / 'Gts7lDisplay.cpp', PACKAGE / 'Backlight.cpp',
-                                                 PACKAGE / 'Screenshot.cpp')]
+                                                 PACKAGE / 'Scanout.cpp', PACKAGE / 'Screenshot.cpp')]
     link = OUT / 'PanelLink.o'
     ufs.compile_core(PACKAGE / 'PanelLink.c', link)
     objects.append(link)
