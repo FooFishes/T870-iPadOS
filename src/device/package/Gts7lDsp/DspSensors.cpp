@@ -219,7 +219,7 @@ void serve(void *, wait_result_t) {
   }
   LOG("sensors: the file service stopped");
 }
-// 重复一步，直到它回答 0。传感器进程比系统晚就绪，在那以前它会拒绝；Android 的 sscrpcd 每 25 毫秒重来一次，也没有次数限制。
+// 重复一步，直到它回答 0。传感器进程比系统晚就绪，在那以前它会拒绝；Android 的 sscrpcd 失败后隔 25 毫秒重来。
 // 没有回答的调用以后还占着一块内存，所以只再试一次
 template <typename Step> bool untilAccepted(const char *what, Step step) {
   int32_t result = 0, before = 0;

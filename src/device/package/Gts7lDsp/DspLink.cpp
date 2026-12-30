@@ -316,8 +316,9 @@ bool Link::openNetwork() {
   IOLockUnlock(networkLock);
   if (!networkChannel) return false;
   listen(statePort, processMessage, this);
-  // ADSP 里转发音频消息的程序先向应用处理器查询 avs/audio 在哪个进程里，再等那个进程就绪；在那以前收到的音频消息都丢掉，也不回答。
-  // SLPI 没有这项服务也能工作，所以不告诉它
+  // ADSP 里转发音频消息的程序只在音频进程就绪时转发，否则丢掉消息，也不回答。它从两处得知就绪：音频进程自己报告；
+  // 或者向应用处理器查询 avs/audio 在哪个进程里，再跟踪那个进程的状态。Android 由 pd-mapper 回答后一种，这里由我们回答。
+  // 没有回答是否就是收不到音频消息的原因，还没有在平板上证实。SLPI 没有这项服务也能工作，所以不告诉它
   if (facts->locator && listen(locatorPort, locate, this)) {
     IOLockLock(networkLock);
     qrtr_announce(&network, LOCATOR_SERVICE, LOCATOR_VERSION, locatorPort);
