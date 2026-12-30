@@ -16,9 +16,11 @@ station() {
   "$OUT/station"
 }
 system() { gcc -Wall -Wextra -Werror "${FLAGS[@]}" -I"$COMPONENT/include" wifi_system_test.c ../WifiSystem.c -o "$OUT/system"; "$OUT/system"; }
-# 三部分互不相关，同时进行
+# 编译脚本的增量编译，用现做的几个小文件
+build() { python3 -B build_test.py; }
+# 四部分互不相关，同时进行
 PARTS=()
-for part in memory station system; do (set -e; $part) & PARTS+=($!); done
+for part in memory station system build; do (set -e; $part) & PARTS+=($!); done
 RESULT=0
 for part in "${PARTS[@]}"; do wait "$part" || RESULT=1; done
 exit $RESULT

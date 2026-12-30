@@ -66,7 +66,7 @@ def driver_tree():
     linux = COMPONENT / 'deps/linux/drivers/net/wireless/ath'
     tree = OUT / 'driver/ath11k'
     tree.mkdir(parents=True, exist_ok=True)
-    names = set()
+    names, kept = set(), {'trace.h'}
     for path in [*sorted((linux / 'ath11k').glob('*.[ch]')), linux / 'spectral_common.h']:
         link = tree / path.name if path.parent.name == 'ath11k' else tree.parent / path.name
         names |= set(re.findall(r'trace_ath11k_\w+', path.read_text()))
@@ -77,8 +77,13 @@ def driver_tree():
                 raise SystemExit(f'{path.name} 和预期不同，不能修改')
             link.unlink(missing_ok=True)
             link.write_text(source.replace(before, after))
-        elif path.name != 'trace.h' and not link.exists():
+        elif path.name != 'trace.h' and not (link.is_symlink() and link.readlink() == path):   # 组件换了位置时要重新链接
+            link.unlink(missing_ok=True)
             link.symlink_to(path)
+        kept.add(path.name)
+    for path in tree.iterdir():          # 上游已经没有的文件
+        if path.name not in kept:
+            path.unlink()
     lines = ['#pragma once', *(f'#define {name}(...) {"0" if name.endswith("_enabled") else "((void)0)"}' for name in sorted(names))]
     text = '\n'.join(lines) + '\n'
     if not (tree / 'trace.h').is_file() or (tree / 'trace.h').read_text() != text:
@@ -111,6 +116,36 @@ def folders_of(source):
         yield out / 'cfg80211'
 
 
+class Inputs:
+    """判断目标文件是否要重新编译。每个目标记下编译器列出的全部输入（源文件和实际用到的头文件，来自 -MD），
+    任何一个的内容变了就重新编译；参数、编译器或者目录里的文件名变了，全部重新编译。"""
+
+    def __init__(self, *common):
+        self.common, self.seen = '\0'.join(map(str, common)), {}
+
+    def content(self, path):
+        if path not in self.seen:
+            try:
+                self.seen[path] = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+            except OSError:
+                self.seen[path] = 'missing'
+        return self.seen[path]
+
+    def key(self, target, flags):
+        """目标的输入合成的摘要。没有编译过时返回 None。"""
+        listing = target.with_suffix('.d')
+        if not target.is_file() or not listing.is_file():
+            return None
+        names = re.findall(r'(?:\\.|\S)+', listing.read_text().split(':', 1)[1].replace('\\\n', ' '))
+        paths = sorted({re.sub(r'\\(.)', r'\1', name).replace('$$', '$') for name in names})
+        lines = [self.common, *map(str, flags), *(f'{path} {self.content(path)}' for path in paths)]
+        return hashlib.sha256('\0'.join(lines).encode()).hexdigest()
+
+    def current(self, target, flags):
+        key, stamp = self.key(target, flags), target.with_suffix('.key')
+        return key is not None and stamp.is_file() and stamp.read_text() == key
+
+
 def linux_objects():
     tree = driver_tree()
     resources = subprocess.run(['xcrun', 'clang', '-print-resource-dir'], capture_output=True, text=True, check=True).stdout.strip()
@@ -122,28 +157,22 @@ def linux_objects():
     folder = OUT / 'linux'
     folder.mkdir(exist_ok=True)
 
-    # 这些文件很少变化，内容和参数都没有变时不重新编译
-    digest = hashlib.sha256('\0'.join(map(str, [*common, *own, TRIPLE])).encode())
-    for path in sorted(p for base in ('shim', 'include', 'src', 'out', 'tools/sources.txt') for p in ([COMPONENT / base] if base.endswith('.txt') else (COMPONENT / base).rglob('*.[ch]'))):
-        digest.update(path.read_bytes())
-    for path in sorted([*(SOURCE / 'include').rglob('*.h'), Path(__file__)]):
-        digest.update(path.read_bytes())
-    key, stamp = digest.hexdigest(), folder / 'inputs.txt'
-    if not stamp.is_file() or stamp.read_text() != key:
-        stamp.unlink(missing_ok=True)
-        for path in folder.glob('*.o'):
-            path.unlink()
+    # 这些文件很少变化，没有变的不重新编译。增加或删除头文件可能改变找到的是哪一个，所以文件名也算
+    compiler = subprocess.run(['xcrun', 'clang', '--version'], capture_output=True, text=True, check=True).stdout
+    listing = sorted(str(path) for base in (COMPONENT, SOURCE / 'include') for path in base.rglob('*.h'))
+    inputs = Inputs(*common, *own, TRIPLE, compiler, Path(__file__).read_text(), *listing)
 
     def compile_one(source):
-        chip = source.parent == tree
         target = folder / f'{source.parent.name}-{source.stem}.o'
-        if not target.is_file():
-            partial = target.with_suffix('.partial')
-            # 与系统自带的同名函数区分
-            rename = [f'-Daes_siv_{way}=nw_aes_siv_{way}' for way in ('encrypt', 'decrypt')] if source.name == 'aes-siv.c' else []
-            extra = [*rename, *(own if chip else []), *(flag for path in folders_of(source) for flag in ('-I', path))]
-            clang(source, partial, *extra, *common)
+        # 与系统自带的同名函数区分
+        rename = [f'-Daes_siv_{way}=nw_aes_siv_{way}' for way in ('encrypt', 'decrypt')] if source.name == 'aes-siv.c' else []
+        flags = [source, *rename, *(own if source.parent == tree else []), *(flag for path in folders_of(source) for flag in ('-I', path))]
+        if not inputs.current(target, flags):
+            stamp, partial = target.with_suffix('.key'), target.with_suffix('.partial')
+            stamp.unlink(missing_ok=True)
+            clang(source, partial, *flags[1:], *common, '-MD', '-MF', target.with_suffix('.d'))
             partial.rename(target)
+            stamp.write_text(inputs.key(target, flags))
         return target
 
     sources = list(linux_sources(tree))
@@ -151,7 +180,9 @@ def linux_objects():
         objects = list(pool.map(compile_one, sources))
     if len(set(objects)) != len(objects):
         raise SystemExit('两个源文件的目标文件重名')
-    stamp.write_text(key)
+    for path in folder.iterdir():        # 不再编译的文件留下的
+        if path.with_suffix('.o') not in objects:
+            path.unlink()
     module = clang(SOURCE / 'WifiModule.c', OUT / 'WifiModule.o', *common, *own, '-Wall', '-Wextra')
     own = [clang(SOURCE / f'{name}.c', OUT / f'{name}.o', *common, '-Wall', '-Wextra') for name in ('WifiStation', 'WifiKeys', 'WifiSystem')]
     return [*objects, module, *own]
