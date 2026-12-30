@@ -21,6 +21,7 @@ extern "C" {
 int cpu_number(void);
 unsigned int cpu_broadcast_xcall_simple(boolean_t self, void (*function)(void *), void *argument);
 void FlushPoU_Dcache(void);   // osfmk/arm64/caches_asm.s
+extern bool idle_cache_flush;  // idle-cache-flush.patch，启动参数 gts7l-idle-flush
 int kernel_sysctlbyname(const char *name, void *old, size_t *size, void *value, size_t length);   // bsd/sys/sysctl.h
 }
 #include "CpuFrequency.h"
@@ -343,7 +344,7 @@ void logIdleCost() {
   for (unsigned d = 0; d < domains; d++) {
     const unsigned cpu = firstCore[d];
     if (!isRunning(cpu)) continue;
-    LOG("cpu %u empties its cache before every idle: %llu ns, CLIDR %llx, LoUIS %llu", cpu, cacheTicks[cpu] * 1000000 / millisecond, cacheLevels[cpu], cacheLevels[cpu] >> 21 & 7);
+    LOG("cpu %u %s its cache before every idle: %llu ns, CLIDR %llx, LoUIS %llu", cpu, idle_cache_flush ? "empties" : "would empty", cacheTicks[cpu] * 1000000 / millisecond, cacheLevels[cpu], cacheLevels[cpu] >> 21 & 7);
   }
 }
 
