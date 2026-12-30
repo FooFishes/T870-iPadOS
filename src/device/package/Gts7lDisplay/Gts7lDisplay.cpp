@@ -21,6 +21,12 @@
 extern "C" {
 IOService *native_legacy_display_allocate(void);
 IOService *native_keyevents_allocate(void);
+// NativeGOPPresenter.cpp：把画面交给 backboardd 里的 Metal 插件，由 GPU 复制到屏幕
+IOService *native_gop_presenter_create(void);
+void native_gop_presenter_set_source(IOService *presenter, IOService *nub);
+bool native_gop_gpu_offer(IOService *presenter, void *display, IOMemoryDescriptor *memory, uint64_t stride, uint32_t width, uint32_t height, uint32_t format);
+extern volatile uint64_t native_gop_gpu_offers, native_gop_gpu_completions, native_gop_gpu_failures, native_gop_gpu_abandoned;
+extern volatile uint32_t native_legacy_formats[10], native_legacy_swapstat[16];   // NativeLegacyDisplay.cpp
 bool native_aks_state_enabled(void);
 void ramoops_release_screen(void);  // ramoops-console.patch
 void gts7l_backlight_start(void);   // Backlight.cpp
@@ -82,6 +88,19 @@ IOService *publishFramebuffer(const PE_Video &video) {
   return nub;
 }
 
+IOService *presenter;   // 启动参数 fb-gpu=1 时才有
+
+// 屏幕内存对 CPU 不经缓存，复制一帧要一百多毫秒，而且不等 GPU 画完；GPU 复制排在绘制之后，只要几毫秒
+void startPresenter(IOService *nub) {
+  IOService *service = native_gop_presenter_create();
+  if (!service) return;
+  native_gop_presenter_set_source(service, nub);
+  service->retain();
+  // 不能挂在显示节点下面：显示驱动会列举那个节点的子项
+  if (launch(service, IOService::getResourceService(), "GPU output")) presenter = service;
+  else service->release();
+}
+
 void startDisplay() {
   PE_Video video = {};
   if (PE_current_console(&video) || !video.v_baseAddr || video.v_depth != 32 || video.v_rotate) {
@@ -102,6 +121,7 @@ void startDisplay() {
   if (!surfaces) { LOG("IOSurfaceRoot did not appear"); return; }
   surfaces->release();
   if (IOService *nub = publishFramebuffer(video)) {
+    if (enabled("fb-gpu")) startPresenter(nub);
     launch(native_legacy_display_allocate(), nub, "display");
     nub->release();
   }
@@ -109,6 +129,68 @@ void startDisplay() {
 
 volatile uint64_t clients, swaps, rejected, transfers, failures, blanks, keyCalls, keyErrors;
 volatile uint32_t screenTaken;
+volatile uint64_t copyTicks, copies;
+
+uint64_t nanoseconds(uint64_t ticks) {
+  uint64_t ns;
+  absolutetime_to_nanoseconds(ticks, &ns);
+  return ns;
+}
+
+// 两帧之间隔了多久，以及 GPU 复制一帧用了多久（从交给插件到插件说完成）。同一时刻最多有一帧在复制
+constexpr unsigned intervalLimits[] = {10, 19, 36, 100};   // 毫秒，大致是 120、60、30 和 10 帧每秒；更久的算停顿
+volatile uint64_t offered, copying, intervals[5], gpuTicks, gpuCopies, gpuLongest, lateTicks;
+
+void frameOffered() {
+  uint64_t now = mach_absolute_time(), last = offered, ms = nanoseconds(now - last) / 1000000;
+  offered = now;
+  copying = now;
+  unsigned i = 0;
+  while (i < 4 && ms >= intervalLimits[i]) i++;
+  if (last) increment(&intervals[i]);
+}
+
+void frameCopied() {
+  uint64_t since = __atomic_exchange_n(&copying, 0, __ATOMIC_ACQ_REL), ticks = mach_absolute_time() - since;
+  if (!since) return;   // 由 CPU 复制的画面
+  __atomic_fetch_add(&gpuTicks, ticks, __ATOMIC_RELAXED);
+  increment(&gpuCopies);
+  if (ticks > gpuLongest) gpuLongest = ticks;
+}
+
+void reportTiming() {
+  static uint64_t seen[5], seenTicks, seenCopies, seenLate;
+  uint64_t now[5], ticks = gpuTicks, count = gpuCopies, late = lateTicks, longest = gpuLongest;
+  for (unsigned i = 0; i < 5; i++) now[i] = intervals[i];
+  gpuLongest = 0;
+  LOG("intervals under %u ms: %llu, %u: %llu, %u: %llu, %u: %llu, longer: %llu; GPU copy %llu us, longest %llu us; %llu late refresh ticks",
+      intervalLimits[0], now[0] - seen[0], intervalLimits[1], now[1] - seen[1], intervalLimits[2], now[2] - seen[2], intervalLimits[3], now[3] - seen[3],
+      now[4] - seen[4], count > seenCopies ? nanoseconds(ticks - seenTicks) / 1000 / (count - seenCopies) : 0, nanoseconds(longest) / 1000, late - seenLate);
+  memcpy(seen, now, sizeof(seen));
+  seenTicks = ticks, seenCopies = count, seenLate = late;
+}
+
+// 有画面时每隔 5 秒记录一次帧数和耗时。formats：6、7 由 GPU 复制，8、9 由 CPU 复制，后一个是半精度浮点的画面
+void reportFrames() {
+  static volatile uint64_t next;
+  static uint64_t since, seenFrames, seenTicks, seenCopies;
+  static uint32_t seen[10], seenSlow;
+  uint64_t now = mach_absolute_time(), due = next, period;
+  if (now < due) return;
+  nanoseconds_to_absolutetime(5 * NSEC_PER_SEC, &period);
+  if (!__atomic_compare_exchange_n(&next, &due, now + period, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+  uint64_t frames = transfers, ticks = copyTicks, count = copies;
+  uint32_t paths[10], slow = native_legacy_swapstat[12];
+  for (unsigned i = 0; i < 10; i++) paths[i] = native_legacy_formats[i];
+  if (since)
+    LOG("%llu frames in %llu ms: GPU %u + %u, CPU %u + %u, CPU copy %llu us; %u took over 100 ms; GPU copies %llu, done %llu, failed %llu, given up %llu",
+        frames - seenFrames, nanoseconds(now - since) / 1000000, paths[6] - seen[6], paths[7] - seen[7], paths[8] - seen[8], paths[9] - seen[9],
+        count > seenCopies ? nanoseconds(ticks - seenTicks) / 1000 / (count - seenCopies) : 0, slow - seenSlow, native_gop_gpu_offers,
+        native_gop_gpu_completions, native_gop_gpu_failures, native_gop_gpu_abandoned);
+  reportTiming();
+  memcpy(seen, paths, sizeof(seen));
+  since = now, seenFrames = frames, seenTicks = ticks, seenCopies = count, seenSlow = slow;
+}
 }  // namespace
 
 extern "C" {
@@ -172,6 +254,9 @@ void native_legacy_surface_rejected(uint64_t width, uint64_t height, uint32_t fo
 void native_legacy_transfer_observed(IOReturn status, const void *, uint64_t bytes) {
   uint64_t n = increment(status ? &failures : &transfers);
   if (worthLogging(n)) LOG("%s %llu, status %x, %llu bytes", status ? "failed transfer" : "frame", n, status, bytes);
+  if (status) return;
+  frameCopied();
+  reportFrames();
 }
 
 // kind 1 是全黑的画面
@@ -181,13 +266,26 @@ void native_legacy_frame_observed(unsigned kind, uint64_t, uint64_t, uint64_t, u
 
 void native_legacy_swap_stage(unsigned) {}
 void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
-void native_legacy_copy_timing_observed(uint64_t, uint64_t) {}
+void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t) {
+  __atomic_fetch_add(&copyTicks, ticks, __ATOMIC_RELAXED);
+  increment(&copies);
+}
 void native_legacy_retirement_observed(IOService *) {}
-void native_legacy_vsync_observed(unsigned, unsigned) {}
+void native_legacy_vsync_observed(unsigned event, unsigned) { if (event == 3) increment(&lateTicks); }
 
-// 还没有 GPU，画面总是由 CPU 复制
-bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t) { return false; }
-void native_legacy_gpu_fallback_observed(int) {}
+// 返回 false 时这一帧由 CPU 复制，例如插件还没有启动
+bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride, uint32_t width, uint32_t height, uint32_t format) {
+  if (!presenter) return false;
+  frameOffered();
+  if (native_gop_gpu_offer(presenter, display, memory, stride, width, height, format)) return true;
+  copying = 0;
+  return false;
+}
+
+void native_legacy_gpu_fallback_observed(int status) {
+  static volatile uint64_t count;
+  if (uint64_t n = increment(&count); worthLogging(n)) LOG("GPU copy %llu failed: %x", n, status);
+}
 
 // ---- AppleKeyStoreState 要求的函数 ----
 

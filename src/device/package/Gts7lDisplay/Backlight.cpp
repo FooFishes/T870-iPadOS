@@ -232,12 +232,27 @@ void publish(bool withoutPanel) {
       withoutPanel ? ", no panel" : "");
 }
 
+// 显示控制器自己的帧计数（INTF_1，偏移来自本机设备树和 Linux 的 dpu_hw_intf.c），用来核对启动参数 vsync
+void measureRefresh() {
+  constexpr unsigned frameCount = 0xac, lineCount = 0xb0;
+  Registers interface;
+  if (!interface.adopt(mapPhysical(0xae6b800, 0x2b8))) return;
+  uint32_t first = interface.read(frameCount);
+  uint64_t begin = microseconds();
+  IOSleep(1000);
+  uint32_t frames = interface.read(frameCount) - first;
+  uint64_t took = microseconds() - begin;
+  LOG("panel: %u frames in %llu us, now at line %u", frames, took, interface.read(lineCount));
+  interface.release();
+}
+
 void worker(void *, wait_result_t) {
   bool panel = isThisChip();
   if (!panel) LOG("not an SM8250");
   bool usable = panel && openLinks();
   if (usable && level == 2) test();
   if (level >= 3 && (usable || !panel)) publish(!panel);
+  if (usable) measureRefresh();
   LOG("finished");
   thread_terminate(current_thread());
 }

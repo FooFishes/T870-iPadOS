@@ -267,7 +267,8 @@ def main():
         return target
 
     component = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
-    objects = [compile_object(component), compile_object(PACKAGE / 'Gts7lDisplay.cpp'), compile_object(PACKAGE / 'Backlight.cpp')]
+    presenter = component.with_name('NativeGOPPresenter.cpp')
+    objects = [compile_object(path) for path in (component, presenter, PACKAGE / 'Gts7lDisplay.cpp', PACKAGE / 'Backlight.cpp')]
     link = OUT / 'PanelLink.o'
     ufs.compile_core(PACKAGE / 'PanelLink.c', link)
     objects.append(link)
@@ -314,7 +315,7 @@ def main():
     archive.unlink(missing_ok=True)
     subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects, OUT / 'bindings.o'], check=True)
     digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()  # noqa: E731
-    sources = [component, *sorted(PACKAGE.glob('*.c*')), *sorted(component.parent.glob('*.h'))]
+    sources = [component, presenter, *sorted(PACKAGE.glob('*.c*')), *sorted(component.parent.glob('*.h'))]
     (OUT / 'build-report.json').write_text(json.dumps(dict(
         archive_sha256=digest(archive), source_sha256={str(path.relative_to(ROOT)): digest(path) for path in sources},
         absent=sorted(absent)), indent=2) + '\n')
