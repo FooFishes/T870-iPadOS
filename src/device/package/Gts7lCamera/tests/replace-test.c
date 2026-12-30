@@ -99,6 +99,12 @@ int main(void) {
     CHECK(result == (broken >= 5 ? 5 : size ? 0 : FILE_DIFFERENT), "%d broken: %d", broken, result);      // 一直读不出来，不能说是相同
     CHECK(reads == (broken >= 5 ? 5 : broken + 1) && pauses == reads - 1, "%d reads, %d pauses", reads, pauses);
   }
+  // 以后再核对时只读一次，不等
+  for (int broken = 0; broken < 2; broken++) {
+    int left = broken;
+    reads = 0;
+    CHECK(file_check(&(struct file_steps){&left, flaky, NULL, NULL, NULL}, &(struct wanted_file){path, fresh, 1, 0600, 0}, 1, NULL) == (broken ? 5 : 0) && reads == 1, "%d reads", reads);
+  }
   puts(failures ? "FAILED" : "all checks passed");
   return failures != 0;
 }

@@ -244,18 +244,29 @@ extern "C" void gts7l_camera_write(gts7l_move_t move, void *moveContext) {
   LOG("stored device answers %s (%d), mark %s (%d)", result > 0 ? "NOT reset, next start tries again" : missing ? "not there yet" : "reset", result, marked > 0 ? "NOT written" : "written", marked);
 }
 
-// 叠加之后调用。叠加可能只成功一半，那时系统看到的格式表里没有我们的镜头，所以照系统的路径读回来核对。
-// 读不出来时隔一会儿再试；一直读不出来就不能说它是我们的，系统按别的表认镜头时，应用只会一直等
-extern "C" void gts7l_camera_shown(void) {
-  if (!camera) return;
+// 系统按叠加之后的路径读到的是不是我们的文件
+static int lookShown(const File &f, unsigned tries) {
   Steps steps = {vfs_context_kernel(), nullptr, nullptr};
   const file_steps reading = {&steps, same, nullptr, nullptr, nullptr};
+  const wanted_file wanted = {f.shown, f.start, static_cast<size_t>(f.end - f.start), 0755, 0};
+  const int result = file_check(&reading, &wanted, tries, [] { IOSleep(20); });
+  LOG("%s: %s (%d)", f.shown, !result ? "ours" : result == FILE_DIFFERENT ? "NOT ours" : "CANNOT be read, treated as not ours until the plug-in asks again", result);
+  return result;
+}
+// 读不出来还不是结论，所以留着，插件每次来问（打开设备、发现还没有就绪）时再读一次；内容不同就是结论，不再读
+static void lookProfile(unsigned tries) {
   for (const File &f : files) {
-    if (!f.shown || !used(f)) continue;
-    const wanted_file wanted = {f.shown, f.start, static_cast<size_t>(f.end - f.start), 0755, 0};
-    const int result = file_check(&reading, &wanted, 5, [] { IOSleep(20); });
-    LOG("%s: %s (%d)", f.shown, !result ? "ours" : result == FILE_DIFFERENT ? "NOT ours" : "CANNOT be read, treated as not ours", result);
-    if (f.path == profile && !result) parts |= CAMERA_PART_FORMATS;
+    if (f.path != profile || !used(f)) continue;
+    const int result = lookShown(f, tries);
+    if (!result) parts |= CAMERA_PART_FORMATS;
+    camera_set_parts(parts, result > 0 ? [] { lookProfile(1); } : static_cast<void (*)()>(nullptr));
   }
-  camera_set_parts(parts);
+}
+
+// 叠加之后调用。叠加可能只成功一半，那时系统看到的格式表里没有我们的镜头，所以照系统的路径读回来核对。
+// 读不出来时隔一会儿再试；还读不出来就不能说它是我们的，系统按别的表认镜头时，应用只会一直等
+extern "C" void gts7l_camera_shown(void) {
+  if (!camera) return;
+  for (const File &f : files) if (f.shown && f.path != profile) lookShown(f, 5);
+  lookProfile(5);
 }

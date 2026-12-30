@@ -403,10 +403,21 @@ static void parts(Client &a) {
   arguments.structureOutput = &info; arguments.structureOutputSize = sizeof info;
   CHECK(!a.port->externalMethod(CAMERA_INFO, &arguments, nullptr, nullptr, nullptr));
   CHECK(info.abi == CAMERA_ABI && info.streams == 2 && info.parts == (CAMERA_PART_FORMATS | CAMERA_PART_JPEG));
+  // 格式表开机时读不出来：每问一次再读一次，读出来的那一次就得到新的答案，之后不再读
+  static int looks;
+  looks = 0;
+  camera_set_parts(CAMERA_PART_JPEG, [] {
+    struct Again { static void look() { const bool ours = ++looks == 3; camera_set_parts(CAMERA_PART_JPEG | (ours ? CAMERA_PART_FORMATS : 0), ours ? nullptr : look); } };
+    Again::look();
+  });
+  for (int i = 1; i <= 5; i++) {
+    CHECK(!a.port->externalMethod(CAMERA_INFO, &arguments, nullptr, nullptr, nullptr));
+    CHECK(looks == min(i, 3) && info.parts == (CAMERA_PART_JPEG | (i < 3 ? 0u : static_cast<uint32_t>(CAMERA_PART_FORMATS))));
+  }
 }
 
 int main() {
-  camera_set_parts(CAMERA_PART_FORMATS | CAMERA_PART_JPEG);
+  camera_set_parts(CAMERA_PART_FORMATS | CAMERA_PART_JPEG, nullptr);
   publishing();
   Client a, b;
   parts(a);
