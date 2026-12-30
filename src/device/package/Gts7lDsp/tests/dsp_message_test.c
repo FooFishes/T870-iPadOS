@@ -2,6 +2,7 @@
 #include "../DspWords.h"
 #include "../ProcessState.h"
 #include "../Qrtr.h"
+#include "../SensorControl.h"
 #include "../SensorMessages.h"
 #include "check.h"
 
@@ -292,4 +293,76 @@ static void numbers(void) {
   CHECK(sensor_milli(0) == 0 && sensor_milli(0x80000000) == 0 && sensor_milli(0x7f800000) == 0x7fffffff && sensor_milli(0xff800000) == -0x7fffffff);
 }
 
-int main(void) { network(); undelivered(); qmi(); processes(); requests(); rates(); reports(); attributes(); numbers(); PASS("message"); }
+// 模拟的传感器和驱动：驱动每秒看一次，同 DspSensors.cpp 的 adjust
+enum fault { WORKS, NOT_SENT, REFUSED, NO_REPLY, LIES };     // LIES：接受了但不照做
+struct bench { struct sensor_control c; uint32_t rate, requests, transaction, problems[4]; uint64_t now; enum fault fault; int steady; };
+static void tick(struct bench *b, uint32_t wanted) {
+  enum sensor_problem problem;
+  const int due = sensor_control_due(&b->c, wanted, b->steady, b->now, &problem);
+  b->problems[problem]++;
+  if (due) {
+    b->requests++;
+    sensor_control_ask(&b->c, wanted, ++b->transaction, b->now);
+    if (b->fault == WORKS) b->rate = wanted;
+    if (b->fault == NOT_SENT || b->fault == REFUSED) CHECK(sensor_control_result(&b->c, b->transaction, 0, b->now));
+    if (b->fault == WORKS || b->fault == LIES) CHECK(sensor_control_result(&b->c, b->transaction, 1, b->now + 5));
+  }
+  b->now += 1000;
+  if (b->rate && b->steady) sensor_control_sample(&b->c, b->now - 5);
+}
+static void rateControl(void) {
+  static const uint32_t steps[][2] = {{0, 50}, {50, 200}, {200, 50}, {50, 0}};
+  for (int fault = NOT_SENT; fault <= LIES; fault++)
+    for (unsigned k = 0; k < sizeof steps / sizeof *steps; k++) {
+      struct bench b = {.now = 100000, .steady = 1};
+      const uint32_t from = steps[k][0], to = steps[k][1];
+      for (int i = 0; i < 20; i++) tick(&b, from);
+      CHECK(b.rate == from && b.requests == (from != 0) && b.problems[SENSOR_FINE] == 20);       // 正常时只请求一次
+      const uint32_t before = b.requests;
+      b.fault = fault;
+      for (int i = 0; i < 120; i++) tick(&b, to);
+      // 一直不行：一直再试，但越来越少
+      const uint32_t tried = b.requests - before;
+      if (fault != LIES || !from || !to) CHECK(tried >= 5 && tried <= 12);
+      CHECK(b.rate == from);
+      // 好了以后，半分多钟以内恢复，以后不再请求
+      b.fault = WORKS;
+      for (int i = 0; i < 40; i++) tick(&b, to);
+      if (fault != LIES || !from || !to) CHECK(b.rate == to && b.c.hertz == to && !b.c.doubtful);
+      const uint32_t settled = b.requests;
+      for (int i = 0; i < 100; i++) tick(&b, to);
+      CHECK(b.requests == settled);
+    }
+  // 坏了的时候要求变了：马上请求新的，不等上一次的间隔
+  struct bench b = {.now = 100000, .fault = REFUSED, .steady = 1};
+  for (int i = 0; i < 60; i++) tick(&b, 50);
+  b.fault = WORKS;
+  tick(&b, 100);
+  CHECK(b.rate == 100 && b.c.hertz == 100 && !b.c.failures);
+  // 迟到的回答、别的请求的回答都不算
+  enum sensor_problem problem;
+  struct sensor_control c = {0};
+  sensor_control_ask(&c, 50, 7, 1000);
+  sensor_control_ask(&c, 200, 8, 1100);
+  CHECK(!sensor_control_result(&c, 7, 1, 1200) && c.waiting && !sensor_control_due(&c, 200, 1, 1300, &problem));
+  CHECK(sensor_control_result(&c, 8, 1, 1300) && c.hertz == 200 && !sensor_control_result(&c, 8, 0, 1400) && !c.doubtful);
+  // 接受以后又报告出错
+  sensor_control_error(&c, 2000);
+  CHECK(!sensor_control_due(&c, 200, 1, 2999, &problem) && sensor_control_due(&c, 200, 1, 3000, &problem));
+  // 停下以后路上还有几个读数，不算没有停
+  c = (struct sensor_control){0};
+  sensor_control_ask(&c, 0, 1, 1000);
+  sensor_control_result(&c, 1, 1, 1000);
+  sensor_control_sample(&c, 1900);
+  CHECK(!sensor_control_due(&c, 0, 1, 2000, &problem) && problem == SENSOR_FINE);
+  sensor_control_sample(&c, 2100);
+  CHECK(!sensor_control_due(&c, 0, 1, 2200, &problem) && problem == SENSOR_STILL_RUNNING && sensor_control_due(&c, 0, 1, 3200, &problem));
+  // 有变化才报告的传感器可以一直没有读数；从来没有请求过的不用停
+  b = (struct bench){.now = 100000};
+  for (int i = 0; i < 100; i++) tick(&b, 0);
+  CHECK(!b.requests);
+  for (int i = 0; i < 100; i++) tick(&b, 5);
+  CHECK(b.requests == 1 && !b.problems[SENSOR_SILENT]);
+}
+
+int main(void) { network(); undelivered(); qmi(); processes(); requests(); rates(); rateControl(); reports(); attributes(); numbers(); PASS("message"); }

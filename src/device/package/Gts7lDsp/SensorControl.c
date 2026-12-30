@@ -1,0 +1,55 @@
+/* SPDX-License-Identifier: MIT */
+#include "SensorControl.h"
+
+static void failed(struct sensor_control *c, uint64_t now) {
+  uint64_t pause = SENSOR_RETRY_FIRST;
+  for (uint32_t i = 0; i < c->failures && pause < SENSOR_RETRY_LAST; i++) pause *= 2;
+  c->failures++;
+  c->retry = now + pause;
+  c->waiting = 0;
+  c->doubtful = 1;
+}
+static uint64_t since(uint64_t now, uint64_t then) { return now > then ? now - then : 0; }
+
+int sensor_control_due(struct sensor_control *c, uint32_t wanted, int steady, uint64_t now, enum sensor_problem *problem) {
+  *problem = SENSOR_FINE;
+  if (c->waiting) {
+    if (since(now, c->askedAt) < SENSOR_ANSWER_WAIT) return wanted != c->asked;
+    *problem = SENSOR_NO_ANSWER;
+    failed(c, now);
+  } else if (!c->doubtful) {
+    const uint64_t last = c->sampledAt > c->confirmedAt ? c->sampledAt : c->confirmedAt;
+    if (!c->hertz && c->sampledAt > c->confirmedAt + SENSOR_STOP_LATE) *problem = SENSOR_STILL_RUNNING;
+    else if (c->hertz && steady && since(now, last) >= SENSOR_SILENCE) *problem = SENSOR_SILENT;
+    else if (!c->hertz && since(now, last) >= SENSOR_SILENCE) c->failures = 0;
+    if (*problem != SENSOR_FINE) failed(c, now);
+  }
+  if (!c->doubtful) return wanted != c->hertz;
+  return wanted != c->asked || now >= c->retry;
+}
+
+void sensor_control_ask(struct sensor_control *c, uint32_t wanted, uint32_t transaction, uint64_t now) {
+  if (wanted != c->asked) c->failures = 0;
+  c->asked = wanted;
+  c->transaction = transaction;
+  c->askedAt = now;
+  c->waiting = c->doubtful = 1;
+}
+
+int sensor_control_result(struct sensor_control *c, uint32_t transaction, int accepted, uint64_t now) {
+  if (!c->waiting || transaction != c->transaction) return 0;
+  if (!accepted) { failed(c, now); return 1; }
+  c->waiting = c->doubtful = 0;
+  c->hertz = c->asked;
+  c->confirmedAt = now;
+  return 1;
+}
+
+void sensor_control_error(struct sensor_control *c, uint64_t now) {
+  if (c->hertz || c->waiting) failed(c, now);
+}
+
+void sensor_control_sample(struct sensor_control *c, uint64_t now) {
+  c->sampledAt = now;
+  if (c->hertz && !c->doubtful) c->failures = 0;
+}

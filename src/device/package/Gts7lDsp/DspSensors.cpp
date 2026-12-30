@@ -5,6 +5,7 @@
 #include "DspSensors.h"
 #include "DspWords.h"
 #include "RemoteCalls.h"
+#include "SensorControl.h"
 #include "SensorMessages.h"
 
 #define LOG(format, ...) IOLog("Gts7lDsp: " format "\n", ##__VA_ARGS__)
@@ -296,15 +297,17 @@ struct Sensor {
   bool onChange;                               // 有变化时才报告，采样率只表示开着
   Stage stage;
   sensor_id id;
-  uint32_t hertz;                              // 现在向它要求的采样率，0 是停着
+  struct sensor_control control;               // 采样率，由 controlLock 保护
+  bool sampling;                               // 上一次写进日志的是在采样，用来说明后来真的停了
   uint32_t samples, errors;
   struct sensor_sample last;
 };
 Sensor sensors[] = {
-  {"accel", 0, 50, 0x4001, false, Stage::looking, {}, 0, 0, 0, {}}, {"gyro", 1, 50, 0x4002, false, Stage::looking, {}, 0, 0, 0, {}},
-  {"mag", 2, 25, 0x4003, false, Stage::looking, {}, 0, 0, 0, {}}, {"ambient_light", 3, 5, 0x4004, true, Stage::looking, {}, 0, 0, 0, {}},
-  {"ambient_light_sub", -1, 5, 0x4005, true, Stage::looking, {}, 0, 0, 0, {}},
+  {"accel", 0, 50, 0x4001, false, Stage::looking, {}, {}, false, 0, 0, {}}, {"gyro", 1, 50, 0x4002, false, Stage::looking, {}, {}, false, 0, 0, {}},
+  {"mag", 2, 25, 0x4003, false, Stage::looking, {}, {}, false, 0, 0, {}}, {"ambient_light", 3, 5, 0x4004, true, Stage::looking, {}, {}, false, 0, 0, {}},
+  {"ambient_light_sub", -1, 5, 0x4005, true, Stage::looking, {}, {}, false, 0, 0, {}},
 };
+IOLock *controlLock;                           // 收消息的线程持有 networkLock 时也会取它，所以持有它时不能发消息
 // 光线传感器 VEML3235（主、副两颗）的三个数：照度（勒克斯，舍去小数），ALS 通道和 WHITE 通道的原始计数（0x05、0x04 号寄存器）。
 // 照度由固件用两个通道算出，已经考虑增益，没有扣除屏幕的光。采样间隔由固件决定，约三分之一秒，没有变化也会报告
 constexpr unsigned sensorCount = sizeof sensors / sizeof sensors[0];
@@ -314,15 +317,17 @@ uint32_t transaction;
 struct sensor_clock sensorClock;               // 只在收消息的线程里使用
 int sensorsAwake;
 
-unsigned elapsed() {
+uint64_t milliseconds(uint64_t absolute) {
   uint64_t ns;
-  absolutetime_to_nanoseconds(mach_absolute_time() - servedSince, &ns);
-  return static_cast<unsigned>(ns / 1000000);
+  absolutetime_to_nanoseconds(absolute, &ns);
+  return ns / 1000000;
 }
+unsigned elapsed() { return static_cast<unsigned>(milliseconds(mach_absolute_time() - servedSince)); }
 
-bool ask(Sensor &s, const sensor_id &id, uint32_t message, const uint8_t *payload, size_t bytes) {
+uint32_t nextTransaction() { return __atomic_add_fetch(&transaction, 1, __ATOMIC_RELAXED) & 0xffff; }
+bool ask(Sensor &s, const sensor_id &id, uint32_t message, const uint8_t *payload, size_t bytes, uint32_t number = nextTransaction()) {
   uint8_t request[256];
-  const size_t length = sensor_request(request, sizeof request, __atomic_add_fetch(&transaction, 1, __ATOMIC_RELAXED) & 0xffff, &id, message, payload, bytes);
+  const size_t length = sensor_request(request, sizeof request, number, &id, message, payload, bytes);
   return length && sensorLink->sendTo(sensorService, s.port, request, length);
 }
 
@@ -333,6 +338,9 @@ void onEvent(void *context, const sensor_event *event) {
     if (!sensor_sample(event->payload, event->bytes, &sample)) { s.errors++; return; }
     const uint32_t value[3] = {sample.bits[0], sample.count > 1 ? sample.bits[1] : 0, sample.count > 2 ? sample.bits[2] : 0};
     const uint64_t time = sensor_time(&sensorClock, mach_absolute_time(), event->ticks);
+    IOLockLock(controlLock);
+    sensor_control_sample(&s.control, milliseconds(mach_absolute_time()));
+    IOLockUnlock(controlLock);
     if (s.kind >= 0) gts7l_motion_sample(s.kind, value, time);
     // 光线变化超过八分之一时马上写进日志，可以和屏幕的变化对照
     const int32_t before = sensor_milli(s.last.bits[1]), now = sensor_milli(value[1]), change = now > before ? now - before : before - now;
@@ -359,14 +367,30 @@ void onEvent(void *context, const sensor_event *event) {
     LOG("sensors: %s is %s by %s, available %d, stream %d, %u rates up to %d mHz", s.type, a.name, a.vendor, a.available, a.stream, a.rates, a.rates ? sensor_milli(a.rateBits[a.rates - 1]) : 0);
     return;
   }
-  if (event->message == SENSOR_ERROR) { s.errors++; LOG("sensors: %s: error %u", s.type, sensor_error(event->payload, event->bytes)); return; }
+  if (event->message == SENSOR_ERROR) {
+    s.errors++;
+    IOLockLock(controlLock);
+    sensor_control_error(&s.control, milliseconds(mach_absolute_time()));
+    IOLockUnlock(controlLock);
+    LOG("sensors: %s: error %u", s.type, sensor_error(event->payload, event->bytes));
+    return;
+  }
   if (event->message != SENSOR_CONFIGURED) LOG("sensors: %s: message %u, %zu bytes", s.type, event->message, event->bytes);
 }
 void onPacket(void *context, const struct qrtr_packet *packet) {
   Sensor &s = *static_cast<Sensor *>(context);
   qmi_message m;
   if (!qmi_read(packet->data, packet->size, &m)) return;
-  if (m.kind == QMI_RESPONSE) { const int result = qmi_result(&m); if (result) LOG("sensors: %s: request refused: %d", s.type, result); return; }
+  if (m.kind == QMI_RESPONSE) {
+    const int result = qmi_result(&m);
+    IOLockLock(controlLock);
+    const bool rate = sensor_control_result(&s.control, m.transaction, !result, milliseconds(mach_absolute_time()));
+    const uint32_t asked = s.control.asked, failures = s.control.failures;
+    IOLockUnlock(controlLock);
+    if (result && rate) LOG("sensors: %s: %u Hz refused: %d, failure %u, trying again later", s.type, asked, result, failures);
+    else if (result) LOG("sensors: %s: request refused: %d", s.type, result);
+    return;
+  }
   if (m.kind != QMI_INDICATION || (m.id != SENSOR_REPORT_SMALL && m.id != SENSOR_REPORT_LARGE)) return;
   if (sensor_report(m.fields, m.size, onEvent, &s) < 0) s.errors++;
 }
@@ -375,27 +399,66 @@ void onPacket(void *context, const struct qrtr_packet *packet) {
 void adjust(Sensor &s) {
   uint32_t wanted = s.kind < 0 ? 0 : sensor_hertz(gts7l_motion_interval(s.kind));
   if (wanted ? s.onChange : detailed) wanted = s.testHertz;
-  if (wanted == s.hertz) return;
+  static constexpr const char *problems[] = {"", "no answer", "samples still arrive after it was stopped", "no samples"};
+  const uint64_t now = milliseconds(mach_absolute_time());
+  enum sensor_problem problem;
+  IOLockLock(controlLock);
+  sensor_control &c = s.control;
+  const uint32_t before = c.hertz, last = c.asked;
+  const bool due = sensor_control_due(&c, wanted, !s.onChange, now, &problem), again = c.failures && last == wanted;
+  const uint32_t failures = c.failures, number = due ? nextTransaction() : 0;
+  if (due) sensor_control_ask(&c, wanted, number, now);
+  const bool stopped = !c.hertz && !c.doubtful && now > c.confirmedAt + 2000 && now > c.sampledAt + 2000;
+  IOLockUnlock(controlLock);
+  if (problem) LOG("sensors: %s: %u Hz: %s, failure %u", s.type, last, problems[problem], failures);
+  if (s.sampling && stopped) { s.sampling = false; LOG("sensors: %s: has stopped, %u samples so far", s.type, s.samples); }
+  if (!due) return;
+
+  if (wanted) s.sampling = true;
   uint8_t payload[8];
-  const bool sent = !wanted ? ask(s, s.id, SENSOR_DISABLE, nullptr, 0)
-                  : s.onChange ? ask(s, s.id, SENSOR_ON_CHANGE, nullptr, 0)
-                  : ask(s, s.id, SENSOR_STREAM, payload, sensor_rate_payload(payload, sizeof payload, wanted));
-  LOG("sensors: %s: %u -> %u Hz%s", s.type, s.hertz, wanted, sent ? "" : ", not sent");
-  if (sent) s.hertz = wanted;
+  const bool sent = !wanted ? ask(s, s.id, SENSOR_DISABLE, nullptr, 0, number)
+                  : s.onChange ? ask(s, s.id, SENSOR_ON_CHANGE, nullptr, 0, number)
+                  : ask(s, s.id, SENSOR_STREAM, payload, sensor_rate_payload(payload, sizeof payload, wanted), number);
+  if (!sent) {
+    IOLockLock(controlLock);
+    sensor_control_result(&c, number, false, now);
+    IOLockUnlock(controlLock);
+  }
+  LOG("sensors: %s: %u -> %u Hz%s%s", s.type, before, wanted, again ? ", again" : "", sent ? "" : ", not sent");
+}
+
+// 服务第一次出现，或者重新启动过：以前的订阅都不在了，重新查找传感器，再按系统现在的要求请求
+void restart() {
+  for (Sensor &s : sensors) {
+    IOLockLock(controlLock);
+    s.control = {};
+    IOLockUnlock(controlLock);
+    s.stage = Stage::looking;
+    s.samples = 0;                             // 恢复以后再写一次“first sample”
+  }
 }
 
 void look(void *, wait_result_t) {
   // 第一次启动时它要先整理登记表，可能要十几秒
-  for (unsigned i = 0; i < 600 && !sensorLink->findService(SENSOR_SERVICE, &sensorService); i++) IOSleep(100);
-  if (!sensorService.service) {
-    LOG("sensors: service %u did not appear, %u bytes written to the registry", SENSOR_SERVICE, files ? files->written : 0);
-    return;
-  }
-  logSensorSupply("with the sensor service");
+  struct qrtr_service found = {};
+  for (unsigned i = 0; i < 600 && !sensorLink->findService(SENSOR_SERVICE, &found); i++) IOSleep(100);
+  if (!found.service) LOG("sensors: service %u did not appear, %u bytes written to the registry", SENSOR_SERVICE, files ? files->written : 0);
   for (Sensor &s : sensors) sensorLink->listen(s.port, onPacket, &s);
   uint8_t payload[64];
   uint32_t shown[sensorCount] = {};
+  // second 从服务出现时算起
   for (unsigned second = 0;; second++) {
+    found = {};
+    sensorLink->findService(SENSOR_SERVICE, &found);
+    if (found.serial != sensorService.serial) {
+      if (sensorService.service) LOG("sensors: the sensor service %s", found.service ? "started again" : "is gone");
+      else logSensorSupply("with the sensor service");
+      sensorService = found;
+      restart();
+      bzero(shown, sizeof shown);
+      second = 0;
+    }
+    if (!sensorService.service) { pauseThread(&sensorsAwake, 1000); continue; }
     for (Sensor &s : sensors) {
       if (s.kind < 0 && !detailed) continue;
       // 刚启动时传感器还没有就绪，隔几秒再问，一分钟后放弃
@@ -420,6 +483,7 @@ void look(void *, wait_result_t) {
 
 bool startSensors(Link *link) {
   if (sensorLink) return true;
+  if (!controlLock && !(controlLock = IOLockAlloc())) return false;
   sensorLink = link;
   return startThread(look, nullptr);
 }
