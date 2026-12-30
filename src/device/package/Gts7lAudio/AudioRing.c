@@ -75,12 +75,13 @@ static void follow(struct audio_feed *feed, uint64_t now, uint64_t client)
   feed->looked = now;
 }
 
-// 看不出系统读到了哪里。正常时每读一块就动一次，两块以上的时间没有往前动，就当它不会再动了。
+// 看不出系统读到了哪里。正常时每读一块就动一次，两块以上的时间没有往前动，就当它不会再动了；
+// 一直在动，却比按时钟应当读到的地方落后两块以上，也不能当作真的读到了那里（实测落后时钟 2048 到 3072 帧，刚启动时 5120）。
 // 刚启动时系统还没有开始读，每次读 4096 帧时要过两圈才看得出来
 static bool blind(const struct audio_feed *feed, uint64_t now)
 {
   uint64_t patience = feed->moved ? 2 * max(feed->block, AUDIO_BLOCK) + AUDIO_READ_BEHIND : 2 * AUDIO_RING_FRAMES;
-  return now > feed->moved + patience;
+  return now > feed->moved + patience || (feed->moved && now > feed->client + patience + AUDIO_READ_BEHIND);
 }
 
 // 推进到“读完的位置再加一圈”。stalled 表示断流了，这时只有定时器在清零，要按它最近最晚的一次来准备

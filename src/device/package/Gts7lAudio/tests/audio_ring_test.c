@@ -61,7 +61,7 @@ static void test_write(void)
 // 分在两个环里（低 15 位、其余各位加 1），所以读出来能知道是不是旧声音。环里是 0 就是静音
 enum { PERIOD = 480, READ = 1024, OFFSET = AUDIO_READ_BEHIND, TICK = 480, BUFFERS = 8, STEP = 48, FREEZE = 24000 };   // TICK 同 Gts7lAudio.cpp
 // 系统每次读多少帧（实测 1024），什么时候写下它读到哪里
-enum pointer { AFTER, BEFORE, START, NEVER, FROZEN };     // 读完以后；动手之前，过一会儿才读；写的是这一段的开头；从来不写；写了半秒就不再写
+enum pointer { AFTER, BEFORE, START, NEVER, FROZEN, BEHIND };     // 读完以后；动手之前，过一会儿才读；写的是这一段的开头；从来不写；写了半秒就不再写；一直写，但是少写 4096 帧
 struct reader { unsigned size; enum pointer pointer; };
 static const struct reader usual = {READ, AFTER};
 // 定时器每次隔多久来，在 least 和 most 之间
@@ -132,7 +132,10 @@ static struct heard record(struct recording *r, uint64_t length, const struct st
     if (now % reader.size < STEP && now >= OFFSET + reader.size) {
       from = now / reader.size * reader.size - OFFSET - reader.size;
       reading = now + (reader.pointer == BEFORE ? (seed >> 20) % (reader.size / 2 < PERIOD ? reader.size / 2 : PERIOD) / STEP * STEP : 0);
-      if (reader.pointer != NEVER && (reader.pointer != FROZEN || now < FREEZE)) r->client = reader.pointer == START ? from : from + reader.size;
+      if (reader.pointer != NEVER && (reader.pointer != FROZEN || now < FREEZE)) {
+        r->client = reader.pointer == START ? from : from + reader.size;
+        if (reader.pointer == BEHIND) r->client -= r->client < 4096 ? r->client : 4096;
+      }
     }
     if (reading && now >= reading) { take(r, from, reader.size, &h); reading = 0; }
   }
@@ -170,7 +173,7 @@ static void test_stalls(void)
   assert(record(&r, 144000, &brief, 1, prompt, usual).breaks == 1 && r.feed[0].jumps == 0 && r.feed[0].late == 0);
 }
 
-static const char *const pointers[] = {"读完再写", "先写再读", "写开头", "不写", "写了半秒"};
+static const char *const pointers[] = {"读完再写", "先写再读", "写开头", "不写", "写了半秒", "落后 4096 帧"};
 
 // 断流时定时器也来得晚：读不到一圈以前的声音。断流和定时器的先后每次都不同
 static void test_slow_timer(void)
@@ -184,6 +187,7 @@ static void test_slow_timer(void)
     // 不知道系统读到哪里
     {{80 * MS, 80 * MS}, {READ, NEVER}}, {{100 * MS, 100 * MS}, {READ, NEVER}}, {{TICK, 100 * MS}, {READ, NEVER}}, {{100 * MS, 100 * MS}, {2048, NEVER}},
     {{80 * MS, 80 * MS}, {READ, FROZEN}}, {{100 * MS, 100 * MS}, {READ, FROZEN}}, {{TICK, 100 * MS}, {READ, FROZEN}},
+    {{80 * MS, 80 * MS}, {READ, BEHIND}}, {{100 * MS, 100 * MS}, {READ, BEHIND}}, {{TICK, 100 * MS}, {READ, BEHIND}},
   };
   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
     uint64_t old = 0, hushed = 0;
@@ -236,7 +240,7 @@ static void test_no_harm(void)
   static struct recording r;
   static const unsigned sizes[] = {128, 256, 512, 1024, 2048, 4096};
   for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
-    for (enum pointer pointer = AFTER; pointer <= FROZEN; pointer++) {
+    for (enum pointer pointer = AFTER; pointer <= BEHIND; pointer++) {
       for (unsigned most = TICK; most <= 9600; most *= 2) {
         memset(&r, 0, sizeof(r));
         struct heard h = record(&r, 480000, 0, 0, (struct timer){TICK, most}, (struct reader){sizes[i], pointer});
