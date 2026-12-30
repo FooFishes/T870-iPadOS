@@ -417,7 +417,7 @@ const char *startAll(Wacom &chip) {
 bool revive(Wacom &chip, struct pen_rescue *rescue) {
   const uint64_t off = milliseconds();
   while (!pen_rescue_over(rescue)) {
-    while (!pen_rescue_due(rescue, gts7l_display_blank(), milliseconds())) IOSleep(100);
+    while (!pen_rescue_due(rescue, gts7l_display_blank(), milliseconds())) IOSleep(500);
     const uint64_t woken = milliseconds();
     const char *failed = startAll(chip);
     LOG("screen is on, try %u of %u, %u extra tries left: the chip %s, it took %llu ms, off for %llu s", rescue->tries, PEN_RESCUES, rescue->probes,
