@@ -214,6 +214,18 @@ class Script {
     for (*value = 0; *at >= '0' && *at <= '9' && *value < 100000; at++) *value = *value * 10 + static_cast<uint32_t>(*at - '0');
     return true;
   }
+  // 在竖屏的英文键盘上打字，G 是右侧的“前往”或换行，_ 是空格。遇到别的字符停止
+  void type() {
+    static const struct { const char *keys; uint16_t x, y, step; } rows[] = {{"qwertyuiop", 72, 2062, 145}, {"asdfghjklG", 132, 2194, 144}, {"zxcvbnm,.", 212, 2322, 142}, {"_", 728, 2448, 0}};
+    for (;; at++) {
+      uint32_t x = 0, y = 0;
+      for (const auto &row : rows)
+        for (uint32_t i = 0; row.keys[i]; i++) if (*at && row.keys[i] == *at) { x = row.x + i * row.step; y = row.y; }
+      if (!x) return;
+      slide(x, y, x, y, 48);
+      IOSleep(80);
+    }
+  }
   void advance() {
     due = 0;
     if (*at == '/') at++;
@@ -227,6 +239,7 @@ public:
     if (!due || now < due || shotDue) return;
     uint32_t v[5] = {}, count = 0, key = 0;
     if (*at == ':' && at[1] == 'k') { at += 2; number(&key); }
+    if (*at == ':' && at[1] == 'w') { at += 2; LOG("script at %u s, screenshot %u: typing", now, shots + 1); type(); shotDue = now + 5; advance(); return; }
     if (*at == ':') do at++; while (count < 5 && number(&v[count]) && ++count && *at == '.');
     LOG("script at %u s, screenshot %u: key %u, %u numbers %u %u %u %u", now, shots + 1, key, count, v[0], v[1], v[2], v[3]);
     if (key) { gts7l_buttons(static_cast<uint8_t>(key)); IOSleep(100); gts7l_buttons(0); }
