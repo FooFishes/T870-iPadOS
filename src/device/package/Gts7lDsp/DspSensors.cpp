@@ -13,7 +13,6 @@
 extern "C" const uint8_t gts7l_dsp_files_start[], gts7l_dsp_files_end[];
 
 // 由 Gts7lMotion 提供，见它的 MotionSample.h：种类、三个 float 的二进制内容、测量时的 mach_absolute_time。
-// 没有这个组件时，由 scripts/build-absent-symbols.py 提供一个什么也不做的函数
 extern "C" void gts7l_motion_sample(int kind, const uint32_t value[3], uint64_t time);
 
 namespace dsp {
