@@ -114,6 +114,10 @@ static void test_pick(void)
   assert(!half_second(&pick, 0, 9) && pick.channel == 1);
   assert(!half_second(&pick, 9, 9) && pick.channel == 1);   // 换过以后不来回换
   assert(half_second(&pick, 9, 0) && pick.channel == 0);
+  // v134：没有工作的那一路开头有启动时的响声，要到下一个半秒才换
+  pick = (struct audio_pick){0};
+  assert(!half_second(&pick, 4, 15) && pick.channel == 0);
+  assert(half_second(&pick, 0, 15) && pick.channel == 1);
   // 换过以后交给系统的是另一路
   static int16_t ring[AUDIO_RING_FRAMES];
   const int16_t samples[6] = {1, -1, 2, -2, 3, -3};
