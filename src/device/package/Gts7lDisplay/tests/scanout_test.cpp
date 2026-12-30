@@ -400,6 +400,11 @@ void overlaps() {
   for (unsigned slot = 0; slot < 4; slot++) {
     present(window[slot] + 4096);
     settleAll();
+    check(screen.newest().at == base, "窗口里正好映射了一帧，靠后的地址会读到上一帧的映射");
+    check(gts7l_scanout_claim(slot), "没有显示就可以申请");
+    gts7l_scanout_finish(slot, 32u << 20);
+    present(window[slot] + 4096);
+    settleAll();
     check(screen.newest().at == window[slot] + 4096 && !gts7l_scanout_claim(slot), "只要有一部分在屏幕上，窗口就在用");
     present(base);
     settleAll();
@@ -407,9 +412,13 @@ void overlaps() {
     present(window[slot]);
     settleAll();
     check(screen.newest().at == base, "正在改的窗口不显示");
-    gts7l_scanout_finish(slot, true);
+    // 只映射了 3999 页，一帧要 4000 页：最后一页还是上一帧的
+    gts7l_scanout_finish(slot, 3999 * 4096);
+    present(window[slot]);
+    settleAll();
+    check(screen.newest().at == base, "没有映射完整的画面不显示");
     check(gts7l_scanout_claim(slot), "改完以后又可以申请");
-    gts7l_scanout_finish(slot, true);
+    gts7l_scanout_finish(slot, 32u << 20);
   }
   present(window[1] + (20u << 20));
   settleAll();

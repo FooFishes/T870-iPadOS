@@ -52,7 +52,7 @@ void gts7l_scanout_report(void);
 uint64_t gts7l_scanout_offset(void);
 bool gts7l_scanout_claim(unsigned slot);
 bool gts7l_scanout_vacate(unsigned slot);
-void gts7l_scanout_finish(unsigned slot, bool ok);
+void gts7l_scanout_finish(unsigned slot, uint32_t bytes);
 }
 
 namespace {
@@ -430,11 +430,11 @@ bool gts7l_scanout_vacate(unsigned slot) {
   return left;
 }
 
-// 不再占有。ok 表示映射已经改好，可以显示
-void gts7l_scanout_finish(unsigned slot, bool ok) {
+// 不再占有。bytes 是映射好、可以显示的字节数，0 表示不能显示
+void gts7l_scanout_finish(unsigned slot, uint32_t bytes) {
   if (!active) return;
   IOLockLock(lock);
-  windows.finish(slot, ok);
+  windows.finish(slot, bytes);
   IOLockUnlock(lock);
 }
 

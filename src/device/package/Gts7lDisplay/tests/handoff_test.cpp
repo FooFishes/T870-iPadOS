@@ -104,12 +104,14 @@ void windows() {
   expect(!w.usable(0x40000000, size) && w.usable(first, size) && w.usable(0x48000000, size) && w.usable(0x40000000 - size, size), "窗口要先准备好，其他内存不管");
   w.change(1);
   expect(w.changing == 2 && !w.usable(0x42000000, size), "正在改");
-  w.finish(1, true);
+  w.finish(1, 32u << 20);
   expect(!w.changing && w.usable(0x42000000, size) && w.usable(0x42000000 + 4096, size), "改好以后可以显示");
   expect(!w.usable(0x42000000 + (20u << 20), size) && !w.usable(0x42000000 - 4096, size) && !w.usable(0x40000000 - 4096, size), "要整个在一个窗口里");
   w.change(1);
-  w.finish(1, false);
-  expect(!w.changing && !w.ready, "没有改好就不能显示");
+  w.finish(1, 0);
+  expect(!w.changing && !w.usable(0x42000000, 4096), "没有改好就不能显示");
+  w.finish(1, size);
+  expect(w.usable(0x42000000, size) && !w.usable(0x42000000 + 4096, size) && !w.usable(0x42000000, size + 1), "只能用映射好的部分");
 }
 
 // 驱动、组件和插件一起走很多帧。组件的序号有时跳过一个；插件把序号写进它选的那一块；屏幕不能显示正在写的一块，也不能退回旧画面

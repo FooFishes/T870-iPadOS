@@ -21,7 +21,7 @@ bool gts7l_display_memory_start(uint64_t base, uint64_t end);
 void gts7l_display_memory_report(void);
 bool gts7l_scanout_claim(unsigned slot);                                 // Scanout.cpp，含义见那里
 bool gts7l_scanout_vacate(unsigned slot);
-void gts7l_scanout_finish(unsigned slot, bool ok);
+void gts7l_scanout_finish(unsigned slot, uint32_t bytes);
 }
 
 namespace {
@@ -165,7 +165,7 @@ extern "C" uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, uns
     return 0;
   }
   const bool ok = change(slot, pages, count, memory);
-  gts7l_scanout_finish(slot, ok);
+  gts7l_scanout_finish(slot, ok ? count * static_cast<uint32_t>(slots::pageBytes) : 0);
   return ok ? windows + slot * windowBytes : 0;
 }
 
@@ -183,7 +183,7 @@ extern "C" void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) {
       LOG("window %u is still on the screen but its frame is released: %s (%u times)", slot, safe ? "shows the boot frame now" : "NOT detached, the driver keeps the frame", forced);
   }
   if (safe) letGo(slot);
-  gts7l_scanout_finish(slot, false);
+  gts7l_scanout_finish(slot, 0);
 }
 
 extern "C" void gts7l_display_memory_report(void) {

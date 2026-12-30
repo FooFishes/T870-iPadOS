@@ -51,16 +51,17 @@ struct Screen {
 // 工作线程上依次进行（kickOnce，停止时经过 runAction）。这里仍然按整块内存判断，并且登记正在改的窗口，不依赖这两点
 struct Windows {
   static constexpr uint32_t first = 0x40000000, bytes = 32u << 20, count = 4;
-  uint32_t ready, changing;                         // 每个窗口一位：可以显示；正在改映射，或者正在等屏幕离开
+  uint32_t mapped[count];                           // 每个窗口从头起有多少字节是现在这一帧的，0 表示不能显示。后面可能还留着上一帧的映射
+  uint32_t changing;                                // 每个窗口一位：正在改映射，或者正在等屏幕离开
 
   static constexpr uint32_t address(unsigned slot) { return first + slot * bytes; }
-  void change(unsigned slot) { changing |= 1u << slot; ready &= ~(1u << slot); }
-  void finish(unsigned slot, bool ok) { changing &= ~(1u << slot); if (ok) ready |= 1u << slot; }
-  // 从 at 开始的 size 字节能不能显示，要整个在一个窗口里。窗口以外是引导程序留下的内存，一直可以
+  void change(unsigned slot) { changing |= 1u << slot; mapped[slot] = 0; }
+  void finish(unsigned slot, uint32_t size) { changing &= ~(1u << slot); mapped[slot] = size; }
+  // 从 at 开始的 size 字节能不能显示，要整个在一个窗口已经映射的部分里。窗口以外是引导程序留下的内存，一直可以
   bool usable(uint64_t at, uint64_t size) const {
     if (at + size <= first || at >= address(count)) return true;
     const uint64_t slot = (at - first) / bytes;
-    return at >= first && at + size <= first + (slot + 1) * bytes && ready >> slot & 1;
+    return at >= first && at + size <= first + slot * bytes + mapped[slot];
   }
 };
 
