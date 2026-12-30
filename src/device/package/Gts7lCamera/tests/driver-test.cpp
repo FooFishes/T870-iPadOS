@@ -3,6 +3,8 @@
 #include "Gts7lCamera/CameraService.h"
 #include "Gts7lCamera/Sensor.h"
 #include "Gts7lCamera/Cci.h"
+#include <sys/wait.h>
+#include <unistd.h>
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { failures++; printf("FAILED line %d: %s\n", __LINE__, #c); } } while (0)
@@ -15,13 +17,18 @@ extern "C" uint64_t mach_absolute_time(void) { timespec t; clock_gettime(CLOCK_M
 extern "C" void fake_log(const char *line) { if (getenv("SHOW")) fputs(line, stdout); }
 extern "C" unsigned fake_argument(const char *) { return 0; }
 extern "C" void proc_selfname(char *name, int size) { snprintf(name, static_cast<size_t>(size), "test"); }
-extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t body, void *context, integer_t, thread_t *thread) { return kernel_thread_start(body, context, thread); }
+static thread_continue_t late_body;
+extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t body, void *context, integer_t, thread_t *thread) {
+  if (!hardware.late_thread) return kernel_thread_start(body, context, thread);
+  late_body = body;
+  return kernel_thread_start([](void *c, wait_result_t w) { usleep(100000); late_body(c, w); }, context, thread);
+}
 
 constexpr uint64_t lite = 0xacd9000;
 constexpr uint32_t period = 33333333, resetDone = 1u << 17, frameDone = 1u << 4;
 uint32_t Registers::read(unsigned offset) const {
   std::lock_guard<std::recursive_mutex> hold(hardware.mutex);
-  if (base + offset == lite + 0x1a28 && hardware.writing && hardware.queued && mach_absolute_time() - hardware.frame >= period) {
+  if (base + offset == lite + 0x1a28 && hardware.writing && hardware.queued && !hardware.stalled && mach_absolute_time() - hardware.frame >= period) {
     hardware.frame = mach_absolute_time();
     hardware.address[0] = hardware.address[1];
     hardware.queued--;
@@ -54,7 +61,7 @@ bool power_close() {
 bool power_memory_ready() { return hardware.powered && !hardware.no_path; }
 void power_look() {}
 bool receiver_clocks(unsigned, bool) { return hardware.powered; }
-bool sensor_supply(const sensor &, bool on) { hardware.step(on ? "sensor on" : "sensor off"); return true; }
+bool sensor_supply(const sensor &, bool on) { hardware.step(on ? "sensor on" : "sensor off"); if (on && hardware.supplied) hardware.supplied(); return true; }
 bool cci_open() { hardware.step("bus on"); return !hardware.bus_fails; }
 void cci_close() { hardware.step("bus off"); }
 static std::atomic<uint32_t> frameLines;
@@ -373,6 +380,20 @@ static void exhausting(Client &a) {
   CHECK(hardware.programmed == programmed + 4 && !hardware.writing);
 }
 
+// 接收画面的线程还没有轮到，就已经设过曝光。它要知道传感器里现在是什么：以为已经写过的话，这次设置就丢了，照片信息里也是错的
+static void early(Client &a) {
+  hardware.late_thread = true;
+  const uint64_t n = a.start();
+  hardware.late_thread = false;
+  CHECK(!a.call(CAMERA_EXPOSURE, {n, 900, 77, 15000}));
+  camera_frame f = a.wait(n);
+  CHECK(f.exposure == 250 && f.gain == 64 && f.least_ns == 1000 * 33333);                                 // 第一张还是启动时的设置
+  for (int i = 0; i < 6 && f.exposure != 900; i++) f = a.wait(n);
+  CHECK(f.exposure == 900 && f.gain == 77 && frameLines == 2000);
+  a.call(CAMERA_STOP, {n});
+  a.call(CAMERA_DONE, {n});
+}
+
 static void rates(Client &a) {
   const uint64_t n = a.start();
   const struct { uint32_t rate, lines, expected; } cases[] = {{24000, 200, 1250}, {25000, 200, 1200}, {29970, 200, 1001}, {15000, 200, 2000}, {30000, 200, 1000}, {30000, 1500, 1506}};
@@ -416,7 +437,19 @@ static void parts(Client &a) {
   }
 }
 
+// 开机时的逐级检查，那时没有人打开过相机。它用自己的一组缓冲区，之后别的就用不了，所以放在另一个进程里
+static void checking() {
+  const pid_t child = fork();
+  if (!child) {
+    sensor_camera_check(5);
+    _exit(hardware.count("writer on") == 5 && !hardware.writing && !hardware.powered ? 0 : 1);
+  }
+  int status = -1;
+  CHECK(waitpid(child, &status, 0) == child && !status);
+}
+
 int main() {
+  checking();
   camera_set_parts(CAMERA_PART_FORMATS | CAMERA_PART_JPEG, nullptr);
   publishing();
   Client a, b;
@@ -427,6 +460,7 @@ int main() {
   remapping(a);
   reopening(a);
   doubting(a);
+  early(a);
   rates(a);
   exhausting(a);
   puts(failures ? "FAILED" : "all checks passed");

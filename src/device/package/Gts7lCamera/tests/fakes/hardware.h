@@ -15,6 +15,10 @@ struct Hardware {
   int programmed = 0, placed = 0;
   int refuse = 0, refused = 0;                   // 接下来有几次登记被拒绝；一共拒绝过几次
   bool residue = false;                          // 被拒绝之后，编号留在了登记表里，没有恢复
+  bool stalled = false;                          // 没有新的画面
+  uint32_t fault = 0, returning = 0;             // SMMU 记下的错误；清掉之后马上又出现的
+  bool late_thread = false;                      // 新的线程过一会儿才轮到
+  void (*supplied)() = nullptr;                  // 传感器通电时顺便做的事：这时登记表已经核对过，接收端还没有开始写
   void step(const std::string &s) { std::lock_guard<std::recursive_mutex> hold(mutex); steps.push_back(s); }
   int count(const char *s) { std::lock_guard<std::recursive_mutex> hold(mutex); int n = 0; for (auto &x : steps) n += x == s; return n; }
 };
@@ -49,20 +53,23 @@ inline ArmSmmu4KStatus ArmSmmu4KBuild(const ArmSmmu4KConfig *, const ArmSmmu4KRa
 struct ArmSmmu4KIo {};
 struct ArmSmmu4KContextConfig {};
 inline ArmSmmu4KStatus ArmSmmu4KObserveOwnedContext(const ArmSmmu4KIo *, unsigned, const ArmSmmu4KContextConfig *, ArmSmmu4KProgramResult *) {
+  std::lock_guard<std::recursive_mutex> hold(hardware.mutex);
   return hardware.bank ? ArmSmmu4KSuccess : ArmSmmu4KStateMismatch;
 }
 constexpr uint32_t smmuMatch = 0x800, smmuTarget = 0xc00;
 struct SmmuBank {
-  struct { uint32_t read(unsigned at) const { return at >= smmuTarget ? hardware.target[(at - smmuTarget) / 4] : at >= smmuMatch ? hardware.match[(at - smmuMatch) / 4] : 0; } } smmu;
+  static constexpr uint32_t faultBits = 0xc00001fe;
+  struct { uint32_t read(unsigned at) const { std::lock_guard<std::recursive_mutex> hold(hardware.mutex); return at >= smmuTarget ? hardware.target[(at - smmuTarget) / 4] : at >= smmuMatch ? hardware.match[(at - smmuMatch) / 4] : 0; } } smmu;
   uint32_t entries = 16, smr[128] = {}, s2cr[128] = {};
   unsigned number = 0;
   ArmSmmu4KIo io;
   ArmSmmu4KContextConfig context;
   ArmSmmu4KProgramResult result = {};
   ArmSmmu4KStatus status = ArmSmmu4KSuccess;
-  bool readTable() { for (unsigned i = 0; i < 16; i++) { smr[i] = hardware.match[i]; s2cr[i] = hardware.target[i]; } return true; }
-  bool program(const ArmSmmu4KConfig *, const ArmSmmu4KResult *, unsigned first, unsigned) { number = first; hardware.programmed++; return hardware.bank = !hardware.program_fails; }
+  bool readTable() { std::lock_guard<std::recursive_mutex> hold(hardware.mutex); for (unsigned i = 0; i < 16; i++) { smr[i] = hardware.match[i]; s2cr[i] = hardware.target[i]; } return true; }
+  bool program(const ArmSmmu4KConfig *, const ArmSmmu4KResult *, unsigned first, unsigned) { std::lock_guard<std::recursive_mutex> hold(hardware.mutex); number = first; hardware.programmed++; return hardware.bank = !hardware.program_fails; }
   bool attach(unsigned entry, uint32_t match) {
+    std::lock_guard<std::recursive_mutex> hold(hardware.mutex);
     if (hardware.refuse) {
       hardware.refuse--; hardware.refused++;
       if (hardware.residue) hardware.match[entry] = match;
@@ -71,8 +78,8 @@ struct SmmuBank {
     hardware.match[entry] = match; hardware.target[entry] = gpu_s2cr(number); hardware.placed++;
     return true;
   }
-  uint32_t fault() const { return 0; }
+  uint32_t fault() const { std::lock_guard<std::recursive_mutex> hold(hardware.mutex); return hardware.fault; }
   uint64_t faultAddress() const { return 0; }
   uint32_t faultReason() const { return 0; }
-  void clearFault() const {}
+  void clearFault() const { std::lock_guard<std::recursive_mutex> hold(hardware.mutex); hardware.fault = (hardware.fault & ~faultBits) | hardware.returning; }
 };
