@@ -46,7 +46,7 @@ kernel = os.environ.get("KERNEL_IS") or hashlib.sha256(open(os.environ["BUILD_AT
 json.dump({"kernel_args": line, "kernel_sha256": kernel}, open(sys.argv[2] + ".json", "w")); open(sys.argv[2] + ".img", "w").write(line)
 P
     ;;
-  bootimg*) cp "$BUILD_AT/payload/payload.img" "$BUILD_AT/boot/boot.img"; echo "  \"fd_sha256\": \"12ab$(date +%N)\"," > "$BUILD_AT/boot/boot.json"; echo packed ;;
+  bootimg*) cp "$BUILD_AT/payload/payload.img" "$BUILD_AT/boot/boot.img"; echo "  \"fd_sha256\": \"$(date +%N | sha256sum | cut -c1-64)\"," > "$BUILD_AT/boot/boot.json"; echo packed ;;
   *) exit 9 ;;
 esac
 U
@@ -128,7 +128,7 @@ kernel
 KERNEL_IS=0123 run daily
 expect "载荷里的不是这个内核" refused
 run daily; cp "$out/boot.img" "$work/a.img"; cp "$out/boot.manifest" "$work/a.manifest"
-expect "清单里有驱动的固件、内核的源码和 UEFI" eval 'listed "^内含 wifi.amss 81 [0-9a-f]" && listed "^源码 内核 [0-9a-f]" && listed "^UEFI 12ab" && listed "^构建 [0-9a-f]"'
+expect "清单里有驱动的固件、内核的源码和 UEFI" eval 'listed "^内含 wifi.amss 81 [0-9a-f]" && listed "^源码 内核 [0-9a-f]" && listed "^UEFI [0-9a-f]\{64\}" && listed "^构建 [0-9a-f]"'
 same() { python3 -B "$IPADOS/src/uefi/manifest.py" same "$work/a.img" "$out/boot.img" > "$work/out" 2>&1; }
 run boot '"autoreset=300", "gts7l-ufs=2"'
 expect "只换启动参数的两份镜像是同一次构建" same
