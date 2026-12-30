@@ -30,7 +30,7 @@ env -i HOME="$work/home" TMPDIR="$work/tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin L
   cp Installer/Info.plist "$app/Info.plist"
   xcrun --sdk iphoneos clang -arch arm64 -mios-version-min=17.0 -fobjc-arc -O2 -Wall \
     -framework UIKit -framework Foundation \
-    Installer/InstallerApp.m Installer/macho_scan.c -o "$app/Installer"
+    Installer/InstallerApp.m Installer/import_file.c Installer/macho_scan.c -o "$app/Installer"
   # 临时（ad-hoc）签名，带受限授权；CDHash 由链接器/签名写入，装入启动信任表（见 ipa.py module）
   codesign -f -s - --entitlements Installer/Installer.entitlements "$app/Installer"
   plutil -lint "$app/Info.plist" >&2
