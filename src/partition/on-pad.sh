@@ -1,23 +1,42 @@
 #!/bin/sh
 # 在平板的 TWRP 里执行 plan.py 的方案；在电脑的模拟磁盘上演练时用的也是这一份。
-#   on-pad.sh <目录> <磁盘> <userdata 分区> <挂载点> check|shrink|table
+#   on-pad.sh <方案目录> <磁盘> <userdata 分区> <挂载点> check|shrink|table
+# 方案目录由 plan.py 一次生成，整个推送到平板，不要替换里面的文件
 # check   只读：确认磁盘、分区表、文件系统与方案制定时一致
 # shrink  重做 check 的全部检查，缩小已挂载的文件系统并确认结果，然后卸载。分区表不变，这时中止也没有问题
-# table   先检查缩小后的文件系统，再写备份分区表，读回一致后再写主分区表
+# table   先检查缩小后的文件系统，再写备份分区表，读回一致后再写主分区表。写到一半断开时，用同一个方案目录再运行一次就接着写完
+# 每一步都由 layout 重新解析分区表，与平板和 plan.env 逐项比较，所以混在一起的两套方案不会被执行
 # 平板的 shell 只有 32 位整数，所以这里只计算块数，字节数由 plan.py 算好
-# 任何一步不符合预期就停下，不自动重试。诊断留在 <目录> 的 fsck.txt、mount.txt、dmesg.txt
+# 任何一步不符合预期就停下，不自动重试。诊断留在方案目录的 fsck.txt、mount.txt、dmesg.txt
 set -eu
 cd "$1"
 disk=$2 user=$3 data=$4 step=$5
 stop() { echo "停止：$*"; exit 1; }
+for f in primary.before primary.after backup.before backup.after super.before plan.env shrink layout; do
+  grep -q " [ *]$f\$" SHA256SUMS || stop "清单里没有 $f"
+done
 sha256sum -c SHA256SUMS > /dev/null || stop "文件不完整"
 . ./plan.env
+chmod 755 shrink layout
 
 fresh() { sync; echo 3 > /proc/sys/vm/drop_caches; }
-table() { # $1 before 或 after
+# 磁盘上的一份分区表现在是什么样：old 原来的，new 方案里的，mixed 有的块已经换成新的（上次写到一半）。
+# 读不满，或者有一块两边都不是（别人改过），返回 1
+state() { # $1 primary 或 backup
+  if [ "$1" = primary ]; then at=0 count=6; else at=$BACKUP_AT count=5; fi
   fresh
-  dd if="$disk" bs=4096 count=6 2> /dev/null | cmp - "primary.$1" && dd if="$disk" bs=4096 skip="$BACKUP_AT" count=5 2> /dev/null | cmp - "backup.$1"
+  dd if="$disk" of=disk.now bs=4096 skip="$at" count=$count 2> /dev/null || return 1
+  [ "$(wc -c < disk.now)" -eq $((count * 4096)) ] || return 1
+  if cmp -s disk.now "$1.before"; then echo old; return; fi
+  if cmp -s disk.now "$1.after"; then echo new; return; fi
+  while [ $count -gt 0 ]; do
+    count=$((count - 1))
+    for f in disk.now "$1.before" "$1.after"; do dd if="$f" of="block.${f##*.}" bs=4096 skip=$count count=1 2> /dev/null || return 1; done
+    cmp -s block.now block.before || cmp -s block.now block.after || return 1
+  done
+  echo mixed
 }
+untouched() { [ "$(state primary)" = old ] && [ "$(state backup)" = old ]; }
 # F2FS 的块数（超级块偏移 36，小端 64 位，这里高 32 位必须为 0）。两份超级块各在一块的 1024 字节处，
 # 都读满而且内容相同才输出，否则返回 1
 blocks() {
@@ -34,6 +53,11 @@ blocks() {
 size_is() { # $1 应有的块数 $2 不符时的说明
   now=$(blocks) || stop "两份超级块没有都读出来，或者内容不同。$2"
   [ "$now" = "$1" ] || stop "文件系统是 $now 块，应当是 $1 块。$2"
+}
+# 待写的两份分区表、超级块、plan.env 和平板互相都对得上。先用 size_is 取得文件系统现在的大小
+plan_fits() { # $1 before 或 after：缩小之前还是之后
+  ./layout "$1" "$now" "$(blockdev --getsize64 "$disk")" "$(cat "$kernel/start")" "$(blockdev --getsize64 "$user")" \
+    "$DISK_BYTES" "$BACKUP_AT" "$USER_AT" "$USER_BYTES" "$LIMIT" "$FILESYSTEM" "$REQUEST" "$EXPECTED" || stop "这不是同一套方案，重新运行 plan.py"
 }
 
 kernel=$(readlink -f "$user")
@@ -56,13 +80,14 @@ mounted() { # userdata 以可写的 F2FS 挂载在 $data 上，而且那里没�
   case $list in "$number rw f2fs rw" | "$number rw f2fs rw,"*) [ "$(printf '%s\n' "$list" | wc -l)" -eq 1 ] ;; *) return 1 ;; esac
 }
 unused() { # 没有挂载，也没有映射设备占着
-  at=$(places) || stop "读不出挂载信息，分区表没有改动"
-  held=$(ls "$kernel/holders") || stop "读不出谁在使用 userdata，分区表没有改动"
+  at=$(places) || stop "读不出挂载信息"
+  held=$(ls "$kernel/holders") || stop "读不出谁在使用 userdata"
   [ -z "$at$held" ] || stop "userdata 还在使用：$at $held"
 }
 ready() { # 与制定方案时一致，可以缩小
-  table before || stop "分区表与制定方案时不同"
+  untouched || stop "分区表与制定方案时不同"
   size_is "$FILESYSTEM" "要重新制定方案"
+  plan_fits before
   mounted || stop "$user 没有以可写的 F2FS 挂载在 $data"
   [ "$(stat -f -c '%S' "$data")" = 4096 ] || stop "文件系统的块大小不对"
   [ "$(stat -f -c '%a' "$data")" -gt $((FILESYSTEM - REQUEST + 2097152)) ] || stop "可用空间不够"
@@ -108,19 +133,28 @@ case $step in
     size_is "$EXPECTED" "分区表没有改动"
     echo "文件系统已缩小到 $EXPECTED 块并卸载" ;;
   table)
-    table before || stop "分区表与制定方案时不同"
-    [ "$EXPECTED" -le "$LIMIT" ] || stop "方案里的大小不对"
-    size_is "$EXPECTED" "分区表没有改动"
+    backup=$(state backup) || stop "备份分区表读不出来，或者既不是原来的也不是方案里的，没有改动"
+    primary=$(state primary) || stop "主分区表读不出来，或者既不是原来的也不是方案里的，没有改动"
+    case $primary-$backup in
+      old-old) ;;
+      new-new) echo "两份分区表已经是这套方案的，不用再写，重启后生效"; exit 0 ;;
+      # 总是先写完备份再写主表，所以主表动过时备份一定是新的
+      old-* | mixed-new) echo "上次没有写完（主分区表 $primary，备份 $backup），用同一套方案接着写" ;;
+      *) stop "主分区表是 $primary，备份却是 $backup，不是这里写的，没有改动" ;;
+    esac
+    size_is "$EXPECTED" "这次没有改分区表"
     unused
     sound
     unused
-    size_is "$EXPECTED" "分区表没有改动"
-    table before || stop "分区表与制定方案时不同"
-    dd if=backup.after of="$disk" bs=4096 seek="$BACKUP_AT" conv=notrunc,fsync 2> /dev/null || stop "备份分区表没有写成，主分区表没有改动"
-    fresh
-    dd if="$disk" bs=4096 skip="$BACKUP_AT" count=5 2> /dev/null | cmp - backup.after || stop "备份分区表读回不一致，主分区表没有改动"
-    dd if=primary.after of="$disk" bs=4096 conv=notrunc,fsync 2> /dev/null || stop "主分区表没有写成，不要重启"
-    table after || stop "主分区表读回不一致，不要重启"
+    size_is "$EXPECTED" "这次没有改分区表"
+    plan_fits after
+    [ "$(state primary) $(state backup)" = "$primary $backup" ] || stop "分区表刚才被别的程序改了"
+    if [ "$backup" != new ]; then
+      dd if=backup.after of="$disk" bs=4096 seek="$BACKUP_AT" conv=notrunc,fsync 2> /dev/null || stop "备份分区表没有写成，主分区表没有改动。再运行一次 table"
+      [ "$(state backup)" = new ] || stop "备份分区表读回不一致，主分区表没有改动。再运行一次 table"
+    fi
+    dd if=primary.after of="$disk" bs=4096 conv=notrunc,fsync 2> /dev/null || stop "主分区表没有写成，不要重启，再运行一次 table"
+    [ "$(state primary) $(state backup)" = "new new" ] || stop "分区表读回不一致，不要重启，再运行一次 table"
     echo "两份分区表都已写入并读回一致，重启后生效" ;;
   *) stop "没有这个步骤：$step" ;;
 esac

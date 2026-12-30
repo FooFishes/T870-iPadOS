@@ -20,3 +20,26 @@ __asm__(".globl _start\n_start:\n mov %rsp, %rdi\n and $-16, %rsp\n call start\n
 #endif
 
 static void finish(long result) { for (;;) call(EXIT, result < 0 ? -result : 0, 0, 0, 0); }
+
+#define SHARED static __attribute__((unused))
+SHARED void say(const char *text) {
+  long n = 0;
+  while (text[n]) n++;
+  call(WRITE, 1, (long)text, n, 0);
+}
+SHARED void number(u64 value) {
+  char text[24], *p = text + sizeof text;
+  *--p = 0;
+  do *--p = (char)('0' + value % 10); while (value /= 10);
+  say(p);
+}
+// 十进制的参数。有别的字符，或者大得不合理时结束程序
+SHARED u64 decimal(const char *p) {
+  u64 value = 0;
+  if (!*p) finish(-22);
+  for (; *p; p++) {
+    if (*p < '0' || *p > '9' || value > 1ul << 50) finish(-22);
+    value = value * 10 + (u64)(*p - '0');
+  }
+  return value;
+}
