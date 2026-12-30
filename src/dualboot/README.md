@@ -45,12 +45,15 @@ boot 镜像（头部只改内核长度）
 
 选中 iPadOS 时，payload 复制到 0xA8000000，设备树里 ramdisk 的位置改成它，然后运行 BootShim。之后和单独的 iPadOS 镜像完全一样。
 
+大小：平时使用的 iPadOS 镜像合成后占 38 MB，上限 58 MB（后面是签名数据）。带上传感器和音频处理器的固件约 53 MB。
+合成的内核超过安卓声明的大小时，`build.py` 会改大内核头部的数值，选择程序在启动安卓前改回来。
+
 ## 使用
 
 都在 WSL 里运行。镜像含有三星和苹果的程序，不得提交或公开。
 
 ```bash
-# 先用 src/uefi/build.sh boot '...' 生成 iPadOS 的 boot.img
+# 先用 src/uefi/build.sh daily 生成 iPadOS 的 boot.img。不要用带 autoreset 或 gts7l-script 的测试镜像：选了 iPadOS 就会自动重启或自动点按
 python3 src/dualboot/build.py  t870/backup/partitions/boot.img boot.img dual.img --default android --timeout 5
 python3 src/dualboot/verify.py dual.img t870/backup/partitions/boot.img boot.img     # 有任何一项“不符”就不要刷写
 ```
