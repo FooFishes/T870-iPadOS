@@ -11,9 +11,19 @@ mkdir -p "$tools" .cache/mesa-tools/bin "$WORK/glslang"
 step() { echo "[$(date +%H:%M:%S)] $*"; }
 wrapper() { cat > "$1"; chmod +x "$1"; }
 
+# 源码没有变时，send/turnip 里是以前编译好的 Turnip（prepare.sh 核对），不再编译
+turnip=build/mesa-tu-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib
+reuse=
+if [ -f send/turnip/libvulkan_freedreno.dylib ]; then
+  reuse=1; mkdir -p "${turnip%/*}"
+  cp send/turnip/libvulkan_freedreno.dylib "$turnip"
+  cp send/turnip/builtin-build-profile.json build/mesa-tu-ios/
+fi
+
 step "工具"
 # 系统的 bison 是 2.3，Mesa 要 3.7 以上
 (
+  [ -z "$reuse" ] || exit 0
   tar -xJf dl/bison-3.8.2.tar.xz -C "$WORK"
   cd "$WORK/bison-3.8.2"
   { ./configure --prefix="$WORK/tools" --disable-nls --disable-dependency-tracking && make -j"$threads" MAKEINFO=true && make install MAKEINFO=true; } > "$WORK/bison.log" 2>&1
@@ -94,13 +104,18 @@ failed=
 for check in "${checks[@]}"; do wait "$check" || failed=1; done
 [ -z "$failed" ] || exit 1
 
-step "Turnip"
-python scripts/build-turnip-darwin.py --target ios || { tail -40 .cache/mesa-tu-ios-build.log; exit 1; }
+if [ -n "$reuse" ]; then step "Turnip（使用以前编译好的）"; else
+  step "Turnip"
+  python scripts/build-turnip-darwin.py --target ios || { tail -40 .cache/mesa-tu-ios-build.log; exit 1; }
+fi
 step "插件"
 # 桥接库由上游脚本核对来源和 SHA-256，一致才使用
 NMB_PREBUILT_BRIDGE=$PWD/send/libadreno_metal_bridge.a.json \
   python scripts/build-adreno-metal-plugin.py --target ios --no-replay --reuse-bridge --pagesize 16384
 step "传回"
 extra=()
+# 新编译的 Turnip 原样传回去保存，插件里的那份去掉了符号并改过
+mkdir "$WORK/keep"
+if [ -z "$reuse" ]; then mkdir "$WORK/keep/turnip"; cp "$turnip" build/mesa-tu-ios/builtin-build-profile.json "$WORK/keep/turnip/"; fi
 [ -z "${SYMBOLS:-}" ] || [ ! -d build/adreno-metal-plugin/NativeAdrenoMetal.dSYM ] || extra=(NativeAdrenoMetal.dSYM)
-tar -cf - -C build/adreno-metal-plugin NativeAdrenoMetal.bundle trust.json ${extra[@]+"${extra[@]}"} >&3
+tar -cf - -C build/adreno-metal-plugin NativeAdrenoMetal.bundle trust.json ${extra[@]+"${extra[@]}"} -C "$WORK/keep" . >&3

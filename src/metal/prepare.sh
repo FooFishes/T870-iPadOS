@@ -225,12 +225,18 @@ bridge() {
   bridge_script --reuse-current
 }
 
+# 编译好的 Turnip 由哪些内容决定：Mesa 的版本和补丁、内核接口头文件、编译脚本
+turnip_key() { (cd "$TREE" && cat "$HERE/on-mac.sh" scripts/build-turnip-darwin.py scripts/mesa_patch_identity.py scripts/data/adreno-compiler-inputs.json \
+  $(find patches/mesa drivers/Adreno740 -type f | LC_ALL=C sort)) | sha256sum | cut -c1-64; }
+
 input() {
   local send=$METAL/send names=() where name
   [ -f "$BRIDGE/ios/libadreno_metal_bridge.a.json" ] || { echo "先运行 bridge" >&2; exit 1; }
   frontend_patches
   rm -rf "${METAL:?}/send"; mkdir -p "$send/send/air"
   cp "$BRIDGE"/ios/libadreno_metal_bridge.a{,.json} "$send/send/"
+  turnip_key > "$METAL/turnip.key"
+  if cmp -s "$METAL/turnip.key" "$METAL/turnip/key"; then cp -r "$METAL/turnip" "$send/send/turnip"; fi
   # MacBook 上没有 llvm-as：送去已经汇编好的结果，按 .ll 的名字存放
   cp "$BRIDGE/runtime_examples.air" "$BRIDGE/scanout_convert.air" "$BRIDGE/ycbcr_convert.air" "$send/send/air/"
   cp "$BRIDGE/function_constant.air" "$send/send/air/kernel_function_constant_gate_fold.air"
@@ -243,6 +249,10 @@ output() {
   local new=$METAL/out.new
   rm -rf "${METAL:?}/out.new"; mkdir -p "$new"
   tar -xf - -C "$new"
+  if [ -d "$new/turnip" ]; then
+    cp "$METAL/turnip.key" "$new/turnip/key"
+    rm -rf "${METAL:?}/turnip"; mv "$new/turnip" "$METAL/turnip"
+  fi
   python3 "$HERE/trust.py" "$new/NativeAdrenoMetal.bundle" "$new/plugin.trustcache"
   rm -rf "${METAL:?}/out"; mv "$new" "$METAL/out"
   du -sh "$METAL/out/NativeAdrenoMetal.bundle"
