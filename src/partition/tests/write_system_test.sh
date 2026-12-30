@@ -4,9 +4,9 @@
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 src=$(cd "${1:-$here/../..}" && pwd)
-work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-total=0 failed=0
-mkdir -p "$work"/{bin,repo/src,repo/t870/partition,source}
+base=$(mktemp -d); trap 'rm -rf "$base"' EXIT
+work=$base
+mkdir -p "$work"/{bin,built,repo/src,repo/t870/partition,source}
 cp -r "$src/partition" "$work/repo/src/"
 mkdir "$work/repo/src/remote"; cp "$src/remote/pad.sh" "$work/repo/src/remote/"
 python3 -B - "$work/source" "$here" <<'P'
@@ -22,41 +22,41 @@ cat > "$work/bin/wsl" <<'W'
 [ "$1 $3" = "-d --" ] || exit 9
 shift 3
 if [ "$1" = clang ]; then
-  # 平板的程序改成编译本机的；discard 换成把文件清零的假程序
-  out=${*: -1}
-  case "$*" in *discard.c*) cp "$FAKE/discard" "$out"; exit ;; esac
-  args=(); for a in "$@"; do [[ $a = --target=* ]] || args+=("$a"); done
-  exec "${args[@]}"
+  # 平板的程序改成编译本机的。writer 要用测试版，它把普通文件当作分区，见 device.h
+  # 每个场景用的都一样，所以只编译一次
+  args=() out=${*: -1}; for a in "$@"; do [[ $a = --target=* ]] || args+=("$a"); done
+  args[-1]=$FAKE/../built/${out##*/}
+  [ -e "${args[-1]}" ] || "${args[@]}" -DHOST_TEST || exit
+  exec cp "${args[-1]}" "$out"
 fi
 exec "$@"
-W
-cat > "$work/bin/discard" <<'W'
-#!/bin/bash
-echo discard >> "$PAD_ROOT/calls"
-[ -z "${DISCARD_FAILS:-}" ] || exit 95
-size=$(/usr/bin/stat -c %s "$1") keep=${3:-0}
-[ "${2:-$((size / 4096))}" = $((size / 4096)) ] || exit 22
-truncate -s $((keep * 4096)) "$1"; truncate -s "$size" "$1"
-# 有的内容没有丢弃干净，在原来的抽查范围之外
-[ -z "${DISCARD_LEAVES:-}" ] || printf old | dd of="$1" bs=4096 seek="$DISCARD_LEAVES" conv=notrunc status=none
-# 闪存报告成功，读到的却还是原来的内容
-[ -z "${DISCARD_IGNORED:-}" ] || dd if="$FAKE/../old/block/${1##*/}" of="$1" bs=4096 skip="$keep" seek="$keep" conv=notrunc status=none
 W
 printf '#!/bin/bash\necho "${*: -1}"\n' > "$work/bin/cygpath"
 printf '#!/bin/bash\necho "不应当连接远程电脑" >&2; exit 9\n' > "$work/bin/ssh"
 cat > "$work/bin/adb" <<'W'
 #!/bin/bash
 set -o pipefail   # adb shell 返回平板上最后一个命令的结果
-local_paths() { sed -e "s#/tmp/#$PAD_ROOT/tmp/#g" -e "s#/tmp #$PAD_ROOT/tmp #g" -e "s#/dev/block/#$PAD_ROOT/dev/block/#g" -e "s#/sys/class/block#$PAD_ROOT/sys#g" -e "s#/proc/mounts#$PAD_ROOT/mounts#g" -e "s#/proc/self/mountinfo#$PAD_ROOT/mountinfo#g" -e "s#/proc/sys/vm/drop_caches#$PAD_ROOT/drop#g"; }
+local_paths() { sed -e "s#/tmp\([/; ]\)#$PAD_ROOT/tmp\1#g" -e "s#/dev/block/#$PAD_ROOT/dev/block/#g" -e "s#/sys/class/block#$PAD_ROOT/sys#g" -e "s#/proc/mounts#$PAD_ROOT/mounts#g" -e "s#/proc/self/mountinfo#$PAD_ROOT/mountinfo#g" -e "s#/proc/sys/vm/drop_caches#$PAD_ROOT/drop#g"; }
+# 第 MOUNT_AT 次调用之前，有人要挂载 MOUNT。分区被独占时内核不让挂载；挂载成功后记下当时的内容
+count=$(($(cat "$PAD_ROOT/count" 2>/dev/null || echo 0) + 1)); echo $count > "$PAD_ROOT/count"
+if [ "${MOUNT_AT:-}" = $count ]; then
+  device=$PAD_ROOT/dev/block/$MOUNT
+  if flock -n "$device" true; then
+    cp "$device" "$device.mounted"
+    echo "30 1 259:${MOUNT#sda} / /mnt rw - apfs x rw" >> "$PAD_ROOT/mountinfo"
+  else echo > "$PAD_ROOT/refused"; fi
+fi
 case $1 in
   devices) printf 'List of devices attached\nfake\trecovery\n' ;;
   push)
+    # 传 writer 的时候分区表变了：那时已经核对过，还没有占住
+    [ "$3" != /tmp/writer ] || [ -z "${RENAMED:-}" ] || echo PARTNAME=userdata > "$PAD_ROOT/sys/$RENAMED/uevent"
     if [[ $3 = *.sh ]]; then local_paths < "$2" > "$PAD_ROOT$3"; else cp "$2" "$PAD_ROOT$3"; fi
     [ "${BAD_PUSH:-}" != "${3##*/}" ] || truncate -s -1 "$PAD_ROOT$3" ;;
   shell)
     shift
-    if [ $# -gt 0 ]; then echo "$*" | local_paths > "$PAD_ROOT/script"; else local_paths > "$PAD_ROOT/script"; fi
-    PATH=$PAD_ROOT/bin:$PATH sh "$PAD_ROOT/script" 2>&1 < /dev/null | sed "s#$PAD_ROOT##g" ;;
+    if [ $# -gt 0 ]; then echo "$*" | local_paths > "$PAD_ROOT/script$$"; else local_paths > "$PAD_ROOT/script$$"; exec < /dev/null; fi
+    PATH=$PAD_ROOT/bin:$PATH sh "$PAD_ROOT/script$$" 2>&1 | sed -u "s#$PAD_ROOT##g" ;;
   *) exit 9 ;;
 esac
 W
@@ -85,8 +85,25 @@ W
 }
 run() { status=0; (cd / && bash "$work/repo/src/partition/write-system.sh" "$@") > "$work/out" 2>&1 < /dev/null || status=$?; }
 expect() { # 说明，然后是要成立的命令
-  local what=$1; shift; total=$((total + 1))
-  if ! "$@"; then failed=$((failed + 1)); echo "失败：$what"; sed 's/^/    /' "$work/out" | tail -12; fi
+  local what=$1; shift
+  if "$@"; then echo ok >> "$base/results"; return; fi
+  echo failed >> "$base/results"
+  { echo "失败：$what"; sed 's/^/    /' "$work/out" | tail -12; } >> "$base/failures"
+}
+# 在后台运行一组场景，用自己的平板、工作区和系统盘；最多同时六组
+started=0
+group() {
+  while [ "$(jobs -rp | wc -l)" -ge 6 ]; do wait -n || true; done
+  started=$((started + 1))
+  (
+    trap - EXIT
+    work=$base/group$started PAD_ROOT=$base/group$started/pad
+    mkdir "$work"; cp -r "$base/repo" "$work/"; cp --sparse=always "$SYSTEM" "$work/disk.img"
+    SYSTEM=$work/disk.img
+    "$@"
+    echo "$1" >> "$base/finished"
+    rm -rf "$work"
+  ) &
 }
 says() { grep -q -- "$1" "$work/out"; }
 ok() { [ $status = 0 ]; }
@@ -104,6 +121,7 @@ written() { # 分区开头与系统盘相同，后面原有的内容不变
 }
 unfinished() { cmp -s <(head -c 4096 /dev/zero) <(head -c 4096 "$PAD_ROOT/dev/block/sda$1"); }   # 第 0 块是零，不会被当成可用的
 
+choices() {
 fresh; run
 expect "没有参数时成功" ok
 expect "没有参数时更新三个系统分区" written 36 37 38
@@ -128,6 +146,7 @@ expect "--check 不写入" same 36 37 38 39
 fresh; run --wipe
 expect "不认识的参数" bad
 expect "不认识的参数不写入" same 36 37 38 39
+}
 
 # 任何一个目标或来源不对，整批都不写
 refused() { # 说明，后面是写入的参数
@@ -140,6 +159,7 @@ mount_at() { # $1 来源 $2 设备号。两种挂载表都写
   echo "$1 /mnt f2fs rw 0 0" | sed "s#^/dev/block/#$PAD_ROOT/dev/block/#" >> "$PAD_ROOT/mounts"
   echo "30 1 $2 / /mnt rw - f2fs $1 rw" >> "$PAD_ROOT/mountinfo"
 }
+targets() {
 fresh; mount_at /dev/block/sda39 259:39; refused "数据分区挂载着" --reset-data
 fresh; mount_at /dev/block/by-name/ipados-data 259:39; refused "以 by-name 链接挂载着" --reset-data
 fresh; mount_at /dev/root 259:37; refused "以认不出的名字挂载着"
@@ -157,28 +177,56 @@ fresh; ln -sfn ../sda35 "$PAD_ROOT/dev/block/by-name/ipados-data"; refused "名�
 for blocks in 5999 6001 6100; do
   fresh; echo $((blocks * 8)) > "$PAD_ROOT/sys/sda39/size"; refused "数据分区是 $blocks 块，镜像是 6000 块" --reset-data
 done
-# 写第一个分区的时候，有人挂载了第二个
-fresh; printf '#!/bin/bash\nfor a in "$@"; do [ "$a" != seek=256 ] || echo "30 1 259:37 / /mnt rw - apfs x rw" >> "$PAD_ROOT/mountinfo"; done\nexec /usr/bin/dd "$@"\n' > "$PAD_ROOT/bin/dd"; chmod +x "$PAD_ROOT/bin/dd"; run
-expect "中途挂载了后面的分区：停下" bad
-expect "中途挂载了后面的分区：不写它" same 37 38 39
+}
+
+sources() {
+fresh; RENAMED=sda38 run
+expect "占住之前分区换了名称" bad
+expect "占住之前分区换了名称时不写入" same 36 37 38 39
 fresh; echo $((72 * 8)) > "$PAD_ROOT/sys/sda38/size"; run   # 校验数据 8 块，后面要留 65 块
 expect "分区太小" bad
 expect "分区太小时不写入" same 36 37 38 39
 fresh; echo PARTNAME=userdata > "$PAD_ROOT/sys/sda37/uevent"; run
 expect "分区名称不符" bad
 expect "分区名称不符时不写入" same 36 37 38 39
-cp "$SYSTEM" "$work/source/keep"
+cp "$SYSTEM" "$work/keep"
 fresh; size=$(stat -c %s "$SYSTEM"); truncate -s $((size / 2)) "$SYSTEM"; run --reset-data
 expect "系统盘被截断" bad
 expect "系统盘被截断时不写入" same 36 37 38 39
 truncate -s "$size" "$SYSTEM"; run --reset-data
 expect "系统盘截断后又补长" bad
 expect "系统盘截断后又补长时不写入" same 36 37 38 39
-cp "$work/source/keep" "$SYSTEM"; printf x | dd of="$SYSTEM" bs=4096 seek=$((256 + 299)) conv=notrunc status=none; run
+cp "$work/keep" "$SYSTEM"; printf x | dd of="$SYSTEM" bs=4096 seek=$((256 + 299)) conv=notrunc status=none; run
 expect "系统分区的内容与校验数据不符" bad
 expect "系统分区的内容不符时不写入" same 36 37 38 39
-cp "$work/source/keep" "$SYSTEM"
+cp "$work/keep" "$SYSTEM"
+}
 
+# 在每一次连接平板之前都试一次：那时有人要挂载一个目标分区。只有两种结果是对的：
+# 挂载成功，此后不再有任何写入，而且整批要么一个字节没写，要么已经全部写完；或者分区被独占着，挂载失败，写入正常完成
+race() { # 第几次，被挂载的分区，然后是写入的参数
+  local n=$1 device=$PAD_ROOT/dev/block/$2 what
+  export MOUNT_AT=$1 MOUNT=$2; shift 2
+  what="$*：第 $n 次连接前"
+  fresh; run "$@"
+  if [ ! -e "$device.mounted" ]; then
+    expect "$what不能挂载 $MOUNT，写入正常完成" ok
+    echo busy >> "$base/race.$*.$MOUNT"
+  elif expect "$what挂载了 $MOUNT，此后不再写它" cmp -s "$device" "$device.mounted"; same 36 37 38 39; then
+    expect "$what挂载了 $MOUNT，说明没有写入" bad
+    echo untouched >> "$base/race.$*.$MOUNT"
+  else
+    expect "$what挂载了 $MOUNT，那时已经全部写完" ok
+    expect "$what挂载了 $MOUNT，各个分区都完整" written $(for name in "$@"; do awk -v name="PARTNAME=$name" '$0 == name { print substr(FILENAME, length(FILENAME) - 8, 2) }' "$PAD_ROOT"/sys/sda3?/uevent; done)
+  fi
+}
+races() { # 先数一共连接几次
+  local device=$1 last n; shift
+  fresh; run "$@"; last=$(cat "$PAD_ROOT/count")
+  for ((n = 1; n <= last; n++)); do group race $n "$device" "$@"; done
+}
+
+faults() {
 # 传输和写入途中出错
 fresh; BAD_PUSH=chunk.bin run
 expect "系统分区传输出错" bad
@@ -186,7 +234,7 @@ expect "第一段传输出错时不写入" same 36 37 38 39
 fresh; BAD_PUSH=data.bin run ipados-data
 expect "数据卷传输出错" bad
 expect "数据卷传输出错时不清空" same 39
-fresh; DISCARD_FAILS=1 run ipados-data
+fresh; DISCARD_WRONG=fails run ipados-data
 expect "丢弃失败" bad
 expect "丢弃失败的数据分区不能使用" unfinished 39
 run --check
@@ -195,39 +243,75 @@ expect "说明没有写完时仍然可以检查" ok
 run ipados-data
 expect "再运行一次后写完" written 39
 expect "写完后不再提醒" bash -c '! grep -q 注意 "$1"' - "$work/out"
-fresh; DISCARD_IGNORED=1 run ipados-data
+fresh; DISCARD_WRONG=ignored run ipados-data
 expect "丢弃后读到的还是原来的内容" bad
 expect "丢弃后读到原来的内容时，数据分区不能使用" unfinished 39
-# 在丢弃之后、写入之前断开：平板上的脚本不再往下执行
-fresh; printf '#!/bin/bash\nfor a in "$@"; do [ "$a" != if=data.bin ] || kill -9 $PPID; done\nexec /usr/bin/dd "$@"\n' > "$PAD_ROOT/bin/dd"; chmod +x "$PAD_ROOT/bin/dd"; DISCARD_IGNORED=1 run ipados-data
+fresh; DISCARD_WRONG=dies run ipados-data
 expect "丢弃后断开" bad
 expect "丢弃后断开的数据分区不能使用" unfinished 39
-fresh; DISCARD_LEAVES=5000 run ipados-data
+fresh; DISCARD_WRONG=5000 run ipados-data
 expect "没有清空干净，位置不在写入的范围里" bad
 expect "没有清空干净的数据分区不能使用" unfinished 39
 expect "没有清空干净时说明没有写完" says "没有写完：ipados-data"
-fresh; printf '#!/bin/bash\nfor a in "$@"; do [ "$a" != seek=2047 ] || exit 1; done\nexec /usr/bin/dd "$@"\n' > "$PAD_ROOT/bin/dd"; chmod +x "$PAD_ROOT/bin/dd"; run ipados-data
+fresh; WRITE_FAILS=2047 run ipados-data
 expect "数据卷写到一半失败" bad
+expect "数据卷写到一半失败时说明原因" says "第 2047 块起没有写成"
 expect "写到一半的数据分区不能使用" unfinished 39
-fresh; printf '#!/bin/bash\nfor a in "$@"; do [ "$a" != seek=256 ] || exit 1; done\nexec /usr/bin/dd "$@"\n' > "$PAD_ROOT/bin/dd"; chmod +x "$PAD_ROOT/bin/dd"; run ipados-os
+fresh; WRITE_FAILS=256 run ipados-os
 expect "系统分区写到一半失败" bad
 expect "写到一半的系统分区不能使用" unfinished 36
-rm "$PAD_ROOT/bin/dd"; run ipados-os
+run ipados-os
 expect "重新运行后完成" ok
 expect "重新运行后内容完整" written 36
 # 写入时没有报错，但是有一块没有真正写进去
-fresh; printf '#!/bin/bash\n/usr/bin/dd "$@"; r=$?; for a in "$@"; do [ "$a" != seek=128 ] || printf z | /usr/bin/dd of="$PAD_ROOT/dev/block/sda36" bs=4096 seek=200 conv=notrunc status=none; done; exit $r\n' > "$PAD_ROOT/bin/dd"; chmod +x "$PAD_ROOT/bin/dd"; run ipados-os
-expect "读回不一致" bad
+for block in 0 200; do
+  fresh; WRITE_LOST=$block run ipados-os
+  expect "第 $block 块读回不一致" bad
+done
 expect "读回不一致的系统分区不能使用" unfinished 36
-# 真的 discard.c。普通文件不是块设备，应当拒绝，内容不变；参数不对时在打开设备之前就拒绝
-clang -nostdlib -static -ffreestanding -fuse-ld=lld -O2 -Wall -Wextra -Werror "$src/partition/discard.c" -o "$work/real-discard"
-yes old | head -c 40960 > "$work/plain" || true; cp "$work/plain" "$work/plain.keep"
-code() { status=0; "$work/real-discard" "$@" > "$work/out" 2>&1 || status=$?; [ $status = "$wanted" ] && cmp -s "$work/plain" "$work/plain.keep"; }
-wanted=25; expect "discard：不是块设备" code "$work/plain" 10 1
-wanted=2; expect "discard：没有这个文件" code "$work/none" 10 1
-wanted=22
-expect "discard：参数太少" code "$work/plain" 10
-expect "discard：全部保留" code "$work/plain" 10 10
-expect "discard：不是数字" code "$work/plain" 1x 1
-echo "write-system.sh：$total 项，$failed 项失败"
+fresh; BAD_PUSH=writer run
+expect "writer 传输出错" bad
+expect "writer 传输出错时不写入" same 36 37 38 39
+}
+
+programs() {
+# writer.c 本身。正式的版本不接受普通文件；测试版里每一种不对的命令都在写入之前拒绝
+clang -nostdlib -static -ffreestanding -fuse-ld=lld -O2 -Wall -Wextra -Werror "$src/partition/writer.c" -o "$work/writer"
+clang -nostdlib -static -ffreestanding -fuse-ld=lld -O2 -Wall -Wextra -Werror -DHOST_TEST "$src/partition/writer.c" -o "$work/test-writer"
+yes old | head -c 40960 > "$work/plain" || true; cp "$work/plain" "$work/plain.keep"; head -c 8192 /dev/zero > "$work/two"
+say() { # 程序，要输入的命令，然后是参数
+  local program=$1 input=$2; shift 2
+  status=0; printf "$input" | (cd "$work"; "$work/$program" "$@") > "$work/out" 2>&1 || status=$?
+}
+kept() { bad && cmp -s "$work/plain" "$work/plain.keep"; }
+say writer 'write 0 0 0 1 two\n' plain 10; expect "writer：不是块设备" kept
+expect "writer：没有说可以开始" bash -c '! grep -q ready "$1"' - "$work/out"
+for arguments in "" "plain" "plain 0" "plain 1x" "plain 11" "plain 10 none" "plain 10 none 1" "plain 10 plain 10"; do
+  say test-writer 'write 0 0 0 1 two\n' $arguments; expect "writer：参数是 $arguments" kept
+  expect "writer：参数是 $arguments，没有说可以开始" bash -c '! grep -q ready "$1"' - "$work/out"
+done
+for order in 'write 0 0 0 1\n' 'write 0 0 0 0 two\n' 'write 0 0 9 2 two\n' 'write 0 0 10 1 two\n' 'write 1 0 0 1 two\n' 'write 0 0 0 1 none\n' 'write 0 2 0 1 two\n' \
+             'write 0 x 0 1 two\n' 'write 0 0 18446744073709551615 2 two\n' 'discard 0 10\n' 'discard 0\n' 'flush\n' 'flush 1\n' 'erase 0 0\n' '\n' 'write 0 0 0 1 two'; do
+  say test-writer "$order" plain 10; expect "writer：命令是 $order" kept
+done
+say test-writer 'write 0 1 3 1 two\nflush 0\n' plain 10; expect "writer：正常写入" ok
+expect "writer：只改了一块" cmp -s "$work/plain" <(head -c 12288 "$work/plain.keep"; head -c 4096 /dev/zero; tail -c +16385 "$work/plain.keep")
+expect "writer：依次回答" cmp -s "$work/out" <(printf 'ready\ndone\n')
+}
+
+fresh; run --check   # 先编译好两个程序
+rm -f "$base/built/writer"; run --reset-data --check
+expect "只检查时成功" ok
+for name in choices targets sources faults programs; do group "$name"; done
+races sda36 ipados-os ipados-hashes
+races sda38 ipados-os ipados-hashes
+races sda39 ipados-data
+wait || true
+for name in "ipados-os ipados-hashes.sda36" "ipados-os ipados-hashes.sda38" ipados-data.sda39; do
+  expect "$name：有过占住之前就挂载的时候，也有过独占着不能挂载的时候" [ "$(sort -u "$base/race.$name" | paste -sd' ')" = "busy untouched" ]
+done
+expect "每一组都运行完" [ "$(wc -l < "$base/finished")" = $started ]
+[ ! -e "$base/failures" ] || cat "$base/failures"
+failed=$(grep -c failed "$base/results" || true)
+echo "write-system.sh：$(wc -l < "$base/results") 项，$failed 项失败"
 [ "$failed" = 0 ]
