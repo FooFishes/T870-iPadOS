@@ -30,23 +30,24 @@ __attribute__((weak)) BOOL Gts7lInstallIPA(NSString *ipaPath, void (^progress)(f
 // 导入到这里，后端从这里安装（也便于计算机侧放入的 .ipa 共用同一路径）
 static NSString *const Folder = @"/var/mobile/Media/Install";
 
-// 一次导入。progress 和 cancelled 在后台线程和主线程之间传递，所以是原子的
-@interface Job : NSObject
-@property(atomic) BOOL cancelled;
+// 一次导入。task 和 progress 在后台线程和主线程之间传递：task 只用 import_file.h 的函数改，progress 是原子的
+@interface Job : NSObject {
+@public
+    struct import_task task;
+}
 @property(atomic, copy) void (^progress)(float);
 @property(nonatomic) int percent;
 @end
 @implementation Job
 @end
 
-static bool Going(void *context, uint64_t done, uint64_t total) {
+static void Copied(void *context, uint64_t done, uint64_t total) {
     Job *job = (__bridge Job *)context;
     int percent = total ? (int)(done * 100 / total) : 100;
     if (percent != job.percent) {
         job.percent = percent;
         job.progress(percent / 100.0f);
     }
-    return !job.cancelled;
 }
 
 static NSString *ImportProblem(enum import_result result) {
@@ -113,14 +114,27 @@ static NSString *ImportProblem(enum import_result result) {
     [stack addArrangedSubview:self.cancel];
 }
 
+- (enum import_step)cancelJob {
+    Job *job = self.job;
+    return job ? import_cancel(&job->task) : IMPORT_STOPPED;
+}
+
 - (void)stop {
-    self.job.cancelled = YES;
     self.cancel.hidden = YES;
+    enum import_step step = [self cancelJob];
+    if (step == IMPORT_STOPPED) {
+        self.imported.text = @"导入：正在取消…";
+        return;
+    }
+    self.imported.text = @"导入：已经导入，来不及取消";
+    if (step == IMPORT_ONLY) {
+        self.installed.text = @"安装：已取消";
+    }
 }
 
 - (void)present:(NSURL *)url {
     [self loadViewIfNeeded];
-    self.job.cancelled = YES;       // 又点开一个文件：前一个还在复制的话就停下
+    [self cancelJob];       // 又点开一个文件：前一个还在复制就停下，已经导入就不再安装
     Job *job = [[Job alloc] init];
     self.job = job;
     __weak RootVC *weak = self;
@@ -156,17 +170,23 @@ static NSString *ImportProblem(enum import_result result) {
         [[NSFileManager defaultManager] createDirectoryAtPath:Folder withIntermediateDirectories:YES attributes:nil error:nil];
         // 复制成功并核对过才换掉同名的旧文件；取消、空间不足等情况下旧文件不变
         enum import_result result = import_file(url.fileSystemRepresentation, Folder.fileSystemRepresentation, name.fileSystemRepresentation,
-                                                Going, (__bridge void *)job);
+                                                &job->task, Copied, (__bridge void *)job);
         if (scoped) {
             [url stopAccessingSecurityScopedResource];
         }
         NSString *problem = ImportProblem(result);
+        BOOL install = import_begin_install(&job->task);    // 导入之后才取消的，到这里停下
         show(^(RootVC *c) {
             c.cancel.hidden = YES;
-            c.imported.text = problem ? [NSString stringWithFormat:@"导入：没有完成，%@。原来的同名文件不变", problem] : @"导入：已完成并核对";
-            c.installed.text = problem ? @"安装：没有进行" : @"安装：正在检查…";
+            if (problem) {
+                c.imported.text = [NSString stringWithFormat:@"导入：没有完成，%@。原来的同名文件不变", problem];
+                c.installed.text = @"安装：没有进行";
+            } else {
+                c.imported.text = install ? @"导入：已经导入并核对" : @"导入：已经导入并核对，来不及取消";
+                c.installed.text = install ? @"安装：正在检查…" : @"安装：已取消";
+            }
         });
-        if (problem) {
+        if (!install) {
             job.progress = nil;     // 它和 job 互相引用，用完要断开
             return;
         }
