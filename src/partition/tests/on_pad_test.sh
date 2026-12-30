@@ -81,8 +81,12 @@ try() { # $1 步骤 $2 应当成功（0）还是停下（1）$3 说明。磁盘�
 stops() { try table 1 "$1"; }
 says() { local r=0; grep -q "$1" "${2:-out.txt}" || r=1; report "说明里有：$1" $r; }
 
+# 挂载表里认不出的行：不知道是什么，就不能当成没有挂载。后面是少见但有效的
+unknown=("garbage" "30 1 / /data rw - f2fs x rw" "30 1 8:3 / /data rw,nosuid" "30 1 8:x / /data rw - f2fs x rw" "30 1  8:3 / /data rw - f2fs x rw" "30 1 8:3 / data rw - f2fs x rw")
+unusual=("31 20 0:4 net:[4026532008] /run/netns/a rw shared:3 master:1 - nsfs nsfs rw" "32 20 0:30 / /mnt/with\\040space ro - tmpfs  rw,size=4k" "33 20 8:4 /sub /mnt/b ro,noatime - ext4 /dev/root rw")
 
 test_table() { # 缩小以后写分区表
+  local line
   prepare; passes "两份超级块一致时写入两份分区表"
   prepare; BAD_SUPER=0 stops "第一份超级块读失败"
   prepare; BAD_SUPER=1 stops "第二份超级块读失败"
@@ -95,6 +99,9 @@ test_table() { # 缩小以后写分区表
   prepare; mount_at /dev/root /data 8:3 ro; stops "以认不出的名字挂载着"
   prepare; rm proc/mounts proc/mountinfo; stops "读不出挂载表"
   prepare; : > proc/mounts; : > proc/mountinfo; stops "挂载表是空的"
+  for line in "${unknown[@]}"; do prepare; echo "$line" >> proc/mountinfo; stops "挂载表里有认不出的一行：$line"; done
+  prepare; printf '%s\n' "${unusual[@]}" >> proc/mountinfo; passes "少见但有效的挂载表"
+  prepare; echo garbage > devices/sda/sda3/dev; stops "设备号认不出"
   prepare; rmdir devices/sda/sda3/holders; stops "读不出映射设备"
   prepare; mkdir devices/sda/sda3/holders/dm-0; stops "上面还有映射设备"
   prepare; echo 4104 > devices/sda/sda3/start; stops "分区的起点不同"
@@ -161,6 +168,7 @@ test_shrink() { # 缩小之前，userdata 自己以可写的 F2FS 挂载在那�
     mounted 4179 "$pad/dev/sda3" 8:3 ro; try $step 1 "$step：只读挂载"
     mounted 4179 "$pad/dev/sda3" 8:3; mount_at tmpfs "$pad/data" 0:18 rw; try $step 1 "$step：上面又挂载了别的"
     mounted 4179 "$pad/dev/sda3" 8:3; rm proc/mounts proc/mountinfo; try $step 1 "$step：读不出挂载表"
+    mounted 4179 "$pad/dev/sda3" 8:3; echo garbage >> proc/mountinfo; try $step 1 "$step：挂载表里有认不出的一行"
     mounted 4179 "$pad/dev/sda3" 8:3; BAD_SUPER=1 try $step 1 "$step：一份超级块读失败"
     mounted 4179 "$pad/dev/sda3" 8:3; put backup plan/backup.after 5; try $step 1 "$step：备份已经换成新的"
   done

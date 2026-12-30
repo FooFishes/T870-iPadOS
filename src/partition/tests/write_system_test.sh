@@ -145,6 +145,11 @@ fresh; mount_at /dev/block/by-name/ipados-data 259:39; refused "以 by-name 链�
 fresh; mount_at /dev/root 259:37; refused "以认不出的名字挂载着"
 fresh; rm "$PAD_ROOT/mounts" "$PAD_ROOT/mountinfo"; refused "读不出挂载表" --reset-data
 fresh; : > "$PAD_ROOT/mounts"; : > "$PAD_ROOT/mountinfo"; refused "挂载表是空的"
+for line in "garbage" "30 1 / /mnt rw - f2fs x rw" "30 1 259:36 / /mnt rw,nosuid" "30 1  259:36 / /mnt rw - f2fs x rw"; do
+  fresh; echo "$line" >> "$PAD_ROOT/mountinfo"; refused "挂载表里有认不出的一行：$line"
+done
+fresh; printf '%s\n' "31 20 0:4 net:[4026532008] /run/netns/a rw shared:3 master:1 - nsfs nsfs rw" "32 20 0:30 / /mnt/a ro - tmpfs  rw,size=4k" >> "$PAD_ROOT/mountinfo"; run --check
+expect "少见但有效的挂载表" ok
 fresh; mkdir "$PAD_ROOT/sys/sda36/holders/dm-0"; refused "有映射设备占着"
 fresh; rmdir "$PAD_ROOT/sys/sda36/holders"; refused "读不出映射设备"
 fresh; echo 259:35 > "$PAD_ROOT/sda39.number"; refused "设备文件指向别的设备" --reset-data

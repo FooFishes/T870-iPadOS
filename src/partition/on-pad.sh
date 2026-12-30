@@ -64,10 +64,15 @@ plan_fits() { # $1 before 或 after：缩小之前还是之后
 
 kernel=$(readlink -f "$user")
 kernel=/sys/class/block/${kernel##*/}
-number=$(cat "$kernel/dev") && [ -n "$number" ] || stop "读不出 $user 的设备号"
+number=$(cat "$kernel/dev") && echo "$number" | grep -qE '^[0-9]+:[0-9]+$' || stop "读不出 $user 的设备号"
 # 内核的挂载表，每行：编号 上级 设备号 根 目录 选项 … - 类型 来源 文件系统的选项。
-# 比较设备号，来源写成哪个链接都一样。读不出来时返回 1，不能当成没有挂载
-mounts() { list=$(cat /proc/self/mountinfo) && [ -n "$list" ] && printf '%s\n' "$list"; }
+# 比较设备号，来源写成哪个链接都一样。读不出来，或者有一行不是这个格式，都返回 1，不能当成没有挂载
+line='^[0-9]+ [0-9]+ [0-9]+:[0-9]+ [^ ]+ /[^ ]* [^ ]+( [^ ]+)* - [^ ]+ [^ ]* [^ ]+$'
+mounts() {
+  list=$(cat /proc/self/mountinfo) && [ -n "$list" ] || return 1
+  [ "$(printf '%s\n' "$list" | grep -cE "$line")" -eq "$(printf '%s\n' "$list" | wc -l)" ] || return 1
+  printf '%s\n' "$list"
+}
 places() { # userdata 挂载在哪些目录
   list=$(mounts) || return 1
   printf '%s\n' "$list" | while read -r _ _ dev _ at _; do [ "$dev" != "$number" ] || echo "$at"; done
@@ -82,7 +87,7 @@ mounted() { # userdata 以可写的 F2FS 挂载在 $data 上，而且那里没�
   case $list in "$number rw f2fs rw" | "$number rw f2fs rw,"*) [ "$(printf '%s\n' "$list" | wc -l)" -eq 1 ] ;; *) return 1 ;; esac
 }
 unused() { # 没有挂载，也没有映射设备占着
-  at=$(places) || stop "读不出挂载信息"
+  at=$(places) || stop "挂载表读不出来，或者有认不出的内容"
   held=$(ls "$kernel/holders") || stop "读不出谁在使用 userdata"
   [ -z "$at$held" ] || stop "userdata 还在使用：$at $held"
 }
@@ -128,7 +133,7 @@ case $step in
     ./shrink "$data" "$REQUEST" || stop "内核拒绝缩小（errno $?），分区表没有改动"
     size_is "$EXPECTED" "分区表没有改动"
     # 先卸载绑定在上面的目录，例如 /sdcard
-    at=$(places) || stop "读不出挂载信息，分区表没有改动"
+    at=$(places) || stop "挂载表读不出来，或者有认不出的内容，分区表没有改动"
     for m in $(printf '%s\n' "$at" | sort -r); do
       umount "$m" || stop "不能卸载 $m，分区表没有改动"
     done

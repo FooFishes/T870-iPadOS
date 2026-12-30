@@ -39,7 +39,8 @@ echo "检查系统盘 $SYSTEM"
 linux python3 src/partition/image.py check "$SYSTEM" "${names[@]}" > "$PACK/system.txt" || { echo "系统盘不能用，没有写入"; exit 1; }
 
 # 平板上名为 $1 的分区，块数要 $2（-ge 或 -eq）$3。输出设备路径，不能写时输出原因。
-# 名称、设备文件和内核里的分区要是同一个，而且没有人在用。挂载按设备号查，来源写成哪个链接都一样；有一样读不出来就不写
+# 名称、设备文件和内核里的分区要是同一个，而且没有人在用。挂载按设备号查，来源写成哪个链接都一样；有一样读不出来，或者
+# 挂载表里有一行认不出，就不写
 target() {
   pad shell <<T | tr -d '\r' | tail -1
 no() { echo "\$*"; exit; }
@@ -50,6 +51,8 @@ grep -q "^PARTNAME=$1\$" \$at/uevent || no "\$node 的名称不同"
 number=\$(cat \$at/dev) && [ -n "\$number" ] || no "读不出 \$node 的设备号"
 [ "\$(printf '%d:%d' \$(stat -c '0x%t 0x%T' \$node))" = "\$number" ] || no "\$node 不是设备 \$number"
 mounts=\$(cat /proc/self/mountinfo) && [ -n "\$mounts" ] || no 读不出挂载表
+line='^[0-9]+ [0-9]+ [0-9]+:[0-9]+ [^ ]+ /[^ ]* [^ ]+( [^ ]+)* - [^ ]+ [^ ]* [^ ]+\$'
+[ "\$(printf '%s\n' "\$mounts" | grep -cE "\$line")" -eq "\$(printf '%s\n' "\$mounts" | wc -l)" ] || no 挂载表里有认不出的内容
 [ "\$(printf '%s\n' "\$mounts" | grep -c "^[0-9]* [0-9]* \$number ")" = 0 ] || no "\$node 还挂载着"
 held=\$(ls \$at/holders) || no "读不出谁在使用 \$node"
 [ -z "\$held" ] || no "\$held 正在使用 \$node"
