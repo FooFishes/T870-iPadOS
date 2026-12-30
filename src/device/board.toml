@@ -37,6 +37,7 @@ archives = [
   "build-gts7l-gpu.py",
   "build-gts7l-wifi.py",
   "build-gts7l-bluetooth.py",
+  "build-gts7l-dsp.py",
   "build-gts7l-display.py",
 ]
 
