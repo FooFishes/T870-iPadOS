@@ -16,6 +16,7 @@ camera_frame latest;                 // sequence 为 0 表示还没有
 uint32_t taken, dropped;             // 插件已经取走的编号；没有被取走就被新画面替换的数量
 int held = -1;                       // 插件正在读的缓冲区
 bool streaming;
+volatile bool wasLive;               // 用过真正的镜头，见 gts7l_camera_was_live
 OSObject *owner;                     // 正在使用相机的客户端
 uint32_t lines;                      // 插件写进日志的行数，防止它把日志写满
 constexpr uint32_t lineLimit = 2000;
@@ -36,6 +37,7 @@ IOReturn start(OSObject *client, uint32_t stream) {
   }
   IOLockUnlock(frameLock);
   if (result) return result;
+  if (source == &sensorCamera) wasLive = true;
   result = source->start(stream, buffers);
   LOG("camera %u started: %x", stream, result);
   if (result) { IOLockLock(frameLock); streaming = false; owner = nullptr; IOLockUnlock(frameLock); }
@@ -224,3 +226,6 @@ bool camera_publish(const CameraSource *wanted) {
         info.stream[i].height, info.stream[i].row_bytes, info.stream[i].bayer);
   return true;
 }
+
+// 自动截图（Gts7lDisplay/Screenshot.cpp）用它决定能不能存
+extern "C" bool gts7l_camera_was_live(void) { return wasLive; }

@@ -15,6 +15,7 @@
 extern "C" {
 void gts7l_screenshot(uint32_t number);
 uint64_t gts7l_scanout_offset(void);   // Scanout.cpp：正在显示的那一块画面离第一块多远
+bool gts7l_camera_was_live(void);      // Gts7lCamera：这次开机用过真正的镜头
 }
 
 namespace {
@@ -70,8 +71,12 @@ void capture(void *parameter, wait_result_t) {
       shrink(reinterpret_cast<uint32_t *>(rows), reinterpret_cast<uint32_t *>(rows + row), line, width);
       memcpy(out + sizeof(header) + static_cast<uint64_t>(y) * width * 4, line, width * 4);
     }
-    const int error = store(number, out, bytes);
-    LOG("%u: %u bytes, error %d", number, bytes, error);
+    // 截图会被取回电脑，不能带上镜头拍到的人和房间。关掉相机之后屏幕上仍可能留着画面，所以用过一次就不再存
+    if (gts7l_camera_was_live()) LOG("%u: not stored, the real camera was used", number);
+    else {
+      const int error = store(number, out, bytes);
+      LOG("%u: %u bytes, error %d", number, bytes, error);
+    }
   } else LOG("%u: no memory", number);
   OSSafeReleaseNULL(map);
   if (out) IOFreeData(out, bytes);
