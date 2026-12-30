@@ -66,6 +66,20 @@ void claim_lost(struct stream_claim *claims, unsigned count, uint16_t half, uint
 
 // ---- 检查收到的数据 ----
 // 开始前缓冲区填满 fill。每行可能连续存放，也可能补齐到 16 字节，看超出连续长度的部分有没有被写过。返回每行的字节数
+// 登记表里的一项还是不是我们写的。match：匹配哪些编号；target：用哪张映射表。都是寄存器里的原样
+enum entry_state { ENTRY_OURS, ENTRY_AWAY, ENTRY_GONE };         // 还是；编号还是我们的，却指向别处；编号已经不是我们的
+enum entry_state entry_look(uint32_t match, uint32_t target, uint32_t our_match, uint32_t our_target);
+// 每次打开相机时，按刚读到的内容决定怎么做
+struct mapping {
+  bool table;                                                    // 映射表启用过，而且还是我们写的那张
+  bool complete;                                                 // 上次已经全部登记好，现在一项也没有少
+  unsigned placed, away;                                         // 还在的登记有几项，其中几项指向别处
+  unsigned failures;                                             // 启用映射表失败过几次
+};
+enum { MAPPING_FAILURES = 3 };                                   // 失败的一次可能占掉一张表，不能一直试。成功的不算，丢了可以一直重来
+enum mapping_step { MAPPING_READY, MAPPING_PLACE, MAPPING_PROGRAM, MAPPING_REFUSE };      // 什么也不用做；补登记；先启用一张表，再登记；不能开始
+enum mapping_step mapping_decide(const struct mapping *m);
+
 uint32_t received_row(const uint8_t *data, uint32_t width, uint32_t height, uint8_t fill);
 // mean：2×2 里四个位置各自的平均值，10 位。detail：同色的左右两个像素平均差多少，单位是十分之一，画面越清晰、噪点越多就越大
 struct raw_summary { uint16_t mean[4], low, high, detail; };

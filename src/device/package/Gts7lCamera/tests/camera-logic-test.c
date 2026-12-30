@@ -227,8 +227,25 @@ int main(void) {
   CHECK(bus_vote_add(0x243092b1, 1u << 30 | 1u << 29 | 10 << 14 | 20) == (1u << 30 | 1u << 29 | 4300u << 14 | 4805));
   CHECK(bus_vote_add(0, 1u << 30 | 1u << 29 | 10 << 14 | 20) == (1u << 30 | 1u << 29 | 10u << 14 | 20));
   CHECK(bus_vote_add(1u << 29 | 0x3fffu << 14 | 0x3fff, 1u << 14 | 1) == 0x6fffffff);
+// 登记表里的一项，和每次打开时的取舍
+static void check_mapping(void) {
+  const uint32_t match = 1u << 31 | 0x400u << 16 | 0x800, target = 5;
+  CHECK(entry_look(match, target, match, target) == ENTRY_OURS && entry_look(match, target | 0x3f00ff00, match, target) == ENTRY_OURS);
+  CHECK(entry_look(match, 6, match, target) == ENTRY_AWAY && entry_look(match, target | 1u << 16, match, target) == ENTRY_AWAY && entry_look(match, target | 2u << 16, match, target) == ENTRY_AWAY);
+  CHECK(entry_look(0, target, match, target) == ENTRY_GONE && entry_look(match & ~(1u << 31), 6, match, target) == ENTRY_GONE && entry_look(match + 1, target, match, target) == ENTRY_GONE);
+  for (unsigned table = 0; table < 2; table++) for (unsigned complete = 0; complete < 2; complete++) for (unsigned placed = 0; placed < 5; placed++)
+    for (unsigned away = 0; away <= placed; away++) for (unsigned failures = 0; failures < 5; failures++) {
+      const struct mapping m = {table, complete, placed, away, failures};
+      const enum mapping_step step = mapping_decide(&m);
+      CHECK((step == MAPPING_READY) == (table && complete && !away));        // 只有全部核对无误才直接用
+      CHECK(step != MAPPING_PLACE || (table && !away));
+      CHECK((step == MAPPING_PROGRAM) == (!table && !placed && failures < 3));        // 失败过几次不影响已经启用的表
+    }
+}
+
   CHECK(csid_receiver(4, 3) == 0x332103 && csid_receiver(2, 2) == 0x232101);
   CHECK(csid_stream(CSI_RAW10) == 0x002bf007);
+  check_mapping();
   struct frame_queue q = {0, 1};
   CHECK(frame_done(&q) == 0 && q.writing == 1 && q.next == -1);
   q.next = 3;

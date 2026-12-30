@@ -227,6 +227,93 @@ static void remapping(Client &a) {
   CHECK(hardware.programmed == 2 && hardware.placed == 9 && hardware.bank);
 }
 
+// 登记是不是正好齐全：四个编号各有一项匹配，都指向我们的表
+static bool registered() {
+  std::map<uint32_t, int> matches, targets;
+  for (unsigned i = 0; i < 16; i++) if (hardware.match[i]) { matches[hardware.match[i]]++; targets[hardware.target[i]]++; }
+  return matches.size() == 4 && targets.size() == 1 && targets.begin()->second == 4;
+}
+// 连续打开八次，每次之前都先出一种问题
+static void reopening(Client &a) {
+  unsigned mine[4], n = 0;
+  for (unsigned i = 0; i < 16; i++) if (hardware.match[i] && n < 4) mine[n++] = i;
+  CHECK(n == 4 && registered());
+  // 只丢登记，任意几项：每次都补上
+  for (unsigned lost = 0; lost < 16; lost++)
+    for (int i = 0; i < 8; i++) {
+      const int before = hardware.placed;
+      n = 0;
+      for (unsigned e = 0; e < 16; e++) if (hardware.match[e]) { if (lost & 1u << n) hardware.match[e] = 0; n++; }
+      a.call(CAMERA_STOP, {a.start()});
+      CHECK(registered() && hardware.placed == before + __builtin_popcount(lost));
+    }
+  // 映射表和登记每次都全部丢失：成功的不占次数
+  const int programmed = hardware.programmed;
+  for (int i = 0; i < 8; i++) {
+    hardware.bank = false;
+    memset(hardware.match, 0, sizeof hardware.match);
+    a.call(CAMERA_STOP, {a.start()});
+    CHECK(registered() && hardware.bank);
+  }
+  CHECK(hardware.programmed == programmed + 8);
+  // 映射表一时对不上，登记还在：不能开始，恢复之后接着用
+  const int placed = hardware.placed;
+  for (int i = 0; i < 8; i++) {
+    hardware.bank = false;
+    a.start(0, kIOReturnIOError);
+    hardware.bank = true;
+    a.call(CAMERA_STOP, {a.start()});
+  }
+  CHECK(hardware.programmed == programmed + 8 && hardware.placed == placed);
+  // 有一项一时指向别处：不能开始，不能覆盖；恢复之后又能用，不会当成别人的
+  n = 0;
+  for (unsigned i = 0; i < 16; i++) if (hardware.match[i] && n < 4) mine[n++] = i;
+  for (unsigned which = 0; which < 4; which++)
+    for (int i = 0; i < 8; i++) {
+      const uint32_t before = hardware.target[mine[which]];
+      hardware.target[mine[which]] = before + 1;
+      clear();
+      a.start(0, kIOReturnIOError);
+      a.start(0, kIOReturnIOError);
+      CHECK(hardware.target[mine[which]] == before + 1 && !hardware.writing && !hardware.count("writer on"));
+      hardware.target[mine[which]] = before;
+      a.call(CAMERA_STOP, {a.start()});
+      CHECK(registered() && hardware.placed == placed);
+    }
+  // 一项指向别处时，另一项丢了：都要等前一项恢复。丢的那项自己又回来时接着用，不再加一项
+  for (int i = 0; i < 8; i++) {
+    const uint32_t target = hardware.target[mine[0]], match = hardware.match[mine[1]];
+    hardware.target[mine[0]] = target + 1;
+    hardware.match[mine[1]] = 0;
+    a.start(0, kIOReturnIOError);
+    CHECK(!hardware.match[mine[1]]);
+    hardware.target[mine[0]] = target;
+    hardware.match[mine[1]] = match;
+    a.call(CAMERA_STOP, {a.start()});
+    CHECK(registered() && hardware.placed == placed);
+  }
+}
+
+// 启用映射表失败可能占掉一张，所以三次之后不再试。放在最后：这之后相机打不开了
+static void exhausting(Client &a) {
+  const int programmed = hardware.programmed;
+  hardware.program_fails = true;
+  for (int i = 0; i < 5; i++) {
+    if (i == 2) {                                          // 中间成功过一次也不重新计数
+      hardware.program_fails = false;
+      a.call(CAMERA_STOP, {a.start()});
+      hardware.program_fails = true;
+    }
+    hardware.bank = false;
+    memset(hardware.match, 0, sizeof hardware.match);
+    a.start(0, kIOReturnIOError);
+  }
+  CHECK(hardware.programmed == programmed + 4);
+  hardware.program_fails = false;
+  a.start(0, kIOReturnIOError);
+  CHECK(hardware.programmed == programmed + 4 && !hardware.writing);
+}
+
 static void rates(Client &a) {
   const uint64_t n = a.start();
   const struct { uint32_t rate, lines, expected; } cases[] = {{24000, 200, 1250}, {25000, 200, 1200}, {29970, 200, 1001}, {15000, 200, 2000}, {30000, 200, 1000}, {30000, 1500, 1506}};
@@ -238,6 +325,7 @@ static void rates(Client &a) {
   }
   CHECK(a.call(CAMERA_EXPOSURE, {n, 200, 64, 14999}) == kIOReturnBadArgument && a.call(CAMERA_EXPOSURE, {n, 200, 64, 30001}) == kIOReturnBadArgument);
   a.call(CAMERA_STOP, {n});
+  a.call(CAMERA_DONE, {n});
 }
 
 // 文件检查的结果可能在公布之前就有了，公布时不能丢
@@ -258,7 +346,9 @@ int main() {
   lending(a, b);
   failing(a);
   remapping(a);
+  reopening(a);
   rates(a);
+  exhausting(a);
   puts(failures ? "FAILED" : "all checks passed");
   return failures != 0;
 }

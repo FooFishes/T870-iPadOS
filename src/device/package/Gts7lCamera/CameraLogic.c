@@ -147,6 +147,18 @@ uint32_t received_row(const uint8_t *data, uint32_t width, uint32_t height, uint
   return plain;
 }
 
+enum entry_state entry_look(uint32_t match, uint32_t target, uint32_t our_match, uint32_t our_target) {
+  enum { kindAndBank = 3u << 16 | 0xff };                                                  // 其余的位由平板的固件决定
+  return match != our_match ? ENTRY_GONE : (target & kindAndBank) != (our_target & kindAndBank) ? ENTRY_AWAY : ENTRY_OURS;
+}
+
+enum mapping_step mapping_decide(const struct mapping *m) {
+  if (m->away) return MAPPING_REFUSE;                                                      // 不知道是谁改的，不能覆盖，等它恢复
+  if (m->table) return m->complete ? MAPPING_READY : MAPPING_PLACE;
+  if (m->placed) return MAPPING_REFUSE;                                                    // 登记还指着那张表，另选一张会使它们用错
+  return m->failures < MAPPING_FAILURES ? MAPPING_PROGRAM : MAPPING_REFUSE;
+}
+
 struct raw_summary raw_look(const uint8_t *data, uint32_t width, uint32_t height, uint32_t row) {
   struct raw_summary s = {{0}, 1023, 0, 0};
   uint64_t sum[4] = {0}, differences = 0;
