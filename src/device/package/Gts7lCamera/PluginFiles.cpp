@@ -1,0 +1,96 @@
+// 把相机插件和格式表放进数据分区，再由内核叠加到系统目录上（patches/xnu/camera-plugin.patch）。
+//
+// 这两个文件随启动镜像一起更新，所以每次开机都与分区里的比较，不同才写。内核按摘要认可插件，被改动过的文件不会被加载
+#include "CameraService.h"
+#include <pexpert/pexpert.h>
+extern "C" {
+#include <sys/fcntl.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+extern const uint8_t gts7l_camera_plugin_start[], gts7l_camera_plugin_end[], gts7l_camera_profile_start[], gts7l_camera_profile_end[];
+const char *gts7l_camera_folder(unsigned number, const char **point);
+void gts7l_camera_write(void);
+}
+
+namespace {
+struct File { const char *path; const uint8_t *start, *end; };
+const File files[] = {
+  {"/private/var/ngpu/camera/plugin/H13ISP.mediacapture", gts7l_camera_plugin_start, gts7l_camera_plugin_end},
+  {"/private/var/ngpu/camera/profile/AVCaptureSession.plist", gts7l_camera_profile_start, gts7l_camera_profile_end},
+};
+// CMCapture 把相机列表存在这里，只要系统版本不变就一直用旧的，里面没有我们的相机。换成空表，它会重新生成
+const char cache[] = "/private/var/mobile/Library/Preferences/com.apple.cameracapture.volatile.plist";
+const char empty[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict/></plist>\n";
+
+bool enabled() {
+  unsigned level = 0;
+  return PE_parse_boot_argn("gts7l-camera", &level, sizeof(level)) && level;
+}
+
+bool same(vnode_t node, const File &f, vfs_context_t context) {
+  vnode_attr attributes;
+  VATTR_INIT(&attributes);
+  VATTR_WANTED(&attributes, va_data_size);
+  const uint64_t size = static_cast<uint64_t>(f.end - f.start);
+  if (vnode_getattr(node, &attributes, context) || !VATTR_IS_SUPPORTED(&attributes, va_data_size) || attributes.va_data_size != size) return false;
+  constexpr int piece = 65536;
+  auto *data = static_cast<uint8_t *>(IOMallocData(piece));
+  bool equal = data;
+  for (uint64_t at = 0; equal && at < size; at += piece) {
+    const int count = static_cast<int>(min(size - at, static_cast<uint64_t>(piece)));
+    int left = 0;
+    equal = !vn_rdwr(UIO_READ, node, reinterpret_cast<caddr_t>(data), count, static_cast<off_t>(at), UIO_SYSSPACE, 0, vfs_context_ucred(context), &left,
+                     vfs_context_proc(context)) && !left && !memcmp(data, f.start + at, static_cast<size_t>(count));
+  }
+  if (data) IOFreeData(data, piece);
+  return equal;
+}
+
+int write(const File &f, mode_t mode, uid_t user, vfs_context_t context) {
+  vnode_t node = nullptr;
+  if (!vnode_open(f.path, FREAD, 0, 0, &node, context)) {
+    const bool equal = same(node, f, context);
+    vnode_close(node, FREAD, context);
+    if (equal) return 0;
+  }
+  int error = vnode_open(f.path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, mode, 0, &node, context);
+  if (error) return error;
+  const int size = static_cast<int>(f.end - f.start);
+  int left = 0;
+  error = vn_rdwr(UIO_WRITE, node, reinterpret_cast<caddr_t>(const_cast<uint8_t *>(f.start)), size, 0, UIO_SYSSPACE, IO_SYNC, vfs_context_ucred(context), &left,
+                  vfs_context_proc(context));
+  if (!error && user) {
+    vnode_attr attributes;
+    VATTR_INIT(&attributes);
+    VATTR_SET(&attributes, va_uid, user);
+    VATTR_SET(&attributes, va_gid, user);
+    error = vnode_setattr(node, &attributes, context);
+  }
+  const int closed = vnode_close(node, FWRITE, context);
+  return error ? error : left ? EIO : closed ? closed : -1;       // -1：写过
+}
+}  // namespace
+
+// 需要的文件夹。point 不为空时，内容写好之后叠加到系统的这个目录上
+extern "C" const char *gts7l_camera_folder(unsigned number, const char **point) {
+  static const char *const folders[][2] = {
+    {"/private/var/ngpu", nullptr},
+    {"/private/var/ngpu/camera", nullptr},
+    {"/private/var/ngpu/camera/plugin", "/System/Library/MediaCapture"},
+    {"/private/var/ngpu/camera/profile", "/System/Library/PrivateFrameworks/CMCapture.framework/J120"},
+  };
+  if (number >= sizeof(folders) / sizeof(*folders) || !enabled()) return nullptr;
+  *point = folders[number][1];
+  return folders[number][0];
+}
+
+extern "C" void gts7l_camera_write(void) {
+  vfs_context_t context = vfs_context_kernel();
+  for (const File &f : files) {
+    const int error = f.start == f.end ? ENOENT : write(f, 0755, 0, context);
+    LOG("%s: %s (%d)", f.path, error < 0 ? "written" : error ? "failed" : "unchanged", error);
+  }
+  const auto *text = reinterpret_cast<const uint8_t *>(empty);
+  const int error = write({cache, text, text + sizeof(empty) - 1}, 0600, 501, context);
+  LOG("camera list %s (%d)", error > 0 ? "not reset" : "reset", error);
+}

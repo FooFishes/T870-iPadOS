@@ -1,0 +1,47 @@
+// 内核和相机插件（plugin/）之间的约定。两边一起编译，改动时把 CAMERA_ABI 加一
+//
+// 内核只交出传感器的原始数据：RAW10，每 5 个字节装 4 个像素（前 4 个字节是高 8 位，第 5 个字节是各自的低 2 位）。
+// 变成彩色画面、自动曝光和白平衡都在插件里做：那里可以用浮点和向量指令，出错也不会使系统停止
+#pragma once
+#include <stdint.h>
+
+enum { CAMERA_ABI = 1, CAMERA_BUFFERS = 4, CAMERA_STREAMS = 3, CAMERA_LOG_BYTES = 480 };
+
+// IOConnectCallMethod 的编号
+enum camera_call {
+  CAMERA_LOG,        // 入：一行文字。写进内核日志，因为 mediaserverd 自己的日志在没有调试线时看不到
+  CAMERA_INFO,       // 出：struct camera_info
+  CAMERA_START,      // 入：第几个镜头
+  CAMERA_STOP,
+  CAMERA_WAIT,       // 出：struct camera_frame。等下一帧，最多 1 秒。返回的缓冲区在下一次调用之前不会被改写
+  CAMERA_EXPOSURE,   // 入：曝光行数、模拟增益（以 32 为 1 倍）
+};
+
+enum camera_position { CAMERA_BACK = 1, CAMERA_FRONT = 2 };
+
+// 左上角两个像素的颜色。数值的第 0 位表示列的奇偶要对调，第 1 位表示行的奇偶要对调（相对 RGGB）
+enum camera_bayer { CAMERA_RGGB, CAMERA_GRBG, CAMERA_GBRG, CAMERA_BGGR };
+
+struct camera_stream {
+  uint32_t position, sensor;          // sensor：芯片型号，合成画面是 0
+  uint32_t width, height;             // 交出的画面
+  uint32_t row_bytes, buffer_bytes;
+  uint32_t bayer, black_level;        // black_level 按 10 位计
+  uint32_t line_ns;                   // 读出一行的时间
+  uint32_t frame_lines;               // 一帧的总行数，包括消隐
+  uint32_t exposure_min, exposure_max, gain_max;   // 行数；增益以 32 为 1 倍
+  uint32_t focal_um, pixel_nm, f_number_x100;      // 焦距、像素边长、光圈，写进照片信息
+};
+
+struct camera_info {
+  uint32_t abi, streams;
+  struct camera_stream stream[CAMERA_STREAMS];
+};
+
+struct camera_frame {
+  uint64_t host_time;                 // mach_absolute_time，读出开始的时刻
+  uint32_t sequence, buffer;          // buffer：第几个缓冲区
+  uint32_t exposure, gain;            // 这一帧实际使用的值
+  uint32_t dropped;                   // 到现在为止丢了多少帧
+  uint32_t reserved;
+};

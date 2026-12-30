@@ -41,6 +41,7 @@ archives = [
   "build-gts7l-pen.py",
   "build-gts7l-motion.py",
   "build-gts7l-audio.py",
+  "build-gts7l-camera.py",
   "build-gts7l-display.py",
 ]
 

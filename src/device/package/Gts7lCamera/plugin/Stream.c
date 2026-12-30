@@ -1,0 +1,398 @@
+#include "Stream.h"
+#include "Develop.h"
+#include "Exposure.h"
+#include "Link.h"
+#include "Values.h"
+
+// 系统从一个镜头可以要几路画面。照片从视频画面里取（profile.py 的 CaptureStillsFromVideoStream），不单独拍
+#define OUTPUTS 3
+static CFStringRef output_name(int i) { return i == 0 ? CFSTR("PrimaryScaler") : i == 1 ? CFSTR("SecondaryScaler") : CFSTR("StillImage"); }
+
+typedef void (^PixelBufferHandler)(CVPixelBufferRef, CMTime);
+
+struct output {
+  CVPixelBufferPoolRef pool;
+  uint32_t width, height, format;
+  struct region crop;                 // 在 NATIVE_WIDTH × NATIVE_HEIGHT 里的范围
+  CFTypeRef handlers;                 // {PixelBufferHandler: 块}
+  bool enabled;
+  uint32_t sent, failed;
+};
+
+struct stream {
+  pthread_mutex_t lock;
+  struct values values;
+  uint32_t index;
+  struct output outputs[OUTPUTS];
+  pthread_t thread;
+  bool running, started;
+};
+
+static const uint32_t formats[] = {'420f', '420v', 'BGRA'};
+#define ATTACHMENT CFSTR("T870CameraMetadata")
+
+static struct stream *storage(CMBaseObjectRef object) { return CMBaseObjectGetDerivedStorage(object); }
+
+static CFStringRef port_type(uint32_t position, uint32_t index) {
+  return position == CAMERA_FRONT ? CFSTR("PortTypeFront") : index ? CFSTR("PortTypeBackSuperWide") : CFSTR("PortTypeBack");
+}
+
+// ---- 声明 ----
+
+static CFDictionaryRef rectangle(double x, double y, double w, double h) { return CGRectCreateDictionaryRepresentation((CGRect){x, y, w, h}); }
+
+static CFDictionaryRef supported_output(void) {
+  CFMutableDictionaryRef d = dictionary();
+  CFMutableArrayRef list = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+  for (size_t i = 0; i < sizeof(formats) / sizeof(*formats); i++) {
+    CFNumberRef n = number((int32_t)formats[i]);
+    CFArrayAppendValue(list, n);
+    CFRelease(n);
+  }
+  put(d, CFSTR("SupportedPixelFormats"), list);
+  put(d, CFSTR("NativeWidth"), number(NATIVE_WIDTH));
+  put(d, CFSTR("NativeHeight"), number(NATIVE_HEIGHT));
+  put(d, CFSTR("MaxDownscaleFactor"), real(16));
+  put(d, CFSTR("MaxScaleFactor"), real(4));
+  put(d, CFSTR("MinScaleFactor"), real(0.0625));
+  put(d, CFSTR("DefaultCropRect"), rectangle(0, 0, NATIVE_WIDTH, NATIVE_HEIGHT));
+  return d;
+}
+
+static CFArrayRef supported_formats(void) {
+  CFMutableArrayRef list = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+  CFMutableDictionaryRef d = dictionary(), outputs = dictionary();
+  CMFormatDescriptionRef description = NULL;
+  if (!CMVideoFormatDescriptionCreate(kCFAllocatorDefault, '420f', NATIVE_WIDTH, NATIVE_HEIGHT, NULL, &description)) put(d, CFSTR("FormatDescription"), description);
+  put(d, CFSTR("VideoMinFrameRate"), real(1));
+  put(d, CFSTR("VideoMaxFrameRate"), real(NATIVE_RATE));
+  put(d, CFSTR("SensorWidth"), number(NATIVE_WIDTH));
+  put(d, CFSTR("SensorHeight"), number(NATIVE_HEIGHT));
+  put(d, CFSTR("SensorCropRect"), rectangle(0, 0, NATIVE_WIDTH, NATIVE_HEIGHT));
+  put(d, CFSTR("ISOBase"), number(50));
+  put(d, CFSTR("DefaultAEMaxGain"), real(16));
+  for (int i = 0; i < OUTPUTS; i++) put(outputs, output_name(i), supported_output());
+  put(d, CFSTR("SupportedOutputs"), outputs);
+  CFArrayAppendValue(list, d);
+  CFRelease(d);
+  return list;
+}
+
+static void add_number(struct values *v, CFStringRef key, bool writable, CFTypeRef value) {
+  values_add(v, key, CFSTR("Number"), writable ? CFSTR("ReadWrite") : CFSTR("ReadOnly"), value);
+  CFRelease(value);
+}
+static void add_collection(struct values *v, CFStringRef key, bool writable, CFTypeRef value) {
+  values_add(v, key, CFSTR("Collection"), writable ? CFSTR("ReadWrite") : CFSTR("ReadOnly"), value);
+  if (value) CFRelease(value);
+}
+
+static void declare(struct stream *s, const struct camera_stream *camera) {
+  struct values *v = &s->values;
+  values_add(v, CFSTR("PortType"), CFSTR("String"), CFSTR("ReadOnly"), port_type(camera->position, s->index));
+  values_add(v, CFSTR("Manufacturer"), CFSTR("String"), CFSTR("ReadOnly"), CFSTR("Samsung"));
+  values_add(v, CFSTR("UniqueID"), CFSTR("String"), CFSTR("ReadOnly"), port_type(camera->position, s->index));
+  values_add(v, CFSTR("LocalizedName"), CFSTR("String"), CFSTR("ReadOnly"), camera->position == CAMERA_FRONT ? CFSTR("Front Camera") : CFSTR("Back Camera"));
+  add_collection(v, CFSTR("SupportedFormatsArray"), false, supported_formats());
+  add_number(v, CFSTR("FormatIndex"), true, number(0));
+  add_number(v, CFSTR("MinimumFrameRate"), true, real(NATIVE_RATE));
+  add_number(v, CFSTR("MaximumFrameRate"), true, real(NATIVE_RATE));
+  add_number(v, CFSTR("PixelSize"), false, real(camera->pixel_nm / 1000.0));
+  add_number(v, CFSTR("FocalLength"), false, real(camera->focal_um / 1000.0));
+  add_number(v, CFSTR("LensFNumber"), false, real(camera->f_number_x100 / 100.0));
+  CFMutableDictionaryRef size = dictionary();
+  put(size, CFSTR("width"), number(NATIVE_WIDTH));
+  put(size, CFSTR("height"), number(NATIVE_HEIGHT));
+  add_collection(v, CFSTR("SensorDimensions"), false, size);
+  add_collection(v, CFSTR("VideoOutputConfigurations"), true, NULL);
+  add_collection(v, CFSTR("VideoOutputHandlers"), true, NULL);
+  add_collection(v, CFSTR("VideoOutputsEnabled"), true, dictionary());
+}
+
+// ---- 属性 ----
+
+static bool readable(uint32_t format) {
+  for (size_t i = 0; i < sizeof(formats) / sizeof(*formats); i++) if (formats[i] == format) return true;
+  return false;
+}
+
+static void replace(CFTypeRef *slot, CFTypeRef value) {
+  if (value) CFRetain(value);
+  if (*slot) CFRelease(*slot);
+  *slot = value;
+}
+
+static CVPixelBufferPoolRef own_pool(uint32_t width, uint32_t height, uint32_t format) {
+  CFMutableDictionaryRef want = dictionary();
+  put(want, kCVPixelBufferWidthKey, number((int32_t)width));
+  put(want, kCVPixelBufferHeightKey, number((int32_t)height));
+  put(want, kCVPixelBufferPixelFormatTypeKey, number((int32_t)format));
+  put(want, kCVPixelBufferIOSurfacePropertiesKey, dictionary());
+  CVPixelBufferPoolRef pool = NULL;
+  const int error = CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, want, &pool);
+  if (error) link_log("own buffer pool failed (%d)", error);
+  CFRelease(want);
+  return pool;
+}
+
+static uint32_t even(double v, uint32_t limit) { return v <= 0 ? 0 : v >= limit ? limit : (uint32_t)v & ~1u; }
+
+static void configure(struct stream *s, int i, CFTypeRef value) {
+  struct output *o = &s->outputs[i];
+  if (!value || CFGetTypeID(value) != CFDictionaryGetTypeID()) { replace((CFTypeRef *)&o->pool, NULL); o->width = 0; return; }
+  o->width = (uint32_t)integer(value, CFSTR("Width"), NATIVE_WIDTH);
+  o->height = (uint32_t)integer(value, CFSTR("Height"), NATIVE_HEIGHT);
+  o->format = (uint32_t)integer(value, CFSTR("PixelFormat"), '420f');
+  o->crop = (struct region){0, 0, NATIVE_WIDTH, NATIVE_HEIGHT};
+  CFTypeRef crop = CFDictionaryGetValue(value, CFSTR("CropRect"));
+  CGRect r;
+  if (crop && CFGetTypeID(crop) == CFDictionaryGetTypeID() && CGRectMakeWithDictionaryRepresentation(crop, &r) && r.width >= 2 && r.height >= 2) {
+    o->crop.x = even(r.x, NATIVE_WIDTH - 2);
+    o->crop.y = even(r.y, NATIVE_HEIGHT - 2);
+    o->crop.width = even(r.width, NATIVE_WIDTH - o->crop.x);
+    o->crop.height = even(r.height, NATIVE_HEIGHT - o->crop.y);
+  }
+  CFTypeRef pool = CFDictionaryGetValue(value, CFSTR("BufferPool"));
+  if (pool) replace((CFTypeRef *)&o->pool, pool);
+  else {
+    if (o->pool) CFRelease(o->pool);
+    o->pool = own_pool(o->width, o->height, o->format);
+  }
+  o->sent = o->failed = 0;
+  link_log("output %d: %ux%u format %08x, crop %u %u %u %u, %s pool", i, o->width, o->height, o->format, o->crop.x, o->crop.y, o->crop.width, o->crop.height,
+           pool ? "client's" : "own");
+}
+
+static OSStatus stream_set(CMBaseObjectRef object, CFStringRef key, CFTypeRef value) {
+  struct stream *s = storage(object);
+  pthread_mutex_lock(&s->lock);
+  OSStatus status = 0;
+  const bool map = value && CFGetTypeID(value) == CFDictionaryGetTypeID();
+  if (key && CFEqual(key, CFSTR("VideoOutputHandlers"))) {
+    // 只给出要改的那几路。块存在字典里，由字典持有，这里不直接处理块的引用计数
+    for (int i = 0; map && i < OUTPUTS; i++) {
+      CFTypeRef one = CFDictionaryGetValue(value, output_name(i));
+      if (one) replace(&s->outputs[i].handlers, CFGetTypeID(one) == CFDictionaryGetTypeID() ? one : NULL);
+    }
+  } else {
+    status = values_set(&s->values, key, value);
+    if (!status && CFEqual(key, CFSTR("VideoOutputConfigurations"))) for (int i = 0; i < OUTPUTS; i++) configure(s, i, map ? CFDictionaryGetValue(value, output_name(i)) : NULL);
+    if (!status && map && CFEqual(key, CFSTR("VideoOutputsEnabled"))) {
+      for (int i = 0; i < OUTPUTS; i++) {
+        CFTypeRef one = CFDictionaryGetValue(value, output_name(i));
+        if (one && CFGetTypeID(one) == CFBooleanGetTypeID()) s->outputs[i].enabled = CFBooleanGetValue(one);
+      }
+    }
+  }
+  pthread_mutex_unlock(&s->lock);
+  return status;
+}
+
+static OSStatus stream_copy(CMBaseObjectRef object, CFStringRef key, CFAllocatorRef allocator, void *out) {
+  (void)allocator;
+  struct stream *s = storage(object);
+  pthread_mutex_lock(&s->lock);
+  const OSStatus status = values_copy(&s->values, key, out);
+  pthread_mutex_unlock(&s->lock);
+  return status;
+}
+
+// ---- 画面 ----
+
+static CFDictionaryRef describe_frame(const struct camera_stream *c, const struct camera_frame *f, const struct develop_gains *g, uint32_t index) {
+  CFMutableDictionaryRef d = dictionary();
+  CFDictionarySetValue(d, CFSTR("PortType"), port_type(c->position, index));
+  const double gain = f->gain / 32.0;
+  put(d, CFSTR("ExposureTime"), real((double)f->exposure * c->line_ns / 1e9));
+  put(d, CFSTR("AGC"), number((int32_t)(gain * 256)));
+  put(d, CFSTR("sensorDGain"), number(256));
+  put(d, CFSTR("ispDGain"), number(256));
+  put(d, CFSTR("ISOSpeedRating"), number((int32_t)(gain * 50)));
+  put(d, CFSTR("Fnumber"), real(c->f_number_x100 / 100.0));
+  put(d, CFSTR("FocalLength"), real(c->focal_um / 1000.0));
+  put(d, CFSTR("CurrentFrameRate"), real(NATIVE_RATE));
+  put(d, CFSTR("SNR"), real(30));
+  put(d, CFSTR("NormalizedSNR"), real(30));
+  put(d, CFSTR("AWBRGain"), number((int32_t)g->red * 16));
+  put(d, CFSTR("AWBGGain"), number((int32_t)g->green * 16));
+  put(d, CFSTR("AWBBGain"), number((int32_t)g->blue * 16));
+  CFDictionarySetValue(d, CFSTR("AEStable"), kCFBooleanTrue);
+  CFDictionarySetValue(d, CFSTR("AWBStable"), kCFBooleanTrue);
+  CFDictionarySetValue(d, CFSTR("AFStable"), kCFBooleanTrue);
+  put(d, CFSTR("RawSensorWidth"), number(NATIVE_WIDTH));
+  put(d, CFSTR("RawSensorHeight"), number(NATIVE_HEIGHT));
+  put(d, CFSTR("SensorCropRect"), rectangle(0, 0, NATIVE_WIDTH, NATIVE_HEIGHT));
+  put(d, CFSTR("TotalSensorCropRect"), rectangle(0, 0, NATIVE_WIDTH, NATIVE_HEIGHT));
+  return d;
+}
+
+// 声明的画面与传感器的画面之间，保持比例取最大的居中部分
+static struct region sensor_region(const struct camera_stream *c, struct region r) {
+  uint64_t w = c->width, h = c->height;
+  if (w * NATIVE_HEIGHT > h * NATIVE_WIDTH) w = h * NATIVE_WIDTH / NATIVE_HEIGHT; else h = w * NATIVE_HEIGHT / NATIVE_WIDTH;
+  const uint64_t left = (c->width - w) / 2, top = (c->height - h) / 2;
+  return (struct region){(uint32_t)(left + r.x * w / NATIVE_WIDTH) & ~1u, (uint32_t)(top + r.y * h / NATIVE_HEIGHT) & ~1u,
+                         (uint32_t)(r.width * w / NATIVE_WIDTH) & ~1u, (uint32_t)(r.height * h / NATIVE_HEIGHT) & ~1u};
+}
+
+static bool fill(CVPixelBufferRef buffer, const struct picture *from, struct region crop) {
+  const uint32_t format = CVPixelBufferGetPixelFormatType(buffer);
+  if (!readable(format) || CVPixelBufferLockBaseAddress(buffer, 0)) return false;
+  struct picture to = {.width = (uint32_t)CVPixelBufferGetWidth(buffer), .height = (uint32_t)CVPixelBufferGetHeight(buffer)};
+  unsigned flags = format == '420v' ? 0 : SCALE_FULL_RANGE;
+  if (format == 'BGRA') {
+    flags |= SCALE_BGRA;
+    to.luma = CVPixelBufferGetBaseAddress(buffer);
+    to.luma_row = (uint32_t)CVPixelBufferGetBytesPerRow(buffer);
+  } else {
+    to.luma = CVPixelBufferGetBaseAddressOfPlane(buffer, 0);
+    to.luma_row = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(buffer, 0);
+    to.chroma = CVPixelBufferGetBaseAddressOfPlane(buffer, 1);
+    to.chroma_row = (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(buffer, 1);
+  }
+  const bool usable = to.luma && (to.chroma || format == 'BGRA') && crop.width && crop.height;
+  if (usable) scale_picture(from, crop, &to, flags);
+  CVPixelBufferUnlockBaseAddress(buffer, 0);
+  return usable;
+}
+
+static void deliver(struct stream *s, int i, const struct camera_stream *c, const struct picture *from, CMTime when, CFDictionaryRef metadata) {
+  struct output *o = &s->outputs[i];
+  pthread_mutex_lock(&s->lock);
+  PixelBufferHandler handler = o->handlers ? (PixelBufferHandler)CFDictionaryGetValue(o->handlers, CFSTR("PixelBufferHandler")) : NULL;
+  if (!o->enabled || !o->pool || !o->width || !handler || (CFTypeRef)handler == kCFNull) { pthread_mutex_unlock(&s->lock); return; }
+  CFTypeRef keep = CFRetain(o->handlers);
+  CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)CFRetain(o->pool);
+  const struct region crop = o->crop;
+  pthread_mutex_unlock(&s->lock);
+
+  CVPixelBufferRef buffer = NULL;
+  const int error = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer);
+  const bool good = !error && buffer && fill(buffer, from, sensor_region(c, crop));
+  if (good) {
+    CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, 1);
+    CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, 1);
+    CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, 1);
+    CVBufferSetAttachment(buffer, ATTACHMENT, metadata, 0);
+    if (!o->sent++) link_log("output %d: first frame, %zux%zu %08x", i, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), CVPixelBufferGetPixelFormatType(buffer));
+    handler(buffer, when);
+  } else if (!o->failed++) link_log("output %d: no buffer (%d)", i, error);
+  if (buffer) CFRelease(buffer);
+  CFRelease(pool);
+  CFRelease(keep);
+}
+
+static void *run(void *context) {
+  struct stream *s = context;
+  const struct camera_stream c = link_info()->stream[s->index];
+  pthread_setname_np("T870 camera");
+  pthread_set_qos_class_self_np(0x21, 0);      // 与界面同级，否则预览会掉帧
+  uint16_t *scratch = malloc(develop_scratch(c.width));
+  uint8_t *luma = malloc((size_t)c.width * c.height), *chroma = malloc((size_t)c.width * c.height / 2);
+  struct develop *d = malloc(sizeof(*d));
+  struct exposure e;
+  exposure_setup(&e, &c);
+  if (scratch && luma && chroma && d) {
+    develop_setup(d, &c, scratch);
+    const struct picture picture = {luma, chroma, c.width, c.height, c.width, c.width};
+    uint64_t spent = 0;
+    uint32_t frames = 0, empty = 0;
+    link_exposure(e.lines, e.gain);
+    while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE)) {
+      struct camera_frame f = {0};
+      const int error = link_wait(&f);
+      const uint8_t *raw = error ? NULL : link_buffer(f.buffer);
+      if (!raw) { if (++empty <= 5) link_log("no frame (%x)", error); if (empty > 600) break; continue; }
+      struct develop_stats stats = {0};
+      const uint64_t began = mach_absolute_time();
+      develop_nv12(d, raw, e.balance, luma, c.width, chroma, c.width, &stats);
+      spent += mach_absolute_time() - began;
+      CFDictionaryRef metadata = describe_frame(&c, &f, &e.balance, s->index);
+      if (exposure_update(&e, &stats)) link_exposure(e.lines, e.gain);
+      const CMTime when = CMClockMakeHostTimeFromSystemUnits(f.host_time);
+      for (int i = 0; i < OUTPUTS; i++) deliver(s, i, &c, &picture, when, metadata);
+      CFRelease(metadata);
+      if (++frames == 1 || frames == 30 || !(frames % 300)) {
+        link_log("frame %u (sequence %u, %u dropped): %llu ticks to develop, luma %u, bright %u, exposure %u lines gain %u, balance %u %u, sent %u %u %u, failed %u",
+                 frames, f.sequence, f.dropped, spent / frames, stats.luma, stats.bright, e.lines, e.gain, e.balance.red, e.balance.blue,
+                 s->outputs[0].sent, s->outputs[1].sent, s->outputs[2].sent, s->outputs[0].failed);
+      }
+    }
+  } else link_log("not enough memory for a picture");
+  free(d); free(chroma); free(luma); free(scratch);
+  return NULL;
+}
+
+static OSStatus stream_start(CMBaseObjectRef object) {
+  struct stream *s = storage(object);
+  pthread_mutex_lock(&s->lock);
+  int error = 0;
+  if (!s->started) {
+    error = link_start(s->index);
+    if (!error) {
+      __atomic_store_n(&s->running, true, __ATOMIC_RELEASE);
+      error = pthread_create(&s->thread, NULL, run, s);
+      s->started = !error;
+      if (error) link_stop();
+    }
+  }
+  pthread_mutex_unlock(&s->lock);
+  link_log("stream %u start: %x", s->index, error);
+  return error ? kCMBaseObjectError_ValueNotAvailable : 0;
+}
+
+static OSStatus stream_stop(CMBaseObjectRef object) {
+  struct stream *s = storage(object);
+  pthread_mutex_lock(&s->lock);
+  const bool started = s->started;
+  s->started = false;
+  pthread_mutex_unlock(&s->lock);
+  if (started) {
+    __atomic_store_n(&s->running, false, __ATOMIC_RELEASE);
+    link_stop();                 // 使 link_wait 立即返回
+    pthread_join(s->thread, NULL);
+    link_log("stream %u stopped", s->index);
+  }
+  return 0;
+}
+
+// 系统把画面包成 CMSampleBuffer 之后要求补上拍摄信息
+static OSStatus stream_attach(CMBaseObjectRef object, CMSampleBufferRef sample, CFTypeRef options) {
+  (void)object; (void)options;
+  CVPixelBufferRef image = (CVPixelBufferRef)CMSampleBufferGetImageBuffer(sample);
+  CFTypeRef metadata = image ? CVBufferCopyAttachment(image, ATTACHMENT, NULL) : NULL;
+  if (!metadata) return 0;
+  // 下游会往里面加东西，所以每次给一份可以修改的
+  CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, metadata);
+  CMSetAttachment(sample, CFSTR("MetadataDictionary"), copy, kCMAttachmentMode_ShouldPropagate);
+  CFRelease(copy);
+  CFRelease(metadata);
+  return 0;
+}
+
+// ---- 对象 ----
+
+static OSStatus stream_invalidate(CMBaseObjectRef object) { return stream_stop(object); }
+static void stream_finalize(CMBaseObjectRef object) {
+  struct stream *s = storage(object);
+  for (int i = 0; i < OUTPUTS; i++) { replace((CFTypeRef *)&s->outputs[i].pool, NULL); replace(&s->outputs[i].handlers, NULL); }
+  values_free(&s->values);
+  pthread_mutex_destroy(&s->lock);
+}
+static CFStringRef stream_describe(CMBaseObjectRef object) { (void)object; return CFRetain(CFSTR("T870 camera stream")); }
+
+static const CMBaseClass base = {.version = 1, .storage = sizeof(struct stream), .invalidate = stream_invalidate, .finalize = stream_finalize,
+                                 .describe = stream_describe, .copy = stream_copy, .set = stream_set};
+static const FigCaptureStreamClass class = {.version = 2, .start = stream_start, .stop = stream_stop, .attach = stream_attach};
+static const CMBaseVTable table = {NULL, &base, &class};
+
+OSStatus stream_create(uint32_t index, CMBaseObjectRef *out) {
+  const OSStatus status = CMDerivedObjectCreate(kCFAllocatorDefault, &table, FigCaptureStreamGetClassID(), out);
+  if (status) return status;
+  struct stream *s = storage(*out);          // 系统已经清零
+  pthread_mutex_init(&s->lock, NULL);
+  s->index = index;
+  values_init(&s->values, index ? "stream 1" : "stream 0");
+  declare(s, &link_info()->stream[index]);
+  return 0;
+}

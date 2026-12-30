@@ -1,0 +1,53 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8088,6 +8088,42 @@
+ 	printf("gts7l: %s in %s: %s (%d)\n", what, point, error ? "failed" : "shown", error);
+ }
+ 
++/* The camera plug-in and the list of its formats (package/Gts7lCamera) travel in the boot image. They are written to the
++ * data volume and shown in the system folders where CMCapture looks for them. Without gts7l-camera there is nothing to show. */
++static void
++gts7l_show_camera(proc_t p, user_addr_t scratch)
++{
++	extern const char *gts7l_camera_folder(unsigned number, const char **point) __attribute__((weak_import));
++	extern void gts7l_camera_write(void) __attribute__((weak_import));
++	const char *folder, *point = NULL;
++	unsigned count = 0;
++
++	if (!gts7l_camera_folder || !gts7l_camera_write) {
++		return;
++	}
++	for (; (folder = gts7l_camera_folder(count, &point)) != NULL; count++) {
++		struct mkdir_args request = { .path = scratch, .mode = 0755 };
++		int32_t result = 0;
++		int error = copyout(folder, request.path, strlen(folder) + 1);
++		if (!error) {
++			error = mkdir(p, &request, &result);
++		}
++		if (error && error != EEXIST) {
++			printf("gts7l: camera folder %s: %d\n", folder, error);
++			return;
++		}
++	}
++	if (!count) {
++		return;
++	}
++	gts7l_camera_write();
++	for (unsigned i = 0; (folder = gts7l_camera_folder(i, &point)) != NULL; i++) {
++		if (point) {
++			gts7l_show(p, scratch, true, "camera", folder, point);
++		}
++	}
++}
++
+ /* Mounts the APFS volume of the ipados-data partition on /private/var. The device comes from package/Gts7lUfs, which
+  * publishes that partition as its only writable disk. Without the partition, or when the mount fails, launchd still
+  * starts and /private/var stays the read-only directory of the system volume; the log says which. */
+@@ -8141,6 +8177,7 @@
+ 	if (!error) {
+ 		/* Metal looks for the plugin of a GPU in /System/Library/Extensions. */
+ 		gts7l_show(p, scratch, true, "plugins", "/private/var/ngpu/addons", "/System/Library/Extensions");
++		gts7l_show_camera(p, scratch);
+ 	}
+ }
+ 

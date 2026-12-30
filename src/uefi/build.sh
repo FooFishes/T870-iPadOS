@@ -77,6 +77,9 @@ pack() {
   if [ -f "$OUT_DIR/apps.trustcache" ]; then
     option=--owner-trust-cache; own+=("$OUT_DIR/apps.trustcache")
   fi
+  # 相机插件由 build-gts7l-camera.py 和内核一起编译，名单在旁边
+  local camera=$BUILD/tree/build/gts7l-camera/plugin/camera.trustcache
+  if [ -s "$camera" ]; then option=--owner-trust-cache own+=("$camera"); fi
   python3 scripts/bundle-ipsw-trust.py "$trust" "$ipsw/044-76040-038.dmg.trustcache" "$ipsw/044-76034-038.dmg.trustcache" "${own[@]}" > /dev/null
   ./unixnu build payload "$option" "$trust" --unique-chip-id "$(cat "$SEED")" --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" > "$OUT_DIR/payload.txt" 2>&1
   ./unixnu bootimg --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" --dtb "$DTB" 2>&1 | tail -1
