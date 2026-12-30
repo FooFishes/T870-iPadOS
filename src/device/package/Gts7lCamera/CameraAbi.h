@@ -26,6 +26,12 @@ enum camera_position { CAMERA_BACK = 1, CAMERA_FRONT = 2 };
 // 左上角两个像素的颜色。数值的第 0 位表示列的奇偶要对调，第 1 位表示行的奇偶要对调（相对 RGGB）
 enum camera_bayer { CAMERA_RGGB, CAMERA_GRBG, CAMERA_GBRG, CAMERA_BGGR };
 
+// 开机时放好、核对过的部分，见 PluginFiles.cpp。缺一项只关掉依赖它的功能
+enum camera_part {
+  CAMERA_PART_FORMATS = 1,            // 系统目录里是我们的格式表。没有它时系统按原来的表找镜头，什么也找不到
+  CAMERA_PART_JPEG = 2,               // 「设置 > 相机 > 格式」是「兼容性最佳」，照片用 JPEG
+};
+
 struct camera_stream {
   uint32_t position, sensor;          // sensor：芯片型号，合成画面是 0
   uint32_t width, height;             // 交出的画面
@@ -41,6 +47,7 @@ struct camera_info {
   uint32_t abi, streams;
   uint32_t video;                     // 启动参数 gts7l-camera-video，见 plugin/Encoder.c
   uint32_t log;                       // 启动参数 gts7l-camera-log，见 plugin/Watch.c
+  uint32_t parts;                     // enum camera_part
   struct camera_stream stream[CAMERA_STREAMS];
 };
 

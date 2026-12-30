@@ -16,16 +16,19 @@ const char *gts7l_camera_folder(unsigned number, const char **point);
 // 改名和删除只有系统调用能做，参数要放在用户的内存里，所以由 patches/xnu/camera-plugin.patch 提供。to 为空表示删除 from
 typedef int (*gts7l_move_t)(void *context, const char *from, const char *to);
 void gts7l_camera_write(gts7l_move_t move, void *context);
+void gts7l_camera_shown(void);
 }
 
 namespace {
-struct File { const char *path; const uint8_t *start, *end; };
-const char profile[] = "/private/var/ngpu/camera/profile/AVCaptureSession.plist";
+#define PLUGINS "/System/Library/MediaCapture"
+#define PROFILES "/System/Library/PrivateFrameworks/CMCapture.framework/J120"
+struct File { const char *path, *shown; const uint8_t *start, *end; };     // shown：叠加之后系统从哪里读它
+const char profile[] = "/private/var/ngpu/camera/profile/AVCaptureSession.plist", shownProfile[] = PROFILES "/AVCaptureSession.plist";
 const File files[] = {
-  {"/private/var/ngpu/camera/plugin/H13ISP.mediacapture", gts7l_camera_plugin_start, gts7l_camera_plugin_end},
-  {profile, gts7l_camera_profile_start, gts7l_camera_profile_end},
-  {profile, gts7l_camera_profile720_start, gts7l_camera_profile720_end},
-  {"/private/var/ngpu/camera/check/sleepd", gts7l_camera_check_start, gts7l_camera_check_end},
+  {"/private/var/ngpu/camera/plugin/H13ISP.mediacapture", PLUGINS "/H13ISP.mediacapture", gts7l_camera_plugin_start, gts7l_camera_plugin_end},
+  {profile, shownProfile, gts7l_camera_profile_start, gts7l_camera_profile_end},
+  {profile, shownProfile, gts7l_camera_profile720_start, gts7l_camera_profile720_end},
+  {"/private/var/ngpu/camera/check/sleepd", nullptr, gts7l_camera_check_start, gts7l_camera_check_end},
 };
 // CMCapture 把相机列表存在这里，只要系统版本不变就一直用旧的，里面没有我们的相机。换成空表，它会重新生成
 const char cache[] = "/private/var/mobile/Library/Preferences/com.apple.cameracapture.volatile.plist";
@@ -33,12 +36,14 @@ const char cache[] = "/private/var/mobile/Library/Preferences/com.apple.cameraca
 // seen 记下已经清过。改了相机的数量或朝向时要换掉里面的内容
 const char answers[] = "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
 const char seen[] = "/private/var/ngpu/camera/seen", seenText[] = "front and rear\n";
-// 相机应用拍照时不看镜头提供哪些格式：「设置 > 相机 > 格式」是「高效」时直接要 HEIC。插件已经去掉了 HEIC（plugin/Codecs.c），
-// 于是应用按快门时抛出异常退出。所以开机时把这个选项改成「兼容性最佳」（1），照片是 JPEG，录像是 H.264，其他设置不动。
+// 相机应用拍照时不看镜头提供哪些格式：「设置 > 相机 > 格式」是「高效」时直接要 HEIC，平板上没有它的编码器。
+// 所以第一次开机时把这个选项改成「兼容性最佳」（1），照片是 JPEG，录像是 H.264，其他设置不动。
+// 只改一次：chosen 记下原来的值，之后用户自己选的不再改回去（settings_decide），那时照片会失败，其他功能不受影响，见 plugin/Codecs.c。
 // 应用由此决定格式的地方：CameraUI 的 -[CAMUserPreferences photoEncodingBehavior]。
 // 第二项表示「已经为空间视频改成过高效」：没有它时，应用在支持空间视频的机型上会改回去一次
 const char settings[] = "/private/var/mobile/Library/Preferences/com.apple.camera.plist";
 const char *const choices[] = {"CAMUserPreferenceCaptureEncodingBehavior", "CAMUserPreferenceDidPerformSpatialOverCaptureHighEfficiencyUpgrade"};
+const char chosen[] = "/private/var/ngpu/camera/formats";
 const char empty[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict/></plist>\n";
 
 unsigned argument(const char *name) {
@@ -113,8 +118,15 @@ int replace(Steps *steps, const char *path, const uint8_t *data, size_t size, ui
   return file_replace(&all, &f);
 }
 
-// 返回值与 file_replace 相同
-int choose_formats(Steps *steps) {
+bool exists(const char *path, vfs_context_t context) {
+  vnode_t node = nullptr;
+  if (vnode_open(path, FREAD, 0, 0, &node, context)) return false;
+  vnode_close(node, FREAD, context);
+  return true;
+}
+
+// 返回值与 file_replace 相同。jpeg：之后照片用 JPEG
+int choose_formats(Steps *steps, bool *jpeg) {
   const auto context = steps->context;
   // most：不改动更大的文件。改动之后的也不能超过它，否则下次开机就不认自己写的文件了。room：每改一项，文件最多变成原来的几倍，见 Settings.c
   constexpr size_t most = 256 * 1024, room = 8 * most + 1024;
@@ -141,17 +153,33 @@ int choose_formats(Steps *steps) {
     }
   }
   if (node) vnode_close(node, FREAD, context);
+  const bool recorded = exists(chosen, context);
+  const int before = error ? static_cast<int>(SETTINGS_UNKNOWN) : settings_get(data, size, choices[0]);
+  if (before != SETTINGS_UNKNOWN && settings_decide(before, recorded, 1) == SETTINGS_CHOSEN) {
+    LOG("camera formats: the user chose %d, photos will FAIL until it is Most Compatible again", before);
+    IOFreeData(data, room);
+    return FILE_UNCHANGED;
+  }
   size_t changed = error ? 0 : size;
   for (const char *key : choices) if (changed) changed = settings_put(data, changed, room, key, 1);
   // 写之前再读一遍：每一项都要能找到，而且已经是要的值，再改也不会变
   for (const char *key : choices) if (changed && settings_put(data, changed, room, key, 1) != changed) changed = 0;
   if (!error) error = !changed ? EFTYPE : changed > most ? EFBIG : changed == size ? static_cast<int>(FILE_UNCHANGED) : replace(steps, settings, data, changed, 0600, 501);
   if (data) IOFreeData(data, room);
+  *jpeg = error <= 0;
+  if (*jpeg && !recorded) {                              // 改成之后才记。反过来的话，没有改成时会以为现在的值是用户选的
+    char text[48];
+    const int length = before == SETTINGS_ABSENT ? snprintf(text, sizeof(text), "format before: not set\n") : snprintf(text, sizeof(text), "format before: %d\n", before);
+    const int result = replace(steps, chosen, reinterpret_cast<const uint8_t *>(text), static_cast<size_t>(length), 0644, 0);
+    LOG("camera formats: %.*s, record %s (%d)", length - 1, text, result > 0 ? "NOT written, a later choice will be changed back once" : "written", result);
+  }
   return error;
 }
 
 const char *outcome(int result) { return result == FILE_REPLACED ? "written" : result ? "FAILED" : "unchanged"; }
 bool camera, check;                                    // 插件和格式表、测试程序是否都已核对无误，可以叠加
+uint32_t parts;                                        // enum camera_part
+bool used(const File &f) { return f.start != (argument("gts7l-camera-video") == 1 ? gts7l_camera_profile_start : gts7l_camera_profile720_start); }
 }  // namespace
 
 // 需要的文件夹。内容写好并核对之后，point 是要叠加到的系统目录；其他时候为空
@@ -159,8 +187,8 @@ extern "C" const char *gts7l_camera_folder(unsigned number, const char **point) 
   static const char *const folders[][2] = {
     {"/private/var/ngpu", nullptr},
     {"/private/var/ngpu/camera", nullptr},
-    {"/private/var/ngpu/camera/plugin", "/System/Library/MediaCapture"},
-    {"/private/var/ngpu/camera/profile", "/System/Library/PrivateFrameworks/CMCapture.framework/J120"},
+    {"/private/var/ngpu/camera/plugin", PLUGINS},
+    {"/private/var/ngpu/camera/profile", PROFILES},
     {"/private/var/ngpu/camera/check", "/System/Library/PrivateFrameworks/SleepDaemon.framework"},
   };
   constexpr unsigned count = sizeof(folders) / sizeof(*folders);
@@ -171,12 +199,11 @@ extern "C" const char *gts7l_camera_folder(unsigned number, const char **point) 
 
 extern "C" void gts7l_camera_write(gts7l_move_t move, void *moveContext) {
   Steps steps = {vfs_context_kernel(), move, moveContext};
-  // 两份格式表只写一份。应用按「1080p」录像，第二份把它换成 720p30
-  const uint8_t *unused = argument("gts7l-camera-video") == 1 ? gts7l_camera_profile_start : gts7l_camera_profile720_start;
+  // 两份格式表只写一份（used）。应用按「1080p」录像，第二份把它换成 720p30
   bool complete = true;
   for (const File &f : files) {
     const bool isCheck = f.start == gts7l_camera_check_start;
-    if (f.start == unused || (isCheck && !enabled(checkArgument))) continue;
+    if (!used(f) || (isCheck && !enabled(checkArgument))) continue;
     const int result = f.start == f.end ? ENOENT : replace(&steps, f.path, f.start, static_cast<size_t>(f.end - f.start), 0755, 0);
     LOG("%s: %s (%d)", f.path, outcome(result), result);
     if (isCheck) check = result <= 0; else complete &= result <= 0;
@@ -187,8 +214,10 @@ extern "C" void gts7l_camera_write(gts7l_move_t move, void *moveContext) {
   const auto *text = reinterpret_cast<const uint8_t *>(empty), *mark = reinterpret_cast<const uint8_t *>(seenText);
   int result = replace(&steps, cache, text, sizeof(empty) - 1, 0600, 501);
   LOG("camera list %s (%d)", result > 0 ? "NOT reset" : "reset", result);
-  result = choose_formats(&steps);
-  LOG("camera formats: %s (%d)", result > 0 ? "NOT changed, photos will fail" : result ? "set to JPEG and H.264" : "already JPEG and H.264", result);
+  bool jpeg = false;
+  result = choose_formats(&steps, &jpeg);
+  if (jpeg) parts |= CAMERA_PART_JPEG;
+  LOG("camera formats: %s (%d)", result > 0 ? "NOT changed, photos will fail" : result ? "set to JPEG and H.264" : jpeg ? "already JPEG and H.264" : "left alone", result);
 
   // 先清空，成功之后才写记号。反过来的话，清空失败时下次开机会以为已经清过，「相机」图标就一直不出现
   const wanted_file seenFile = {seen, mark, sizeof(seenText) - 1, 0644, 0};
@@ -199,4 +228,19 @@ extern "C" void gts7l_camera_write(gts7l_move_t move, void *moveContext) {
   result = missing == ENOENT ? static_cast<int>(FILE_UNCHANGED) : missing ? missing : replace(&steps, answers, text, sizeof(empty) - 1, 0644, 501);
   const int marked = result > 0 ? result : replace(&steps, seen, mark, sizeof(seenText) - 1, 0644, 0);
   LOG("stored device answers %s (%d), mark %s (%d)", result > 0 ? "NOT reset, next start tries again" : missing ? "not there yet" : "reset", result, marked > 0 ? "NOT written" : "written", marked);
+}
+
+// 叠加之后调用。叠加可能只成功一半，那时系统看到的格式表里没有我们的镜头，所以照系统的路径读回来核对。
+// 只有确实不同才算没有就绪：读不出来不等于系统也读不到，不能因此关掉能用的相机
+extern "C" void gts7l_camera_shown(void) {
+  if (!camera) return;
+  Steps steps = {vfs_context_kernel(), nullptr, nullptr};
+  for (const File &f : files) {
+    if (!f.shown || !used(f)) continue;
+    const wanted_file wanted = {f.shown, f.start, static_cast<size_t>(f.end - f.start), 0755, 0};
+    const int result = same(&steps, f.shown, &wanted);
+    LOG("%s: %s (%d)", f.shown, !result ? "ours" : result == FILE_DIFFERENT ? "NOT ours" : "cannot be checked", result);
+    if (f.path == profile && result != FILE_DIFFERENT) parts |= CAMERA_PART_FORMATS;
+  }
+  camera_set_parts(parts);
 }

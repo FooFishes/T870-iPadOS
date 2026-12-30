@@ -16,6 +16,7 @@ struct CameraSource {
 };
 
 bool camera_publish(const CameraSource *source);     // 一个镜头也没有时不登记，返回假。失败时什么也不留下，可以再试
+void camera_set_parts(uint32_t parts);               // 告诉插件哪些部分已经就绪，见 CameraAbi.h。要在使用者打开服务之前
 
 // 画面来源用下面两个函数轮换缓冲区。next 给出可以写的那个，busy 是除此之外还不能动的（硬件已经排队的），没有时填 -1
 int camera_next_buffer(int busy);

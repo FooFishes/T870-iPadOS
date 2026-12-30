@@ -11,6 +11,7 @@ extern "C" void proc_selfname(char *buffer, int size);
 namespace {
 const CameraSource *source;
 camera_info info;
+uint32_t usableParts;                 // 见 camera_info 的 parts。挂载分区的线程写，可能早于也可能晚于公布服务，所以不放在 info 里
 IOLock *frameLock;                        // 保护下面的状态。等画面的线程在 latest 上睡眠
 IOBufferMemoryDescriptor *buffers[CAMERA_BUFFERS];
 camera_frame latest;                 // sequence 为 0 表示还没有
@@ -194,10 +195,13 @@ public:
       if (n == ordinaryLines - 1) LOG("the plug-in wrote %u lines, only important ones from here", ordinaryLines);
       return kIOReturnSuccess;
     }
-    case CAMERA_INFO:
+    case CAMERA_INFO: {
       if (!a->structureOutput || a->structureOutputSize != sizeof(info)) return kIOReturnBadArgument;
-      memcpy(a->structureOutput, &info, sizeof(info));
+      camera_info now = info;
+      now.parts = __atomic_load_n(&usableParts, __ATOMIC_ACQUIRE);
+      memcpy(a->structureOutput, &now, sizeof(now));
       return kIOReturnSuccess;
+    }
     case CAMERA_START:
       if (a->scalarInputCount != 1 || a->scalarOutputCount != 1 || a->scalarInput[0] >= CAMERA_STREAMS) return kIOReturnBadArgument;
       return ::start(this, &closed, static_cast<uint32_t>(a->scalarInput[0]), a->scalarOutput);
@@ -293,6 +297,8 @@ static void nameChip() {
   OSSafeReleaseNULL(old);
   OSSafeReleaseNULL(bus);
 }
+
+void camera_set_parts(uint32_t parts) { __atomic_store_n(&usableParts, parts, __ATOMIC_RELEASE); }
 
 // 服务和锁都准备好之后才公布 source 和设备树里的记录，那以后不会再失败
 bool camera_publish(const CameraSource *wanted) {
