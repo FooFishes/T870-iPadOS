@@ -58,6 +58,7 @@ bool pen_expire(struct pen_tracker *t, uint64_t now);
 // 熄屏时停下，亮屏时工作。芯片应答了命令才算数；没有应答时不知道它收到没有，隔一会儿再发，一次比一次久，直到应答为止。
 // 要求变了就马上重新开始。全部为 0 时表示还不知道芯片的状态
 enum { PEN_RETRY_FIRST = 50, PEN_RETRY_LAST = 1600 };   // 毫秒
+enum { PEN_DEAF = 8 };                          // 同一个要求连着这么多次没有应答，约 5 秒，要断电重来
 struct pen_power {
   bool running, sure;                           // 芯片最后一次应答时的状态；之后没有命令失败过
   bool asked;                                   // 上一条命令要求的状态
@@ -68,14 +69,19 @@ struct pen_power {
 uint8_t pen_power_command(const struct pen_power *p, bool wanted, uint64_t now);
 void pen_power_answer(struct pen_power *p, bool wanted, bool answered, uint64_t now);
 
-// 芯片运行中连着读不出来时关掉供电，以后每次亮屏重新识别一次。连着 PEN_RESCUES 次都不行就不再试；
-// 救活以后又工作了 PEN_STEADY 毫秒，重新计数。开始时全部为 0
+// 芯片认不出来、连着读不出来或者不应答命令时关掉供电，以后每次亮屏重新识别一次。连着 PEN_RESCUES 次都不行就不再试；
+// 救活以后又工作了 PEN_STEADY 毫秒，重新计数。开始时全部为 0。
+//
+// 有一种情况发现不了：芯片应答命令，却不再扫描，中断引脚一直是高的。笔离得远时也完全是这样，两只引脚和总线上都没有区别；
+// 停着的芯片不一定回答读取，运行时读到的又是坐标，没有查过能证明“正在扫描”的命令。所以不去猜，也不为此定时唤醒总线，
+// 只在熄屏时记下亮屏期间收到多少个包，用笔写过字却是 0 时，日志里看得出来
 enum { PEN_RESCUES = 5, PEN_STEADY = 60000 };
 struct pen_rescue {
   bool dark;                                    // 上一次看到的屏幕是熄灭的
   unsigned tries;                               // 连着试过几次
 };
-void pen_rescue_lost(struct pen_rescue *r, bool dark, uint64_t worked);   // 刚关掉供电。worked 是这之前工作了多久
+// 刚关掉供电。dark 为真时，看到屏幕亮着就试；worked 是这之前工作了多久
+void pen_rescue_lost(struct pen_rescue *r, bool dark, uint64_t worked);
 bool pen_rescue_due(struct pen_rescue *r, bool dark);                     // 不断调用。刚刚亮屏、还可以试时返回 true，算作一次
 
 extern const uint8_t pen_descriptor[], cover_descriptor[];

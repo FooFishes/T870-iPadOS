@@ -24,6 +24,7 @@ struct World {
   std::function<bool(uint8_t *, unsigned)> read; // 从芯片读
   std::function<void(const uint8_t *, size_t)> report;
   bool supplyRefuses = false;                    // 供电控制器不确认写入
+  std::function<void()> supplied;                // 供电改变以后
   unsigned busStarts = 0;
   void at(uint64_t when, std::function<void()> what) { events.emplace(when, what); }
   void sleep(uint64_t length) {
@@ -105,6 +106,7 @@ struct Rpmh {
   bool write(const RpmhCommand *list, unsigned count) {
     if (world.supplyRefuses) return false;
     for (unsigned i = 0; i < count; i++) world.supply[list[i].address] = list[i].value | 1u << 31;
+    if (world.supplied) world.supplied();
     return true;
   }
 };

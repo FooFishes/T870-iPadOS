@@ -222,7 +222,8 @@ class Wacom {
   Rpmh rpmh;
   Registers interrupt;
   struct pen_tracker tracker = {};
-  uint64_t failures = 0, packets = 0;
+  uint64_t failures = 0, packets = 0, seen = 0;    // seen：上一次记日志时的 packets
+  uint64_t answered = 0;                           // 芯片上一次应答的时间
   uint32_t failedInARow = 0, railAddress = 0;      // railAddress 不为 0 表示供电是这里打开的
   struct pen_power state = {};
   bool dark = false, wired = false;                // wired：总线已经打开，断电重来时不用再做一次
@@ -231,6 +232,7 @@ class Wacom {
   bool command(uint8_t value, uint32_t attempt) {
     const bool ok = bus.transfer(PEN_ADDRESS, &value, 1, nullptr, 0);
     if (!ok && worthLogging(attempt)) LOG("command %02x failed %u times, bus status %08x", value, attempt, bus.lastError);
+    if (ok) answered = milliseconds();
     if (ok && attempt > 1) LOG("command %02x answered after %u attempts", value, attempt);
     IOSleep(50);
     return ok;
@@ -252,7 +254,9 @@ class Wacom {
     pen_power_answer(&state, !dark, ok, milliseconds());
     if (!ok) return;
     failedInARow = 0;
-    LOG("%s", dark ? "stopped while the screen is off" : "started again");
+    if (dark) LOG("stopped while the screen is off, %llu packets since it was started", packets - seen);
+    else LOG("started again");
+    seen = packets;
   }
 
   void expire(uint64_t now) {
@@ -362,8 +366,10 @@ public:
     return level >= 4 && !begin() ? "level 4, starting the chip" : nullptr;
   }
 
-  // 连续读失败约一秒，芯片已经不能用
-  bool broken() const { return failedInARow >= 50; }
+  // 芯片已经不能用：该停下或者开始时一直不应答，或者有数据却连续约一秒读不出来
+  bool deaf() const { return !state.sure && state.failures >= PEN_DEAF; }
+  bool broken() const { return deaf() || failedInARow >= 50; }
+  uint64_t lastAnswer() const { return answered; }
 
   void stop(const char *where) {
     expire(~0ull);                                 // 不让光标和手掌过滤一直留着
@@ -391,6 +397,7 @@ public:
       return dark || !state.sure ? 50 : 20;
     }
     failedInARow = 0;
+    answered = milliseconds();
     if (worthLogging(++packets)) LOG("packet %llu: kind %u, state %x", packets, data[0] & 15, data[0] >> 4);   // 不记位置
     // 停下的命令还没有应答时可能仍有数据，读走，但不交给系统
     if (!dark && pen_update(&tracker, data, milliseconds())) deliver(tracker.now);
@@ -406,7 +413,7 @@ bool revive(Wacom &chip, struct pen_rescue *rescue) {
     while (!pen_rescue_due(rescue, gts7l_display_blank())) IOSleep(100);
     const uint64_t woken = milliseconds();
     const char *failed = chip.start(4);
-    LOG("screen is on, try %u of %u: the chip %s, it took %llu ms, off for %llu s", rescue->tries, PEN_RESCUES, failed ? "is still NOT usable" : "works again", milliseconds() - woken,
+    LOG("screen is on, try %u of %u: the chip %s, it took %llu ms, off for %llu s", rescue->tries, PEN_RESCUES, failed ? "is still NOT usable" : "is usable", milliseconds() - woken,
         (woken - off) / 1000);
     if (!failed) return true;
     chip.stop(failed);
@@ -422,17 +429,23 @@ void runPen(void *parameter, wait_result_t) {
   if (!isThisChip()) { LOG("not this tablet"); return; }
   chip.inspect();
   if (level < 2) return;
-  const char *failed = chip.start(level);
-  if (!failed && level >= 4 && !publishPen()) failed = "level 4, publishing the pen";
-  if (failed) { chip.stop(failed); return; }
+  struct pen_rescue rescue = {};
+  if (const char *failed = chip.start(level)) {
+    chip.stop(failed);
+    if (level < 4) return;                         // 自检做到哪一步就停在哪一步
+    pen_rescue_lost(&rescue, gts7l_display_blank(), 0);
+    if (!revive(chip, &rescue)) return;
+  }
+  if (level >= 4 && !publishPen()) { chip.stop("level 4, publishing the pen"); return; }
   LOG("level %u reached", level > 4 ? 4 : level);
   if (level < 4) return;
-  struct pen_rescue rescue = {};
   do {
     const uint64_t began = milliseconds();
     while (!chip.broken()) IOSleep(chip.poll());
-    chip.stop("the chip does not answer any more");
-    pen_rescue_lost(&rescue, gts7l_display_blank(), milliseconds() - began);
+    // 亮屏的命令没有应答时，这次亮屏还没有重新识别过，不用等下一次
+    const bool atOnce = chip.deaf();
+    chip.stop(atOnce ? "the chip does not answer commands any more" : "the chip does not answer any more");
+    pen_rescue_lost(&rescue, atOnce || gts7l_display_blank(), max(chip.lastAnswer(), began) - began);
   } while (revive(chip, &rescue));
 }
 
