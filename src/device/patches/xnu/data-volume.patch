@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8048,6 +8048,102 @@
+@@ -8048,6 +8048,116 @@
  }
  #endif
  
@@ -16,7 +16,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +gts7l_show(proc_t p, user_addr_t scratch, bool merge, const char *what, const char *source, const char *point)
 +{
 +	extern volatile int native_bindfs_boot_mount;
-+	extern void gts7l_shown_add(const char *source, const char *point);  /* vfs_syscalls.c */
++	extern int gts7l_shown_add(const char *source, const char *point, int volume, uint64_t number);  /* vfs_syscalls.c */
 +	vnode_t found = NULLVP;
 +	int32_t result = 0;
 +	int error = vnode_lookup(source, 0, &found, vfs_context_current());
@@ -26,6 +26,10 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		return;
 +	}
 +	mount_t volume = (vfs_flags(vnode_mount(found)) & MNT_RDONLY) ? vnode_mount(found) : NULL;
++	struct vnode_attr attributes;
++	VATTR_INIT(&attributes);
++	VATTR_WANTED(&attributes, va_fileid);
++	int numbered = vnode_getattr(found, &attributes, vfs_context_current());
 +	vnode_put(found);
 +	struct mount_args request = { .type = scratch, .path = scratch + 0x20, .flags = MNT_RDONLY | (merge ? MNT_UNION : 0), .data = scratch + 0x100 };
 +	if ((error = copyout("bindfs", request.type, sizeof("bindfs"))) == 0 &&
@@ -35,12 +39,22 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		error = mount(p, &request, &result);
 +		native_bindfs_boot_mount = 0;
 +	}
-+	if (!error && volume && (error = vnode_lookup(point, 0, &found, vfs_context_current())) == 0) {
-+		struct vfsstatfs *shown = vfs_statfs(vnode_mount(found)), *own = vfs_statfs(volume);
-+		printf("gts7l: %s: volume %x becomes %x, %s\n", what, shown->f_fsid.val[0], own->f_fsid.val[0], own->f_mntonname);
-+		shown->f_fsid = own->f_fsid;
-+		gts7l_shown_add(source, point);
-+		vnode_put(found);
++	/* The folder is shown now. What follows only decides whether the files inside are found by number, so it has a
++	 * result of its own. A folder that hides the one below (merge is false) is empty: there is nothing to record. */
++	if (!error && volume) {
++		int recorded = vnode_lookup(point, 0, &found, vfs_context_current());
++		if (recorded == 0) {
++			struct vfsstatfs *shown = vfs_statfs(vnode_mount(found)), *own = vfs_statfs(volume);
++			printf("gts7l: %s: volume %x becomes %x, %s\n", what, shown->f_fsid.val[0], own->f_fsid.val[0], own->f_mntonname);
++			shown->f_fsid = own->f_fsid;
++			if (merge && (recorded = numbered) == 0) {
++				recorded = gts7l_shown_add(source, point, own->f_fsid.val[0], attributes.va_fileid);
++			}
++			vnode_put(found);
++		}
++		if (merge || recorded) {
++			printf("gts7l: %s in %s: paths %s (%d)\n", what, point, recorded ? "not recorded" : "recorded", recorded);
++		}
 +	}
 +	printf("gts7l: %s in %s: %s (%d)\n", what, point, error ? "failed" : "shown", error);
 +}
@@ -104,7 +118,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static int
  load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
  {
-@@ -8191,5 +8287,20 @@
+@@ -8191,5 +8301,23 @@
  	boot_progress_stage("SystemOS mount returned");
  	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
  #endif
@@ -123,5 +137,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		gts7l_show(p, (user_addr_t)scratch_addr, false, "stand-ins", "/private/var/empty", "/System/Library/AppPlaceholders");
 +	}
 +	gts7l_mount_data(p, (user_addr_t)scratch_addr);
++	/* Only now does the data volume cover the real place of the apps. */
++	extern void gts7l_shown_check(void);  /* vfs_syscalls.c */
++	gts7l_shown_check();
  #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
  	boot_progress_stage("Data mount enter");
