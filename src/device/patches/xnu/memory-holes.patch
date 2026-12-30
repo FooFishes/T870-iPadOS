@@ -20,7 +20,7 @@
  
  /*
   * Bounds of the kernelcache; used for accounting.
-@@ -1483,6 +1496,93 @@
+@@ -1483,6 +1496,126 @@
  
  SECURITY_READ_ONLY_LATE(static unsigned int) ptov_index = 0;
  
@@ -36,6 +36,22 @@
 +		}
 +	}
 +	return false;
++}
++
++/* True when no page of [base, end) that the kernel manages is left outside the holes. */
++static bool
++arm_vm_memory_covered(uint64_t base, uint64_t end)
++{
++	pmap_paddr_t from = MAX(base, (uint64_t)gPhysBase), hole, hole_end;
++	const pmap_paddr_t to = MIN(end, (uint64_t)(gPhysBase + mem_size));
++
++	while (from < to) {
++		if (!arm_vm_memory_hole(from, &hole, &hole_end) || hole > from) {
++			return false;
++		}
++		from = hole_end;
++	}
++	return true;
 +}
 +
 +/* Bytes of holes at or above pa. */
@@ -59,6 +75,7 @@
 +	DTEntry chosen;
 +	const uint8_t *list = NULL;
 +	unsigned int list_size;
++	uint64_t listed = 0;
 +
 +	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
 +	    SecureDTGetProperty(chosen, "darwinboot-memory-excluded", (void const **)&list, &list_size) != kSuccess) {
@@ -73,6 +90,7 @@
 +
 +		memcpy(&base, list + at, sizeof(base));         /* only aligned to 4 bytes */
 +		memcpy(&size, list + at + 8, sizeof(size));
++		listed += size;
 +		if (size == 0 || base >= last || base + size <= gPhysBase) {
 +			continue;
 +		}
@@ -94,15 +112,30 @@
 +			memory_holes[kept++] = memory_holes[i];
 +		}
 +	}
-+	/*
-+	 * A window of more than 4 GiB always spans the dump area. Without a list the kernel would hand out memory that
-+	 * the firmware still uses, and corrupt something much later.
-+	 */
-+	if (kept == 0 && mem_size > 0x100000000ULL) {
-+		panic("0x%llx bytes of memory and no list of the reserved parts", (unsigned long long)mem_size);
-+	}
 +	memory_hole_count = kept;
 +	memory_hole_bytes = arm_vm_memory_hole_bytes(gPhysBase);
++
++	/*
++	 * With an entry missing the kernel would hand out memory that the firmware still uses, or that does not exist,
++	 * and corrupt something much later. Two independent checks: DarwinBoot also passes the number of usable bytes in
++	 * the boot arguments, and board.toml names the ranges of this board that must never be used.
++	 */
++	if (mem_size > 0x100000000ULL && args->memSizeActual != args->memSize - listed) {
++		panic("the list of reserved memory is incomplete: 0x%llx of 0x%llx bytes are usable, it leaves 0x%llx",
++		    (unsigned long long)args->memSizeActual, (unsigned long long)args->memSize, (unsigned long long)(args->memSize - listed));
++	}
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
++	    SecureDTGetProperty(chosen, "gts7l-memory-reserved", (void const **)&list, &list_size) == kSuccess) {
++		for (unsigned int at = 0; at + 16 <= list_size; at += 16) {
++			uint64_t base, end;
++
++			memcpy(&base, list + at, sizeof(base));
++			memcpy(&end, list + at + 8, sizeof(end));
++			if (!arm_vm_memory_covered(base, end)) {
++				panic("memory 0x%llx to 0x%llx must not be used, but is not on the list", (unsigned long long)base, (unsigned long long)end);
++			}
++		}
++	}
 +
 +	/* The page tables are built right behind the kernel, in one piece. */
 +	if (kept > 0 && memory_holes[0].base < args->topOfKernelData + mem_size / 64) {
@@ -114,7 +147,7 @@
  #define ROUND_L1(addr) (((addr) + ARM_TT_L1_OFFMASK) & ~(ARM_TT_L1_OFFMASK))
  #define ROUND_TWIG(addr) (((addr) + ARM_TT_TWIG_OFFMASK) & ~(ARM_TT_TWIG_OFFMASK))
  
-@@ -1514,7 +1614,22 @@
+@@ -1514,7 +1647,22 @@
  	assert((temp_ptov_table[ptov_index].va & ARM_PGMASK) == 0);
  	temp_ptov_table[ptov_index].len = round_page(len);
  	pa_offset = temp_ptov_table[ptov_index].va - orig_va;
@@ -138,7 +171,7 @@
  	++ptov_index;
  }
  
-@@ -1945,6 +2060,7 @@
+@@ -1945,6 +2093,7 @@
  	 * to trampoline to KVA. this requires only 3 pages to stay resident.
  	 */
  	first_avail_phys = avail_start = args->topOfKernelData;
@@ -146,7 +179,7 @@
  
  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
  	arm_replace_identity_map();
-@@ -2207,8 +2323,8 @@
+@@ -2207,8 +2356,8 @@
  		flush_mmu_tlb();
  	}
  

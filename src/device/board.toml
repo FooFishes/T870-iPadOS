@@ -129,6 +129,9 @@ owned_memory_excluded_ranges = 64
 owned_memory_floor = "0xc0000000"
 
 [adt.chosen.bytes]
+# 绝不能分配给内核的物理内存，每项是起点和终点（各 8 字节，低字节在前）。引导程序给出的空洞表少了其中任何一段时，内核拒绝启动
+# （patches/xnu/memory-holes.patch）。0x100000000 到 0x10ad00000 是三星转储区，0x280000000 以上没有内存。换内存布局时一起改
+gts7l-memory-reserved = "00000000010000000000d00a010000000000008002000000ffffffffffffffff"
 # iPadOS 两个系统分区的校验记录，由 src/system/make-disk.py 从 Apple 的 IPSW 算出。格式见 package/Gts7lUfs/RootPolicy.h
 gts7l-root-policy = "697061646f732d6f7300000000000000000000000000000004769d262ca04825b443e2e5f88300f200a4160000000000ecca72c2cbb8eaccd757a4558ab4ffa9f575ce4bfcb8fd994d3f0cbea0b931a5697061646f732d73797374656d6f730000000000000000008846fe7829104297af97d59bb6f8fc16004e0c0000000000b28124eebc5278e5771114c522942661e20f4539c2b2aaa16cd23f37e7e7853e"
 # Wi-Fi 地址，占位值。驱动目前每次开机用随机地址，接入系统时再统一。
