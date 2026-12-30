@@ -79,6 +79,14 @@ void mic_link_init(struct mic_link *link, uint64_t buffer, uint32_t period_bytes
   *link = (struct mic_link){.buffer = buffer, .period_bytes = period_bytes, .periods = periods};
 }
 
+static uint32_t next_token(struct mic_link *link, uint32_t token) { return (++link->serial & 0xFFFF) << 16 | token; }
+static uint32_t read_token(const struct mic_link *link, uint32_t index) { return (link->generation & 0xFFFFFF) << 8 | index; }
+
+bool mic_undo_blind(enum mic_step step)
+{
+  return step != MIC_VOTE_MACRO && step != MIC_VOTE_CODEC && step != MIC_MAP && step != MIC_ROUTE_OPEN;
+}
+
 uint32_t mic_request(struct mic_link *link, enum mic_step step, bool undo, uint8_t *out, uint32_t capacity)
 {
   static const uint16_t clocks[] = {0x30C, 0x30D, 0x30B, 0x310};
@@ -140,6 +148,8 @@ uint32_t mic_request(struct mic_link *link, enum mic_step step, bool undo, uint8
   case MIC_OPEN:
     m.service = ASM; m.source_port = m.target_port = SESSION_PORT; m.opcode = undo ? ASM_CLOSE : ASM_OPEN_READ;
     if (undo) break;
+    link->generation++;
+    link->lent = 0;
     put32(&w, 0); put32(&w, 0); put32(&w, NO_STREAM_PROCESSING); put32(&w, FORMAT_PCM); put16(&w, BITS); put16(&w, 0);
     break;
   case MIC_ROUTE_OPEN:
@@ -172,6 +182,7 @@ uint32_t mic_request(struct mic_link *link, enum mic_step step, bool undo, uint8
     return 0;
   }
   m.size = (uint32_t)(w.at - body);
+  m.token = next_token(link, m.token);
   uint32_t length = w.full ? 0 : apr_encode(out, capacity, &m);
   link->service = m.service;
   link->token = m.token;
@@ -197,7 +208,7 @@ uint32_t mic_ask(struct mic_link *link, unsigned probe, uint8_t *out, uint32_t c
   if (probe >= MIC_PROBES) return 0;
   const struct mic_probe *p = &mic_probes[probe];
   if (p->opcode == AFE_STOP) { put16(&w, PORT); put16(&w, 0); }
-  struct apr_message m = {.kind = KIND_COMMAND, .service = p->service, .token = 0x100 + probe, .opcode = p->opcode,
+  struct apr_message m = {.kind = KIND_COMMAND, .service = p->service, .token = next_token(link, 0x100 + probe), .opcode = p->opcode,
                           .payload = body, .size = (uint32_t)(w.at - body)};
   uint32_t length = apr_encode(out, capacity, &m);
   link->service = m.service;
@@ -207,7 +218,7 @@ uint32_t mic_ask(struct mic_link *link, unsigned probe, uint8_t *out, uint32_t c
   return length;
 }
 
-uint32_t mic_read(const struct mic_link *link, uint32_t index, uint8_t *out, uint32_t capacity)
+uint32_t mic_read(struct mic_link *link, uint32_t index, uint8_t *out, uint32_t capacity)
 {
   uint8_t body[20];
   struct writer w = {body, body + sizeof(body), false};
@@ -216,8 +227,15 @@ uint32_t mic_read(const struct mic_link *link, uint32_t index, uint8_t *out, uin
   put32(&w, (uint32_t)address); put32(&w, (uint32_t)(address >> 32));
   put32(&w, link->map_handle); put32(&w, link->period_bytes); put32(&w, index);
   struct apr_message m = {.kind = KIND_COMMAND, .service = ASM, .source_port = SESSION_PORT, .target_port = SESSION_PORT,
-                          .token = index, .opcode = ASM_READ, .payload = body, .size = sizeof(body)};
-  return apr_encode(out, capacity, &m);
+                          .token = read_token(link, index), .opcode = ASM_READ, .payload = body, .size = sizeof(body)};
+  uint32_t length = apr_encode(out, capacity, &m);
+  if (length) link->lent |= 1u << index;
+  return length;
+}
+
+void mic_read_failed(struct mic_link *link, uint32_t generation, uint32_t index)
+{
+  if (generation == link->generation && index < link->periods) link->lent &= ~(1u << index);
 }
 
 enum mic_event mic_receive(struct mic_link *link, const void *data, uint32_t size, uint32_t *index, uint32_t *bytes)
@@ -230,10 +248,14 @@ enum mic_event mic_receive(struct mic_link *link, const void *data, uint32_t siz
     // 状态、地址（两个字）、映射编号、数据长度、偏移、时间（两个字）、标志、帧数、序号
     if (m.size < 24) { link->strange++; return MIC_NOTHING; }
     uint64_t address = second | (uint64_t)get32(m.payload + 8) << 32;
-    uint32_t length = get32(m.payload + 16), offset = get32(m.payload + 20);
-    if (m.token >= link->periods || address != link->buffer + (uint64_t)m.token * link->period_bytes ||
+    uint32_t length = get32(m.payload + 16), offset = get32(m.payload + 20), n = m.token & 0xFF;
+    if (n < link->periods && m.token != read_token(link, n)) { link->stale++; return MIC_NOTHING; }
+    if (n >= link->periods || !(link->lent >> n & 1)) { link->strange++; return MIC_NOTHING; }
+    // 从这里起这一段回到我们手里，内容不对也一样
+    link->lent &= ~(1u << n);
+    if (address != link->buffer + (uint64_t)n * link->period_bytes ||
         first != 0 || offset > link->period_bytes || length > link->period_bytes - offset) { link->strange++; return MIC_NOTHING; }
-    *index = m.token;
+    *index = n;
     *bytes = offset ? 0 : length;     // 数据总是从头开始；不是时按没有数据处理
     return MIC_FILLED;
   }
@@ -264,7 +286,7 @@ enum mic_event mic_receive(struct mic_link *link, const void *data, uint32_t siz
   if (m.size < 4) { link->strange++; return MIC_NOTHING; }
   switch (m.opcode) {
   case CORE_STATE: link->adsp_state = first; link->status = first ? 0 : 0xFFFFFFFF; break;
-  case AFE_VOTED: link->vote[link->token - 1 - MIC_VOTE_MACRO] = first; break;
+  case AFE_VOTED: link->vote[(link->token & 0xFFFF) - 1 - MIC_VOTE_MACRO] = first; break;
   case ASM_MAPPED: link->map_handle = first; link->status = first ? 0 : 0xFFFFFFFF; break;
   case ADM_OPENED:
     if (m.size < 8) { link->strange++; return MIC_NOTHING; }

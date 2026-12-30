@@ -67,7 +67,7 @@ void logChannel(const char *when) {
 }
 
 void receive(void *, const void *data, size_t size) {
-  uint32_t index = 0, bytes = 0, length = 0;
+  uint32_t index = 0, bytes = 0, length = 0, generation = 0;
   uint8_t next[APR_MAX_MESSAGE];
   IOLockLock(lock);
   const uint32_t strange = session.strange;
@@ -78,6 +78,7 @@ void receive(void *, const void *data, size_t size) {
   if (use) {
     filled++;
     if (bytes != periodBytes) shortPeriods++;
+    generation = session.generation;
     length = mic_read(&session, index, next, sizeof(next));
   }
   const uint32_t number = received++;
@@ -88,20 +89,26 @@ void receive(void *, const void *data, size_t size) {
   int16_t samples[periodFrames * AUDIO_CHANNELS];
   barrier();
   memcpy(samples, static_cast<const uint8_t *>(window->getBytesNoCopy()) + index * periodBytes, sizeof(samples));
-  // 取走以后马上把这一段还给 ADSP
-  send(next, length);
+  // 取走以后马上把这一段还给 ADSP。还不回去就少一段，少得太多时由 watch() 重新开始
+  const bool returned = send(next, length);
   const uint32_t frames = bytes / (AUDIO_CHANNELS * sizeof(int16_t));
+  bool changed = false;
+  uint32_t channel = 0;
   IOLockLock(lock);
-  audio_level_add(&level, samples, frames);
-  const bool changed = audio_pick_update(&pick, samples, frames);
-  const uint32_t channel = pick.channel;
+  if (!returned) mic_read_failed(&session, generation, index);
+  // 上面发送时可能等过，其间录音可能已经停止，甚至又开始了一次。交出去时仍持有锁，停止以后就不会再有旧的声音
+  if (streaming && generation == session.generation) {
+    audio_level_add(&level, samples, frames);
+    changed = audio_pick_update(&pick, samples, frames);
+    channel = pick.channel;
+    if (sink) sink(sinkContext, samples + channel, frames);
+  }
   IOLockUnlock(lock);
   if (changed) LOG("the other microphone is silent, iPadOS now gets the %s microphone", names[channel]);
-  if (sink) sink(sinkContext, samples + channel, frames);
 }
 
 // 发出已经写好的命令并等待回答，最多 1 秒。结果在 session 里
-enum class Reply { notSent, none, given };
+enum class Reply { notSent, none, refused, given };
 Reply exchange(const uint8_t *request, uint32_t size) {
   const bool gone = !send(request, size);
   uint64_t deadline;
@@ -114,19 +121,19 @@ Reply exchange(const uint8_t *request, uint32_t size) {
   return gone ? Reply::notSent : answered ? Reply::given : Reply::none;
 }
 
-bool command(enum mic_step step, bool undo = false) {
+Reply command(enum mic_step step, bool undo = false) {
   uint8_t request[APR_MAX_MESSAGE];
   IOLockLock(lock);
   const uint32_t size = mic_request(&session, step, undo, request, sizeof(request));
   IOLockUnlock(lock);
-  if (!size) return undo;                        // 这一步不需要撤销
+  if (!size) return undo ? Reply::given : Reply::notSent;      // 这一步不需要撤销
   const Reply reply = exchange(request, size);
   const bool done = reply == Reply::given && !session.status;
   if (!done) {
     LOG("%s%s: %s, status %x", undo ? "undo " : "", mic_step_name(step), reply == Reply::notSent ? "NOT sent" : reply == Reply::given ? "REFUSED" : "NO answer", session.status);
     if (sent > logged) logMessage("the request was", request, size);
   }
-  return done;
+  return done ? Reply::given : reply == Reply::given ? Reply::refused : reply;
 }
 
 // ---- 哪些服务在运行 ----
@@ -323,23 +330,46 @@ void undo(int last) {
   }
 }
 
+// 把全部缓冲区交给 ADSP，之后才能开始。有一段发不出去就不算成功：链路断了，录不到声音
+bool lend() {
+  IOLockLock(lock);
+  filled = shortPeriods = 0;
+  pick.level = {};
+  streaming = true;
+  IOLockUnlock(lock);
+  for (uint32_t i = 0; i < periods; i++) {
+    uint8_t request[APR_MAX_MESSAGE];
+    IOLockLock(lock);
+    const uint32_t size = mic_read(&session, i, request, sizeof(request));
+    IOLockUnlock(lock);
+    if (!send(request, size)) { LOG("period %u NOT sent", i); return false; }
+  }
+  return true;
+}
+
+// ADSP 说开始了不等于有声音。第一段正常在 10 毫秒后写满，等 1 秒还没有就是没有
+bool hear() {
+  for (unsigned waited = 0; waited < 1000; waited += 10) {
+    IOLockLock(lock);
+    const bool some = filled != 0;
+    IOLockUnlock(lock);
+    if (some) return true;
+    IOSleep(10);
+  }
+  LOG("NO sound within a second after the start, %u strange %u stale", session.strange, session.stale);
+  return false;
+}
+
 // 走到 last 为止。失败时撤销已经完成的步骤
 bool advance(int last) {
   for (int step = MIC_VOTE_MACRO; step <= last; step++) {
     if (step == MIC_CODEC_READY) codec.start();
-    if (step == MIC_RUN) {
-      IOLockLock(lock);
-      filled = shortPeriods = 0;
-      pick.level = {};
-      streaming = true;
-      IOLockUnlock(lock);
-      for (uint32_t i = 0; i < periods; i++) {
-        uint8_t request[APR_MAX_MESSAGE];
-        send(request, mic_read(&session, i, request, sizeof(request)));
-      }
-    }
-    if (!command(static_cast<enum mic_step>(step))) { undo(step - 1); return false; }
+    if (step == MIC_RUN && !lend()) { undo(step - 1); return false; }
+    const Reply reply = command(static_cast<enum mic_step>(step));
+    // 没有回答的那一步可能其实做成了，不撤销它，下一次就会因为“已经打开”而失败
+    if (reply != Reply::given) { undo(reply == Reply::none && mic_undo_blind(static_cast<enum mic_step>(step)) ? step : step - 1); return false; }
   }
+  if (last == MIC_RUN && !hear()) { undo(last); return false; }
   return true;
 }
 
@@ -434,44 +464,53 @@ void rehearse() {
   undo(MIC_RUN);
 }
 
-// 等系统改变主意。录音的前 30 秒每 5 秒记一次音量
-bool waitForChange(bool on) {
-  unsigned reports = on ? 6 : 0;
+// 系统还要录音时等 milliseconds，返回它是否仍然要
+bool stay(uint32_t milliseconds) {
+  uint64_t deadline;
+  clock_interval_to_deadline(milliseconds, kMillisecondScale, &deadline);
   IOLockLock(lock);
-  while (wanted == on) {
-    if (!reports) { IOLockSleep(lock, &wanted, THREAD_UNINT); continue; }
-    uint64_t deadline;
-    clock_interval_to_deadline(5, kSecondScale, &deadline);
-    if (IOLockSleepDeadline(lock, &wanted, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) continue;
-    reports--;
-    IOLockUnlock(lock);
-    logStream("recording");
-    IOLockLock(lock);
-  }
-  const bool next = wanted;
+  while (wanted && IOLockSleepDeadline(lock, &wanted, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {}
+  const bool still = wanted;
   IOLockUnlock(lock);
-  return next;
+  return still;
+}
+
+// 等到系统不录了，返回 true。每秒看一次是否还有声音送来，一秒没有新的，或者大半缓冲区没能还给 ADSP，就返回 false。
+// 前 30 秒每 5 秒记一次音量
+bool watch(unsigned *lasted) {
+  uint32_t before = 0;
+  for (unsigned seconds = 0;; seconds++) {
+    *lasted = seconds;
+    if (seconds && seconds <= 30 && seconds % 5 == 0) logStream("recording");
+    if (!stay(1000)) return true;
+    IOLockLock(lock);
+    const uint32_t now = filled, lent = static_cast<uint32_t>(__builtin_popcount(session.lent));
+    IOLockUnlock(lock);
+    if (now == before || lent < periods / 2) { LOG("sound stopped arriving after %u periods, %u of %u buffers at the audio processor", now, lent, periods); return false; }
+    before = now;
+  }
 }
 
 [[noreturn]] void serve(void *, wait_result_t) {
-  bool on = false;
+  unsigned failures = 0;
   for (;;) {
-    if (waitForChange(on)) {
-      clearLevel();
-      const bool ok = advance(MIC_RUN);
-      LOG("recording %s", ok ? "started" : "FAILED");
-      on = true;
-      if (!ok) {                                 // 等系统停止之后才再试
-        IOLockLock(lock);
-        while (wanted) IOLockSleep(lock, &wanted, THREAD_UNINT);
-        IOLockUnlock(lock);
-        on = false;
-      }
-    } else {
+    IOLockLock(lock);
+    while (!wanted) { failures = 0; IOLockSleep(lock, &wanted, THREAD_UNINT); }
+    IOLockUnlock(lock);
+    clearLevel();
+    const bool ok = advance(MIC_RUN);
+    LOG("recording %s", ok ? "started" : "FAILED");
+    if (ok) {
+      unsigned lasted;
+      const bool asked = watch(&lasted);
+      if (asked || lasted >= 10) failures = 0;   // 录了一阵才断的，重新计数
       logStream("stopping");
       undo(MIC_RUN);
-      on = false;
+      if (asked) continue;
     }
+    // 系统还在录，它自己不会再要求一次，所以由这里重试：先隔半秒，一次比一次久，最长 32 秒。
+    // 其间系统录到的是静音（AudioRing.h）
+    if (stay(500u << min(failures, 6u))) LOG("starting again, %u failures before", ++failures);
   }
 }
 }  // namespace
