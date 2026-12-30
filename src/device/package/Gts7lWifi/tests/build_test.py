@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """build-gts7l-wifi.py 的增量编译：改动任何一个用到的文件，都要重新编译受影响的目标，而且只重新编译这些。
+缺少组件或固件时要停下，除非写明 WIRELESS=none；蓝牙的 build-gts7l-bluetooth.py 同样。
 上游组件是现做的，每个源文件只有几行。由 run.sh 运行；也可以给出另一份脚本：build_test.py <脚本>"""
+import contextlib
 import importlib.util
+import io
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -10,7 +15,7 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(sys.argv.pop(1) if len(sys.argv) > 1 and sys.argv[1].endswith('.py') else Path(__file__).resolve().parents[3] / 'scripts/build-gts7l-wifi.py')
-XCRUN = '#!/bin/bash\nshift\nif [ "$1" = --version ]; then echo "$FAKE_VERSION"; exit; fi\nexec clang "$@"\n'
+XCRUN = '#!/bin/bash\n[ "$1" != ar ] || exec "$@"\nshift\nif [ "$1" = --version ]; then echo "$FAKE_VERSION"; exit; fi\nexec clang "$@"\n'
 
 
 def write(path, text):
@@ -96,6 +101,13 @@ class Incremental(unittest.TestCase):
         self.assertEqual(self.build(), everything)
         (self.m.OUT / 'linux/src-lx_b.o').unlink()
         self.assertEqual(self.build(), {'src-lx_b'})
+        target = self.m.OUT / 'linux/src-lx_a.o'
+        whole = target.read_bytes()
+        for damage in (lambda: target.write_bytes(b''), lambda: target.write_bytes(whole[:-8]), lambda: target.with_suffix('.d').write_bytes(b'')):
+            damage()
+            self.build()
+            self.assertEqual(target.read_bytes(), whole)
+            self.assertEqual(self.build(), set())
 
     def test_component_moved(self):
         self.build()
@@ -113,6 +125,75 @@ class Incremental(unittest.TestCase):
         write(self.c / 'tools/sources.txt', 'src/lx_a.c\n')
         self.build()
         self.assertFalse((self.m.OUT / 'linux/src-lx_b.o').exists())
+
+
+class Complete(Incremental):
+    """完整运行一次脚本。Mach-O 的检查和本机的 C++ 换成假的，只看缺少东西时的做法。"""
+    test_only_what_changed = test_compiler_and_lost_objects = test_component_moved = test_removed_source = None
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(os.environ.update, {k: v for k, v in os.environ.items() if k in ('IPADOS', 'UNIXNU_DEVICE', 'WIRELESS')})
+        os.environ.update(IPADOS=str(self.d / 'repo'))
+        for name in ('UNIXNU_DEVICE', 'WIRELESS'):
+            os.environ.pop(name, None)
+        (self.c / 'out/mac80211').mkdir()
+        write(self.d / 'own/WifiMemory.c', 'int own_memory;\n')
+        self.firmware = self.d / 'repo/t870/firmware'
+        for name in ('wifi/qca6390/amss20.bin', 'wifi/qca6390/m3.bin', 'wifi/qca6390/bdwlan.elf', 'wifi/qca6390/regdb.bin', 'bt/htbtfw20.tlv', 'bt/htnv20.bin'):
+            write(self.firmware / name, name)
+
+    def run_script(self, module, archive):
+        """返回 (错误, 静态库里的文件)。"""
+        fake = types.SimpleNamespace(compile_object=lambda _, source, target, *flags: write(target, 'x'), compile_core=lambda source, target: write(target, 'x'),
+                                     object_symbols=lambda data: (None, []))
+        module.load = lambda name: fake
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                module.main()
+        except SystemExit as error:
+            return str(error), None if not archive.exists() else 'stale'
+        return None, subprocess.run(['ar', 't', archive], capture_output=True, text=True, check=True).stdout.split()
+
+    def wifi(self):
+        return self.run_script(self.m, self.m.OUT / 'libGts7lWifi.a')
+
+    def test_wifi_parts(self):
+        error, files = self.wifi()
+        self.assertIsNone(error)
+        self.assertIn('ath11k-core.o', files)
+        for name in ('amss20.bin', 'regdb.bin'):
+            for damage in (lambda p: p.write_bytes(b''), Path.unlink):
+                with self.subTest(name):
+                    damage(self.firmware / 'wifi/qca6390' / name)
+                    error, files = self.wifi()
+                    self.assertIn(name, error or '')
+                    self.assertIsNone(files)
+            write(self.firmware / 'wifi/qca6390' / name, name)
+        shutil.rmtree(self.c / 'out/mac80211')
+        error, files = self.wifi()
+        self.assertIn('WIRELESS=none', error or '')
+        self.assertIsNone(files)
+
+    def test_without_wireless(self):
+        os.environ['WIRELESS'] = 'none'                      # 有组件也不用
+        error, files = self.wifi()
+        self.assertEqual((error, sorted(files)), (None, ['NetworkStack.o', 'none.o']))
+
+    def test_bluetooth_firmware(self):
+        def bluetooth():
+            spec = importlib.util.spec_from_file_location('build_bluetooth', SCRIPT.with_name('build-gts7l-bluetooth.py'))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            module.OUT = self.d / 'bluetooth'
+            return self.run_script(module, module.OUT / 'libGts7lBluetooth.a')
+        self.assertEqual(bluetooth()[0], None)
+        (self.firmware / 'bt/htnv20.bin').unlink()
+        error, files = bluetooth()
+        self.assertIn('htnv20.bin', error or '')
+        self.assertIsNone(files)
+        os.environ['WIRELESS'] = 'none'
+        self.assertIn('firmware.o', bluetooth()[1])
 
 
 if __name__ == '__main__':

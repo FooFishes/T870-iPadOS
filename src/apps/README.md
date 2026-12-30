@@ -46,7 +46,8 @@
   - `macho_scan.c/.h` —— 设备上的校验核心（纯 C）：arm64 + 有签名 + 非 cryptid=1。主机测试
     `tests/macho_scan_test.c` 6 项全过（gcc `-fsanitize=address,undefined -Werror`）。
   - `import_file.c/.h` —— 把 .ipa 复制进 `/var/mobile/Media/Install`（纯 C）：先写临时文件，核对后再改名，
-    所以失败、空间不足或取消时原来的同名文件不变。主机测试 `tests/import_file_test.c`。
+    所以失败、空间不足或取消时原来的同名文件不变。改名前的一刻是提交点：之前都能取消；之后显示“已经导入”，
+    取消只会不再安装。安装功能本身还没有写。主机测试 `tests/import_file_test.c`。
   - `InstallerApp.m` —— 界面与文档接收；复制在后台进行，可以取消。安装动作委托给后端
     `Gts7lInstallIPA`（待实现，见上）；没有后端时如实显示“这个版本还没有安装功能”。
   - `Info.plist` / `Installer.entitlements` —— 文档类型与受限授权（语法已校验）。

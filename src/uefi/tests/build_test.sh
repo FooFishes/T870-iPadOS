@@ -7,15 +7,15 @@ src=$(cd "${1:-$here/../..}" && pwd)
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 total=0 failed=0
 export HOME=$work/home IPADOS=$work/repo CALLS=$work/calls
-unset WORK CORE UEFI VENV OUT_DIR PLUGIN CLOCK_OFFSET UNIXNU_DEVICE
+unset WORK CORE UEFI VENV OUT_DIR PLUGIN CLOCK_OFFSET UNIXNU_DEVICE WIRELESS
 core=$HOME/unixnu/UniXNU out=$HOME/unixnu/boot plugin=$HOME/unixnu/metal/out/NativeAdrenoMetal.bundle
 build=$core/out/gts7lwifi/ipados-17.7.11-21H461/gts7lwifi
 
-mkdir -p "$IPADOS"/{src/device,src/metal,src/kernel/patches,t870/firmware/boot} "$core"/{scripts,out/ipsw/21H461} \
+mkdir -p "$IPADOS"/{src/device/{dts,package},src/metal,src/kernel/patches,t870/firmware/boot} "$core"/{scripts,out/ipsw/21H461} \
   "$build"/{kernel,payload,boot} "$HOME"/unixnu/{Mu-Silicium/Resources/Configs,uefi-venv/bin} "$plugin"
-cp -r "$src/uefi" "$IPADOS/src/"; cp "$src/device/board.toml" "$IPADOS/src/device/"
+cp -r "$src/uefi" "$src/kernel" "$IPADOS/src/"; cp "$src/device/board.toml" "$IPADOS/src/device/"
 echo patch > "$IPADOS/src/kernel/patches/one.patch"; echo dtb > "$IPADOS/t870/firmware/boot/base.dtb"
-echo kernel > "$build/kernel/kernel.macho"; echo plugin > "$plugin/code"
+echo plugin > "$plugin/code"; echo driver > "$IPADOS/src/device/package/driver.c"; echo dts > "$IPADOS/src/device/dts/a.dts"
 touch "$core"/out/ipsw/21H461/044-760{34,40}-038.dmg.trustcache
 echo 'import sys; open(sys.argv[2], "w").write("trust")' > "$IPADOS/src/metal/trust.py"
 echo 'import sys; open(sys.argv[1], "w").write(" ".join(p.rsplit("/", 1)[1] for p in sys.argv[2:]))' > "$core/scripts/bundle-ipsw-trust.py"
@@ -31,23 +31,30 @@ cat > "$core/unixnu" <<'U'
 #!/bin/bash
 case "$1 ${2:-}" in
   defconfig*) ;;
+  "build kernel")
+    [ -z "${KERNEL_FAILS:-}" ] || exit 1
+    python3 "$HERE/fake_kernel.py" "$BUILD_AT/kernel/kernel.macho" ${WITHOUT:-} ;;
   "build firmware") echo firmware >> "$CALLS" ;;
   "build payload")
     echo payload >> "$CALLS"
     [ -z "${PAYLOAD_FAILS:-}" ] || { echo "payload error"; exit 1; }
     python3 - "${UNIXNU_DEVICE:-$IPADOS/src/device}/board.toml" "$BUILD_AT/payload/payload" <<'P'
-import json, os, sys, tomllib
+import hashlib, json, os, sys, tomllib
 line = " ".join(tomllib.load(open(sys.argv[1], "rb"))["payload"]["kernel_args"]) + os.environ.get("PACK_EXTRA", "")
-json.dump({"kernel_args": line}, open(sys.argv[2] + ".json", "w")); open(sys.argv[2] + ".img", "w").write(line)
+kernel = os.environ.get("KERNEL_IS") or hashlib.sha256(open(os.environ["BUILD_AT"] + "/kernel/kernel.macho", "rb").read()).hexdigest()
+json.dump({"kernel_args": line, "kernel_sha256": kernel}, open(sys.argv[2] + ".json", "w")); open(sys.argv[2] + ".img", "w").write(line)
 P
     ;;
-  bootimg*) cp "$BUILD_AT/payload/payload.img" "$BUILD_AT/boot/boot.img"; echo packed ;;
+  bootimg*) cp "$BUILD_AT/payload/payload.img" "$BUILD_AT/boot/boot.img"; echo "  \"fd_sha256\": \"12ab$(date +%N)\"," > "$BUILD_AT/boot/boot.json"; echo packed ;;
   *) exit 9 ;;
 esac
 U
 chmod +x "$HOME/unixnu/uefi-venv/bin/git" "$core/unixnu"
-export BUILD_AT=$build
+export BUILD_AT=$build HERE=$here
 
+# 用真正的 src/kernel/build.sh，只有 unixnu 是假的。参数是这个内核里没有的内容
+kernel() { mkdir -p "$IPADOS/third-party/xnu-listings"; touch "$IPADOS/third-party/xnu-listings/xnu-a.json"; WITHOUT="$*" PATH=$HOME/unixnu/uefi-venv/bin:$PATH bash "$IPADOS/src/kernel/build.sh" build > "$work/kernel.txt" 2>&1; }
+kernel || { cat "$work/kernel.txt"; exit 1; }
 run() { status=0; : > "$CALLS"; rm -rf "$out"; bash "$IPADOS/src/uefi/build.sh" "$@" > "$work/out" 2>&1 < /dev/null || status=$?; }
 expect() { local what=$1; shift; total=$((total + 1)); if ! "$@"; then failed=$((failed + 1)); echo "失败：$what"; sed 's/^/    /' "$work/out" | tail -5; fi; }
 ok() { [ $status = 0 ] && [ -s "$out/boot.img" ]; }
@@ -94,6 +101,40 @@ UNPATCHED=1 run daily
 expect "补丁没有打上" refused
 HEAD_IS=0123456789 run daily
 expect "固件源码的版本不对" refused
+# 日用镜像：启动参数打开的功能，内核里都要真的有
+for part in =wifi.amss wifi.m3 =bluetooth.settings gpu.sqe =dsp.adsp dsp.files; do
+  kernel "$part"; run daily
+  expect "日用镜像缺少 $part" refused
+  expect "缺少 $part 在编译固件之前发现" early
+  expect "说明缺少的是 $part" grep -q "${part#=}" "$work/out"
+done
+kernel dsp.files; run boot '"gts7l-dsp=8"'
+expect "测试镜像缺少固件时照样打包" ok
+expect "测试镜像缺少固件时有提醒" grep -q "注意：.*dsp.files" "$work/out"
+kernel wifi.{amss,m3,board,regdb} =bluetooth.patch =bluetooth.settings; run daily
+expect "没有无线驱动的内核不能做日用镜像" refused
+WIRELESS=none run daily
+expect "写明不要无线" ok
+expect "不要无线时不打开这两个驱动，其余参数都在" eval '! has gts7l-wifi=1 && ! has gts7l-bluetooth=2 && has gts7l-gpu=10 && has gts7l-cpufreq=6 && has gts7l-restart-menu=1'
+kernel
+echo changed > "$IPADOS/src/device/package/driver.c"; run daily
+expect "内核编译之后又改了驱动" refused
+kernel; run daily
+expect "重新编译之后" ok
+KERNEL_FAILS=1 kernel || true; run daily
+expect "最近一次编译内核失败，留下的是旧内核" refused
+kernel
+KERNEL_IS=0123 run daily
+expect "载荷里的不是这个内核" refused
+run daily; cp "$out/boot.img" "$work/a.img"; cp "$out/boot.manifest" "$work/a.manifest"
+expect "清单里有驱动的固件、内核的源码和 UEFI" eval 'listed "^内含 wifi.amss 81 [0-9a-f]" && listed "^源码 内核 [0-9a-f]" && listed "^UEFI 12ab" && listed "^构建 [0-9a-f]"'
+same() { python3 -B "$IPADOS/src/uefi/manifest.py" same "$work/a.img" "$out/boot.img" > "$work/out" 2>&1; }
+run boot '"autoreset=300", "gts7l-ufs=2"'
+expect "只换启动参数的两份镜像是同一次构建" same
+echo again > "$IPADOS/src/device/package/driver.c"; kernel dsp.slpi; run boot '"autoreset=300"'
+expect "换了内核就不是同一次构建" eval '! same'
+kernel
+
 mv "$build/kernel/kernel.macho" "$work/kernel"; run daily; mv "$work/kernel" "$build/kernel/kernel.macho"
 expect "没有内核" refused
 PAYLOAD_FAILS=1 run daily

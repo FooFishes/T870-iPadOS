@@ -1,6 +1,6 @@
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -13580,6 +13580,47 @@
+@@ -13580,6 +13580,89 @@
  	return error;
  }
  
@@ -12,21 +12,29 @@
 + */
 +static struct {
 +	const char *source, *point;
++	uint64_t number;	/* of the folder itself, on that volume */
++	int volume;
 +} gts7l_shown[4];
 +
-+void gts7l_shown_add(const char *source, const char *point);
-+void
-+gts7l_shown_add(const char *source, const char *point)
++/* Without a record, programs inside do not find their own files. The caller reports the result. */
++int gts7l_shown_add(const char *source, const char *point, int volume, uint64_t number);
++int
++gts7l_shown_add(const char *source, const char *point, int volume, uint64_t number)
 +{
 +	/* The answer replaces the path in the caller's buffer, so it must not be longer. */
-+	for (size_t i = 0; i < 4 && strlen(point) <= strlen(source); i++) {
++	if (strlen(point) > strlen(source)) {
++		return ENAMETOOLONG;
++	}
++	for (size_t i = 0; i < 4; i++) {
 +		if (gts7l_shown[i].source == NULL) {
 +			gts7l_shown[i].point = point;
++			gts7l_shown[i].volume = volume;
++			gts7l_shown[i].number = number;
 +			gts7l_shown[i].source = source;
-+			return;
++			return 0;
 +		}
 +	}
-+	printf("gts7l: %s keeps its path below /private/var, programs inside will not find their own files\n", point);
++	return ENOSPC;
 +}
 +
 +/* length counts the terminating NUL. The new path is never longer than the old one. */
@@ -45,10 +53,44 @@
 +	}
 +}
 +
++/*
++ * Looks up each recorded folder in both ways: by number, as dyld does, where the answer must be the place it is shown at,
++ * and by that place, which must belong to the same volume. ESTALE stands for a wrong answer. The number is not compared
++ * by path, because the root of a bindfs mount always reports 2.
++ */
++void gts7l_shown_check(void);
++void
++gts7l_shown_check(void)
++{
++	vfs_context_t ctx = vfs_context_current();
++	char *path = zalloc(ZV_NAMEI);
++
++	for (size_t i = 0; i < 4 && gts7l_shown[i].source != NULL; i++) {
++		const char *point = gts7l_shown[i].point;
++		vnode_t found = NULLVP;
++		int length = 0;
++		int by_number = fsgetpath_internal(ctx, gts7l_shown[i].volume, gts7l_shown[i].number, MAXPATHLEN, path, 0, &length);
++		int by_path = vnode_lookup(point, 0, &found, ctx);
++
++		if (by_number == 0 && strcmp(path, point) != 0) {
++			by_number = ESTALE;
++		}
++		if (by_path == 0) {
++			if (vfs_statfs(vnode_mount(found))->f_fsid.val[0] != gts7l_shown[i].volume) {
++				by_path = ESTALE;
++			}
++			vnode_put(found);
++		}
++		printf("gts7l: check %s: by number %s (%d), by path %s (%d)\n", point,
++		    by_number ? "failed" : "correct", by_number, by_path ? "failed" : "correct", by_path);
++	}
++	zfree(ZV_NAMEI, path);
++}
++
  int
  fsgetpath_internal(vfs_context_t ctx, int volfs_id, uint64_t objid,
      vm_size_t bufsize, caddr_t buf, uint32_t options, int *pathlen)
-@@ -13687,6 +13728,8 @@
+@@ -13687,6 +13770,8 @@
  		goto out;
  	}
  

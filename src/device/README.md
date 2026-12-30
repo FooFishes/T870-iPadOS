@@ -55,7 +55,7 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `gts7l-dsp-light=N` | 1 启动传感器处理器之前打开光线传感器的 2.9 V 供电（`ldoa10`，安卓里一直开着，默认）；0 不打开，只记录它的状态，这时找不到光线传感器 |
 | `gts7l-health=1` | 每 2 秒把温度、电量和频率记进 `gts7l-health.txt`。写 2 到 60 时仍然每 2 秒记一条，攒着每 N 秒写一次盘；关机时把剩下的也写完，突然断电最多丢最后 N 秒 |
 | `gts7l-trace=N` | 记录进程号不大于 N 的进程的系统调用 |
-| `gts7l-stuck=名称/名称` | 报告这些程序里停住超过 10、30、90、270 秒的线程和调用栈，用 `src/system/stuck.py` 换成函数名 |
+| `gts7l-stuck=名称/名称` | 报告这些程序里停住超过 10、30、90、270 秒的线程和调用栈，用 `src/system/stuck.py` 换成函数名。最多同时记录 512 个线程，出现 `STUCK table full` 时记录不全 |
 | `gts7l-paths=程序名:文字` | 记录这个程序对路径含这段文字的文件做的调用、结果和调用栈，调用栈同样用 `stuck.py` 解读 |
 | `gts7l-top=N` | 每 N 秒报告占用 CPU 最多的进程，以及内存、压缩和交换文件的用量 |
 | `gts7l-cpufreq=N` | 1 记录 CPU 频率表和实测频率；2 另外切到最高频；3 三级缓存也切到最高频；4 启动后处理器改为跟随负载；5 三级缓存也跟随；6 内存带宽也跟随，需要 `gts7l-memory-bus=1`。14 到 16 是 4 到 6 的模拟，不碰硬件，模拟器只能用这几个 |
@@ -87,7 +87,7 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 
 ## Wi‑Fi 驱动的来源
 
-硬件驱动是 Linux 的 ath11k、mac80211 和 cfg80211（GPL‑2.0 或 ISC），由上游组件 `Ath12kWifi` 的兼容层接到 XNU。这些源码不在本仓库里，编译时从上游组件的下载目录读取；没有它们时照样能编译，只是没有 Wi‑Fi。对 ath11k 的改动写在 `scripts/build-gts7l-wifi.py` 的 `CHANGES` 里，编译时套用，不改动下载的文件。**带有 Wi‑Fi 的内核包含 GPL 代码，和苹果的内核组件链接在一起，只能自己使用，不能分发。**
+硬件驱动是 Linux 的 ath11k、mac80211 和 cfg80211（GPL‑2.0 或 ISC），由上游组件 `Ath12kWifi` 的兼容层接到 XNU。这些源码不在本仓库里，编译时从上游组件的下载目录读取；没有它们时会停下，写明 `WIRELESS=none` 才编译没有无线的内核。对 ath11k 的改动写在 `scripts/build-gts7l-wifi.py` 的 `CHANGES` 里，编译时套用，不改动下载的文件。**带有 Wi‑Fi 的内核包含 GPL 代码，和苹果的内核组件链接在一起，只能自己使用，不能分发。**
 
 固件（`amss.bin`、`m3.bin`、`board.bin`）取自平板自己的分区备份，放在 `t870/firmware/wifi/qca6390`，不在仓库里。
 
@@ -95,7 +95,7 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 
 ## 蓝牙固件
 
-固件 `htbtfw20.tlv` 和设置 `htnv20.bin` 取自平板自己的分区备份，放在 `t870/firmware/bt`，不在仓库里；没有它们时照样能编译，只是没有蓝牙。协议部分和整个驱动（串口和芯片是模拟的）用 `package/Gts7lBluetooth/tests/run.sh` 检查。
+固件 `htbtfw20.tlv` 和设置 `htnv20.bin` 取自平板自己的分区备份，放在 `t870/firmware/bt`，不在仓库里；没有它们时会停下，写明 `WIRELESS=none` 才编译没有无线的内核。协议部分和整个驱动（串口和芯片是模拟的）用 `package/Gts7lBluetooth/tests/run.sh` 检查。
 
 ## 协处理器
 
