@@ -120,7 +120,7 @@ public:
       memcpy(text, a->structureInput, size);
       text[size] = 0;
       for (uint32_t i = 0; i < size; i++) if (text[i] < 32 || text[i] > 126) text[i] = '?';
-      IOLog("camera plug-in: %s\n", text);
+      IOLog("camera plug-in: %.235s\n", text);           // 内核日志一行最多 256 字节，超出时连换行也会丢，后面的内容就接在同一行上
       if (n == lineLimit - 1) LOG("the plug-in wrote %u lines, no more", lineLimit);
       return kIOReturnSuccess;
     }

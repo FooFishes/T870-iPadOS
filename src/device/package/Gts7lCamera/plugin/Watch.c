@@ -21,13 +21,21 @@ static bool contains(const char *text, const char *word) {
   return false;
 }
 
+// 与画面无关而又很多的几个来源：谁在前台、温度、耗电、设备何时关闭。错误（16 以上）仍然要写
+static bool noise(const char *text) {
+  static const char *const names[] = {"<<<< FigCaptureDisplayLayoutMonitor", "<<<< FigCaptureThermalMonitor", "<<<< FigCapturePowerLog", "<<<< FigCaptureSourceServer",
+                                      "<<<< FigCaptureClientApplicationStateMonitor", "<<<< BWFigCaptureDeviceVendor", "_UpdateCameraHistory"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) if (contains(text, names[i])) return true;
+  return false;
+}
+
 static void forward(uint8_t type, void *message) {
   static uint32_t lines;
   char *text = os_log_copy_message_string(message);
   if (!text) return;
   // 只要相机的：CMCapture 的每一行都以 <<<< 类名 >>>> 开头。其他内容（声音设备的名称等）不写
   const bool ours = contains(text, "<<<< BW") || contains(text, "<<<< FigCapture") || contains(text, "<<<< FigVideoCapture");
-  if (ours && __atomic_load_n(&lines, __ATOMIC_RELAXED) < 600) {
+  if (ours && (type >= 16 || !noise(text)) && __atomic_load_n(&lines, __ATOMIC_RELAXED) < 600) {
     simplify(text, true);
     if (link_log("os %02x: %.400s", type, text)) __atomic_add_fetch(&lines, 1, __ATOMIC_RELAXED);
   }
