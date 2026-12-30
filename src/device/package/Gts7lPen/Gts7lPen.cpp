@@ -9,6 +9,7 @@
 //   2          另外给芯片供电，并让它离开烧写模式
 //   3          另外打开 I2C 总线，读芯片的型号和坐标范围
 //   4          另外让芯片开始工作，把手写笔交给系统
+//   从 1 级依次做到指定的级。某一级失败就停下，并把自己打开的供电关掉
 //   9          不接触硬件，只向系统登记手写笔，供模拟器和 gts7l-script 使用
 // 启动参数 gts7l-cover：
 //   1          只记录磁铁传感器的变化
@@ -200,6 +201,7 @@ class Wacom {
   Registers interrupt;
   struct pen_tracker tracker = {};
   uint64_t failures = 0, packets = 0;
+  uint32_t failedInARow = 0, railAddress = 0;      // railAddress 不为 0 表示供电是这里打开的
   bool running = false;
 
   bool command(uint8_t value) {
@@ -231,15 +233,15 @@ class Wacom {
   bool turnOn() {
     const Rail before = look("ldoa13", "before");
     if (!before.known) return false;
-    const RpmhCommand level[] = {{before.address, railLevel}, {before.address + 8, railMode}}, on = {before.address + 4, 1}, off = {before.address + 4, 0};
+    const RpmhCommand level[] = {{before.address, railLevel}, {before.address + 8, railMode}}, on = {before.address + 4, 1};
     if (!rpmh.write(level, 2)) { LOG("the voltage was not confirmed, not switching on"); return false; }
     const Rail set = look("ldoa13", "with the voltage set");
     if (!set.known || set.millivolts > railLimit) { LOG("not switching on"); return false; }
+    if (!before.on) railAddress = before.address;
     const bool confirmed = rpmh.write(&on, 1);
     const Rail now = look("ldoa13", "switched on");
     if (confirmed && now.known && now.on && now.millivolts <= railLimit) return true;
-    LOG("supply is wrong, switching it off: %s", rpmh.write(&off, 1) ? "done" : "NOT confirmed");
-    look("ldoa13", "afterwards");
+    LOG("supply is wrong");
     return false;
   }
 
@@ -299,6 +301,19 @@ public:
     return running;
   }
 
+  // 连续读失败约一秒，芯片已经不能用
+  bool broken() const { return failedInARow >= 50; }
+
+  void stop(const char *where) {
+    running = false;
+    if (pen_expire(&tracker, ~0ull)) deliver(tracker.now);   // 不让光标和手掌过滤一直留着
+    if (!railAddress) { LOG("stopped: %s", where); return; }
+    const RpmhCommand off = {railAddress + 4, 0};
+    LOG("stopped: %s, switching the supply off: %s", where, rpmh.write(&off, 1) ? "done" : "NOT confirmed");
+    look("ldoa13", "afterwards");
+    railAddress = 0;
+  }
+
   // 有数据时芯片把中断引脚拉低，读走一个包就松开。返回多少毫秒之后再来看
   unsigned poll() {
     uint8_t data[PEN_PACKET_SIZE];
@@ -313,9 +328,11 @@ public:
       return !running ? 50 : penNear ? 1 : 8;
     }
     if (!bus.receive(PEN_ADDRESS, data, sizeof(data))) {
+      failedInARow++;
       if (worthLogging(++failures)) LOG("read failed %llu times, bus status %08x", failures, bus.lastError);
       return 20;
     }
+    failedInARow = 0;
     if (worthLogging(++packets)) LOG("packet %llu: kind %u, state %x", packets, data[0] & 15, data[0] >> 4);   // 不记位置
     if (pen_update(&tracker, data, milliseconds())) deliver(tracker.now);
     return 1;
@@ -328,9 +345,14 @@ void runPen(void *parameter, wait_result_t) {
   if (level == noHardware) { publishPen(); return; }
   if (!isThisChip()) { LOG("not this tablet"); return; }
   chip.inspect();
-  if (level < 2 || !chip.power() || level < 3 || !chip.identify() || level < 4) return;
-  if (!publishPen() || !chip.begin()) return;
-  for (;;) IOSleep(chip.poll());
+  if (level < 2) return;
+  const char *failed = !chip.power() ? "level 2, supply" : level >= 3 && !chip.identify() ? "level 3, reading the chip"
+    : level >= 4 && !chip.begin() ? "level 4, starting the chip" : level >= 4 && !publishPen() ? "level 4, publishing the pen" : nullptr;
+  if (failed) { chip.stop(failed); return; }
+  LOG("level %u reached", level > 4 ? 4 : level);
+  if (level < 4) return;
+  while (!chip.broken()) IOSleep(chip.poll());
+  chip.stop("the chip does not answer any more");
 }
 
 void runCover(void *parameter, wait_result_t) {
