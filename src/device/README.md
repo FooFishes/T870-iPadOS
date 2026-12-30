@@ -24,7 +24,7 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 |---|---|
 | `autoreset=N` | N 秒后重启并回到 TWRP |
 | `gts7l-trace=N` | 记录进程号不大于 N 的进程的系统调用 |
-| `gts7l-stuck=名称,名称` | 报告这些程序里停住超过 10、30、90、270 秒的线程和调用栈，用 `src/system/stuck.py` 换成函数名 |
+| `gts7l-stuck=名称/名称` | 报告这些程序里停住超过 10、30、90、270 秒的线程和调用栈，用 `src/system/stuck.py` 换成函数名 |
 | `gts7l-paths=程序名:文字` | 记录这个程序对路径含这段文字的文件做的调用、结果和调用栈，调用栈同样用 `stuck.py` 解读 |
 | `gts7l-top=N` | 每 N 秒报告占用 CPU 最多的进程 |
 | `gts7l-cpufreq=N` | 1 记录 CPU 频率表和实测频率；2 另外切到最高频 |

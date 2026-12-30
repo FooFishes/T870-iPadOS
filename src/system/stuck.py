@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把内核日志里 STUCK 行（见 Gts7lPlatform/SyscallTrace.cpp）的地址换成函数名。
+"""把内核日志里 STUCK、THREAD 和 FROM 行（见 Gts7lPlatform/SyscallTrace.cpp）的地址换成函数名。
 
 用法：stuck.py <日志> <dyld 缓存目录> [程序文件...]
   日志        内核日志或 ramoops 日志
@@ -14,7 +14,8 @@ import sys
 from pathlib import Path
 
 NAMES = {-47: "_mach_msg2_trap", -31: "_mach_msg_trap", -36: "_semaphore_wait_trap", 515: "___ulock_wait", 544: "___ulock_wait2",
-         301: "___psynch_mutexwait", 305: "___psynch_cvwait", 368: "___workq_kernreturn", 374: "_kevent_qos", 375: "_kevent_id"}
+         301: "___psynch_mutexwait", 305: "___psynch_cvwait", 368: "___workq_kernreturn", 374: "_kevent_qos", 375: "_kevent_id",
+         220: "_getattrlist"}
 
 
 def text(data, at):
@@ -144,7 +145,7 @@ def main():
     cache = Cache(Path(sys.argv[2]))
     programs = {Path(p).name: Program(Path(p)) for p in sys.argv[3:]}
     rows = []
-    for m in re.finditer(r"(?:STUCK|THREAD in|THREAD out) (\S+)\[(\d+):(\w+)\] (-?\d+)\(([^)]*)\) (\d+)s:((?: [0-9a-f]+)+)", log):
+    for m in re.finditer(r"(?:STUCK|THREAD in|THREAD out|FROM) (\S+)\[(\d+):(\w+)\] (-?\d+)\(([^)]*)\) (\d+)s:((?: [0-9a-f]+)+)", log):
         rows.append((m[1], int(m[2]), m[3], int(m[4]), m[5], int(m[6]), [int(x, 16) for x in m[7].split()]))
     slides = {frames[0] - 8 - cache.symbol("libsystem_kernel.dylib", NAMES[code]) for _, _, _, code, _, _, frames in rows if code in NAMES}
     slides = {s for s in slides if s & 0x3FFF == 0 and 0 <= s < 1 << 32}

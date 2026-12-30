@@ -5,6 +5,7 @@
 //
 // 启动参数 gts7l-paths=程序名:文字：记录这个程序对路径里含这段文字的文件做的调用和结果，每次一行，
 // getattrlist 还列出请求的属性和返回内容的开头。用来弄清系统对某个文件的判断。
+// 紧接着的 FROM 行是调用者的用户态调用栈，用 src/system/stuck.py 换成函数名。
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
 extern "C" {
@@ -12,10 +13,11 @@ extern "C" {
 #include <sys/proc.h>
 #include <sys/systm.h>
 
-void gts7l_trace_syscall (int done, int code, const void *arguments, long long result);
+void gts7l_trace_syscall (int done, int code, const void *arguments, long long result, const uint64_t *caller);
 }
 
-static unsigned  mLastPid;
+static const int  mFrameCount = 28;
+static unsigned   mLastPid;
 static char      mPathWatch[128];   // 程序名，后面紧跟文字，以 0 隔开
 static size_t    mPathText;         // 文字的位置，0 表示不记录
 
@@ -36,7 +38,29 @@ static int pathArgument (int code)
   }
 }
 
-static void TracePath (int code, const uint64_t *a, long long result)
+// caller 依次是进入内核时的 pc、lr 和 fp；返回取到的地址个数
+static int UserFrames (const uint64_t *caller, uint64_t *frames)
+{
+  int  count = 0;
+  frames[count++] = caller[0];
+  frames[count++] = caller[1];
+  // 帧里依次是上一帧的地址和返回地址
+  uint64_t  frame[2], fp = caller[2];
+  while ((count < mFrameCount) && (fp != 0) && ((fp & 7) == 0) && (copyin (fp, frame, sizeof (frame)) == 0) && (frame[1] != 0)) {
+    frames[count++] = frame[1];
+    if (frame[0] <= fp) { break; }
+    fp = frame[0];
+  }
+  return count;
+}
+
+static void PrintFrames (char *text, size_t size, const uint64_t *frames, int count)
+{
+  int  used = 0;
+  for (int k = 0; k < count; k++) { used += scnprintf (text + used, size - used, " %llx", frames[k]); }
+}
+
+static void TracePath (int code, const uint64_t *a, long long result, const uint64_t *caller)
 {
   char       name[33] = {}, text[256] = {}, extra[560] = {};
   size_t     length = 0;
@@ -58,11 +82,14 @@ static void TracePath (int code, const uint64_t *a, long long result)
     }
   }
   IOLog ("PATH %s %d(%llx, %llx, %llx, %llx) %s = %lld%s\n", name, code, a[0], a[1], a[2], a[3], text, result, extra);
+  uint64_t  frames[mFrameCount];
+  PrintFrames (extra, sizeof (extra), frames, UserFrames (caller, frames));
+  IOLog ("FROM %s[%d:0] %d(%llx, %llx, %llx, %llx) 0s:%s\n", name, proc_selfpid (), code, a[0], a[1], a[2], a[3], extra);
 }
 
-extern "C" void gts7l_trace_syscall (int done, int code, const void *arguments, long long result)
+extern "C" void gts7l_trace_syscall (int done, int code, const void *arguments, long long result, const uint64_t *caller)
 {
-  if ((mPathText != 0) && done) { TracePath (code, static_cast<const uint64_t *> (arguments), result); }
+  if ((mPathText != 0) && done) { TracePath (code, static_cast<const uint64_t *> (arguments), result, caller); }
   int pid = proc_selfpid ();
   if ((mLastPid == 0) || (pid <= 0) || ((unsigned)pid > mLastPid)) {
     return;
@@ -103,7 +130,7 @@ extern "C" void gts7l_trace_start (void)
 
 // ---- 停住的线程 ----
 //
-// 启动参数 gts7l-stuck=名称[,名称...]：对这些程序，记录每个线程最近一次进入内核时的位置和用户态调用栈，
+// 启动参数 gts7l-stuck=名称[/名称...]：对这些程序，记录每个线程最近一次进入内核时的位置和用户态调用栈，
 // 停在同一处满 10、30、90、270 秒时各报告一次，满 30 秒时还列出同一进程的所有线程（THREAD 行）。
 // 编号为正是 BSD 系统调用，为负是 Mach 陷入。
 // 有些 Mach 陷入不经过返回处，所以线程也可能是在用户态运行；调用栈是进入内核那一刻的。
@@ -111,12 +138,12 @@ extern "C" {
 #include <kern/clock.h>
 #include <kern/thread.h>
 uint64_t thread_tid (thread_t thread);
-void gts7l_stuck_enter (int code, const uint64_t *arguments, uint64_t pc, uint64_t lr, uint64_t fp);
+void gts7l_stuck_enter (int code, const uint64_t *arguments, const uint64_t *caller);
 void gts7l_stuck_exit (void);
 }
 
 struct Waiting {
-  uint64_t  Thread, Since, Arguments[4], Frames[28];
+  uint64_t  Thread, Since, Arguments[4], Frames[mFrameCount];
   int       Code, Pid, Count;
   unsigned  Next;         // 下一次报告的时间，秒
   bool      Inside;
@@ -130,7 +157,7 @@ static bool isWatched (const char *name)
 {
   const size_t  length = strlen (name);
   for (const char *at = mNames; *at != 0;) {
-    const char    *end = strchr (at, ',');
+    const char    *end = strchr (at, '/');
     const size_t  size = end != nullptr ? (size_t)(end - at) : strlen (at);
     if ((size == length) && (strncmp (at, name, size) == 0)) {
       return true;
@@ -153,7 +180,7 @@ static Waiting *findWaiting (uint64_t thread, bool create)
   return nullptr;
 }
 
-extern "C" void gts7l_stuck_enter (int code, const uint64_t *arguments, uint64_t pc, uint64_t lr, uint64_t fp)
+extern "C" void gts7l_stuck_enter (int code, const uint64_t *arguments, const uint64_t *caller)
 {
   if (mWaiting == nullptr) { return; }
   char  name[33] = {};
@@ -168,15 +195,7 @@ extern "C" void gts7l_stuck_enter (int code, const uint64_t *arguments, uint64_t
   w->Next = 10;
   strlcpy (w->Name, name, sizeof (w->Name));
   memcpy (w->Arguments, arguments, sizeof (w->Arguments));
-  w->Frames[0] = pc;
-  w->Frames[1] = lr;
-  w->Count = 2;
-  // 帧里依次是上一帧的地址和返回地址
-  for (uint64_t frame[2]; (w->Count < 28) && (fp != 0) && ((fp & 7) == 0) && (copyin (fp, frame, sizeof (frame)) == 0); fp = frame[0]) {
-    if (frame[1] == 0) { break; }
-    w->Frames[w->Count++] = frame[1];
-    if (frame[0] <= fp) { break; }
-  }
+  w->Count = UserFrames (caller, w->Frames);
   w->Since = mach_absolute_time ();
   __atomic_store_n (&w->Inside, true, __ATOMIC_RELEASE);
 }
@@ -191,10 +210,9 @@ extern "C" void gts7l_stuck_exit (void)
 static uint64_t PrintWaiting (const char *kind, const Waiting *w)
 {
   uint64_t  elapsed;
-  char      text[28 * 12 + 1] = {};
-  int       used = 0;
+  char      text[mFrameCount * 18 + 1] = {};
   absolutetime_to_nanoseconds (mach_absolute_time () - w->Since, &elapsed);
-  for (int k = 0; k < w->Count; k++) { used += snprintf (text + used, sizeof (text) - used, " %llx", w->Frames[k]); }
+  PrintFrames (text, sizeof (text), w->Frames, w->Count);
   IOLog ("%s %s[%d:%llx] %d(%llx, %llx, %llx, %llx) %llus:%s\n", kind, w->Name, w->Pid, w->Thread, w->Code, w->Arguments[0], w->Arguments[1],
          w->Arguments[2], w->Arguments[3], elapsed / NSEC_PER_SEC, text);
   return elapsed;
