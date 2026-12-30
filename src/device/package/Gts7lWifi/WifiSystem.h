@@ -20,6 +20,7 @@ struct wifi_request { uint32_t type, value, length; uint8_t *data; };  // data �
 // 返回 errno。读取时把结果写回 value、data 和 length
 int wifi_system_get(struct wifi_request *request);
 int wifi_system_set(struct wifi_request *request);
+void wifi_system_only(const char *name);                              // 测试用：只列出和加入这一个网络，空名称表示不限制
 void wifi_system_scanned(void);                                        // 以下三个是网卡的消息
 void wifi_system_joined(int result);
 void wifi_system_lost(int reason);

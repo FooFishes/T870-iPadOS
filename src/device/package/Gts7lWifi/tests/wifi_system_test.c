@@ -137,6 +137,23 @@ static void joining(void) {
   join[0xc] = 4; CHECK(ask(1, 20, join, 855) == 22 && joins == 3);
 }
 
+static void one_network(void) {
+  uint8_t join[856] = {0};
+  const int before = joins;
+  found = 2;
+  wifi_system_scanned();
+  wifi_system_only("Home");
+  CHECK(ask(0, 11, NULL, 1228) == 0 && box[0x60] == 4 && ask(0, 11, NULL, 1228) == 5);
+  join[6] = 1; join[0xc] = 4; memcpy(join + 0x10, "Hom2", 4);
+  CHECK(ask(1, 20, join, 856) == 22 && joins == before);
+  join[0x13] = 'e'; CHECK(ask(1, 20, join, 856) == 0 && joins == before + 1);
+  join[0xc] = 3; CHECK(ask(1, 20, join, 856) == 22 && joins == before + 1);
+  wifi_system_only("");
+  wifi_system_scanned();
+  CHECK(ask(0, 11, NULL, 1228) == 0 && ask(0, 11, NULL, 1228) == 0 && ask(0, 11, NULL, 1228) == 5);
+  event_count = 0;
+}
+
 static void other(void) {
   uint32_t off[6] = {1, 1, 0}, on[6] = {1, 1, 1, 1, 1, 1};
   uint8_t scan[5520] = {0};
@@ -162,7 +179,7 @@ static void other(void) {
 }
 
 int main(void) {
-  networks(); scanning(); joining(); other(); channel_table();
+  networks(); scanning(); joining(); one_network(); other(); channel_table();
   free(box);
   printf("wifi_system_test：%d 项检查，%d 项失败\n", checks, failures);
   return failures != 0;

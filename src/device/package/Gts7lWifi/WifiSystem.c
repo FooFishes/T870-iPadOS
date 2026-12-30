@@ -73,6 +73,14 @@ AT(join, ssid, 0x10); AT(join, bssid, 0x30); AT(join, key, 0x48); AT(join, ie, 0
 static int next_network;                                              // 系统一项一项地取扫描结果，这是下一项
 static uint32_t join_result = 1;                                          // 动态库按这个数字查表得到错误，1 是成功
 static int powered = 1, linked;
+static char only[33];                                                 // 见 wifi_system_only
+
+void wifi_system_only(const char *name) {
+  size_t length = 0;
+  for (; name[length] && length < sizeof(only) - 1; length++) only[length] = name[length];
+  only[length] = 0;
+}
+static int allowed(const uint8_t *ssid, size_t length) { return !only[0] || (length == strlen(only) && !memcmp(ssid, only, length)); }
 
 static int answer(struct wifi_request *request, const void *bytes, size_t length) {
   if (request->length < length || !request->data) return E_INVALID;
@@ -193,8 +201,8 @@ int wifi_system_get(struct wifi_request *request) {
     struct nw_bss_info found;
     if (request->length < sizeof(struct network) || !request->data) return E_INVALID;
     if (!powered) return E_DOWN;
-    if (nw_wifi_bss_get(next_network, &found)) { next_network = 0; return E_IO; }
-    next_network++;
+    do if (nw_wifi_bss_get(next_network, &found)) { next_network = 0; return E_IO; }
+    while (next_network++, !allowed(found.ssid, found.ssid_len));
     describe(&found, (struct network *)request->data);
     request->length = sizeof(struct network);
     return 0;
@@ -225,7 +233,7 @@ int wifi_system_get(struct wifi_request *request) {
 }
 
 static int join(const struct join *wanted) {
-  if (!wanted->ssid_length || wanted->ssid_length > 32) return E_INVALID;
+  if (!wanted->ssid_length || wanted->ssid_length > 32 || !allowed(wanted->ssid, wanted->ssid_length)) return E_INVALID;
   if (!powered) return E_DOWN;
   char password[65];
   size_t length = 0;

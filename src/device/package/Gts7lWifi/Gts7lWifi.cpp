@@ -21,6 +21,7 @@
 #include "ArmSmmu4KProgram.h"
 #include "WifiInterface.h"
 #include "WifiMemory.h"
+#include "WifiSystem.h"
 #include "nw_abi.h"
 
 #define LOG(format, ...) IOLog("Gts7lWifi: " format "\n", ##__VA_ARGS__)
@@ -365,6 +366,8 @@ extern "C" void gts7l_wifi_wake(void) {
 extern "C" void gts7l_wifi_start(void) {
   if (!PE_parse_boot_argn("gts7l-wifi", &mode, sizeof(mode)) || !mode) return;
   PE_parse_boot_argn("gts7l-wifi-log", &ath11k_debug_mask, sizeof(ath11k_debug_mask));
+  char only[33] = "";
+  if (PE_parse_boot_argn("gts7l-wifi-only", only, sizeof(only))) wifi_system_only(only);
   thread_t thread;
   if (kernel_thread_start(run, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
