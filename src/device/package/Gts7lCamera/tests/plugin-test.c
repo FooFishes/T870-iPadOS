@@ -237,6 +237,24 @@ static void encode(OSStatus calls_usage, OSStatus recording_usage, OSStatus firs
   CHECK(bad == refused && strstr(line, used), "%u refused, %s", bad, line);
   if (!first) CHECK(strstr(line, "1 missing (and 0 at the end)"), "%s", line);
 }
+// 系统对同一个编码器再次开始：上一次的错误和计数都不算
+static void encode_again(void) {
+  CMBaseObjectRef e = NULL;
+  usage_answers[0] = 0; usage_answers[1] = -12900; first_answer = -50; calls = 0;
+  CHECK(!create('avc1', NULL, &e), "");
+  const struct functions *f = CMBaseObjectGetVTable(e)->derived;
+  for (int round = 0; round < 3; round++) {
+    CHECK(!f->start(e, NULL, 1920 | 1080ull << 32, NULL), "");
+    unsigned bad = 0;
+    for (int i = 0; i < 10; i++) bad += f->encode(e, NULL, NULL, (CMTime){100 * round + i, 30, 1, 0}, (CMTime){1, 30, 1, 0}, NULL, NULL) != 0;
+    f->complete(e, (CMTime){0});
+    char line[300] = "";
+    last_line("encoder: completed,", line, sizeof(line));
+    CHECK(bad == (round ? 0 : 10) && strstr(line, round ? "frame 10," : "frame 1,") && strstr(line, round ? " 0 refused, 0 dropped, 0 missing" : " 10 refused"), "round %d: %u refused, %s", round, bad, line);
+    first_answer = 0;
+  }
+  CFRelease(e);
+}
 static void encoders(void) {
   encoder_start();
   CHECK(create, "");
@@ -246,6 +264,7 @@ static void encoders(void) {
   encode(0, 0, -50, 1, 7);                                   // 第一帧失败，退回默认用途
   encode(0, -12900, -50, 10, 1);                             // 退回也被拒绝：后面的都不送
   encode(0, 0, 0, 0, 1);                                     // 上一次失败不影响下一次录像
+  encode_again();
 }
 
 // ---- 录像统计 ----

@@ -87,6 +87,9 @@ static bool ready_for_calls(void) {
 
 static OSStatus start(CMBaseObjectRef object, void *session, uint64_t size, CFDictionaryRef attributes) {
   struct encoder *e = storage(object);
+  // 不知道系统会不会对同一个编码器再次开始。每次都从头算，否则上一次放弃了的，这一次一帧也不会送进去。用途是里面的编码器自己记着的，不清
+  show(e, "started again");
+  *e = (struct encoder){.inner = e->inner, .confirmed = e->confirmed};
   const OSStatus status = class_of(e)->start(e->inner, session, size, attributes);
   if (!status && ready_for_calls()) use(e, CALLS);           // 每次录像都重新试：上一次失败可能只是暂时的
   link_log("encoder: %ux%u in %s, process %d -> %d", (uint32_t)size, (uint32_t)(size >> 32), getprogname(), getpid(), (int)status);
