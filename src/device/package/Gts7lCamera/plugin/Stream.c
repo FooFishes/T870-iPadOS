@@ -493,7 +493,7 @@ static void *run(void *context) {
   struct pace pace = {0};
   struct supply supply = {0};                                  // 收到的全部画面，包括按帧率跳过的
   uint64_t spent = 0, last = nanoseconds(mach_absolute_time());
-  uint32_t frames = 0, seen = 0, skipped = 0, dropped = 0, rate = RATE_MOST;      // rate：要求传感器用的帧率
+  uint32_t frames = 0, seen = 0, skipped = 0, rate = RATE_MOST;                   // rate：要求传感器用的帧率
   int error = 0;
   pthread_setname_np("T870 camera");
   pthread_set_qos_class_self_np(0x21, 0);      // 与界面同级，否则预览会掉帧
@@ -512,7 +512,6 @@ static void *run(void *context) {
     if (!raw) { link_log("no frame (%x)", error); continue; }
     const uint64_t at = nanoseconds(f.host_time);
     seen++;
-    dropped = f.dropped;
     meter_add(&meter, at, f.sequence);
     supply_add(&supply, at, f.sequence, f.least_ns, f.most_ns);
     if (source_rate(most) != rate) { rate = source_rate(most); link_exposure(c->number, e->lines, e->gain, rate); }
@@ -547,9 +546,13 @@ static void *run(void *context) {
     link_error("stream %u LOST after %u frames (%x)", s->index, frames, error);
     notify(c->object, NOTICE_NO_FRAMES, c->turn);
   }
-  // 每次采集的结论。跳过是按系统要的帧率，不是出错；缺的画面分成来不及读的（内核里被新的盖掉）和镜头根本没有给的
-  link_error("stream %u, capture %u: %u frames read, %u converted, %u skipped for the rate, %u missing (%u of them not read in time), %u unclear, sent %u %u %u, failed %u",
-             s->index, c->turn, seen, frames, skipped, supply.missing, dropped, supply.unclear, c->sent[0], c->sent[1], c->sent[STILL], c->failed[0] + c->failed[1] + c->failed[STILL]);
+  // 每次采集的结论。第一行是读到的画面后来怎样：按系统要的帧率跳过的不是出错，交付失败另列。第二行是没有读到的：前两个数由编号得出，是确定的；
+  // 后面的只看时间，不能当成确定缺了。最后一次读取之后内核又收到几张，见内核里同一编号的 camera stopped
+  supply_end(&supply);
+  link_error("stream %u, capture %u (number %u): %u frames read, %u converted, %u skipped for the rate, sent %u %u %u, failed %u",
+             s->index, c->turn, c->number, seen, frames, skipped, c->sent[0], c->sent[1], c->sent[STILL], c->failed[0] + c->failed[1] + c->failed[STILL]);
+  link_error("stream %u, capture %u: NOT read %u before the first frame and %u later; judged by time only: %u not received, %u unclear, %u came late",
+             s->index, c->turn, supply.first, supply.unread, supply.absent, supply.unclear, supply.uneven);
   if (c->orphan) {
     CMBaseObjectRef object = c->object;
     release(c);

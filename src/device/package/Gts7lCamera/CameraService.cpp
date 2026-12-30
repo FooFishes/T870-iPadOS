@@ -88,7 +88,9 @@ IOReturn stop(OSObject *client, uint32_t number) {
   if (answer != TURN_GO) return kIOReturnSuccess;
   source->stop();
   IOLockLock(frameLock);
-  LOG("camera stopped after %u frames, %u dropped, number %u", latest.sequence, dropped, turn.number);
+  // dropped 里也有最后一次读取之后又被盖掉的，分开写：前面的是插件来不及读，后面的只是因为停止
+  const uint32_t after = latest.sequence - taken, before = dropped - (after ? after - 1 : 0);
+  LOG("camera stopped after %u frames: %u read, %u replaced before they were read, %u after the last one read, number %u", latest.sequence, taken - before, before, after, turn.number);
   turn_stopped(&turn);
   changed();
   IOLockUnlock(frameLock);

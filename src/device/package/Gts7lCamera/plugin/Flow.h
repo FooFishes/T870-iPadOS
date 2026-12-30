@@ -35,14 +35,24 @@ struct meter { uint64_t last, period; uint32_t sequence; };              // peri
 void meter_add(struct meter *m, uint64_t at, uint32_t sequence);
 
 // ---- 从内核收到的画面缺了多少 ----
-// sequence 不连续：内核收到了，却没有来得及读。编号连续而间隔太长：接收端没有收到，这要对照传感器的帧期 least 到 most，见 CameraAbi.h。
-// 帧期正在改变时，一个长的间隔可能是缺了，也可能是新的帧期已经生效。分不清的部分算在 unclear 里
-struct supply { uint64_t last; uint32_t sequence, least, most, missing, unclear; };
+// 只有编号跳过的才是确定缺了的：内核收到了，插件没有来得及读。编号连续时只能看时间，对照传感器的帧期 least 到 most（见 CameraAbi.h）。
+// 时间是内核发现一帧写完的时刻推算的，可能晚到。所以间隔变长时先看后面几张：很快又短回来，只是到得不均匀；一直没有短回来，才像是接收端少收了，
+// 但没有硬件的帧号可以证明。帧期正在改变时，也可能是新的帧期已经生效，这部分算在 unclear 里
+struct lateness { int32_t now, most; };                                  // 比按帧期排的时刻晚多少，单位是千分之一帧（1024 份）
+struct supply {
+  uint64_t last; uint32_t sequence, least, most;
+  uint32_t first, unread;                                                // 读到第一张之前内核已经收到的；之后跳过的。两样之和就是内核记的 dropped
+  uint32_t absent, unclear, uneven;                                      // 只看时间：像是没有收到的；分不清的；晚到、之后又补回来的次数
+  struct lateness by_least, by_most;                                     // 分别按最短和最长的帧期算
+  uint32_t watching;                                                     // 间隔变长之后，还要再看几张
+};
 void supply_add(struct supply *s, uint64_t at, uint32_t sequence, uint32_t least, uint32_t most);
+void supply_end(struct supply *s);                                       // 采集结束。最后几张变长的间隔已经没有画面可以对照，算分不清
 
 // ---- 送去编码的画面：缺了，还是帧率本来就低 ----
-// 编码器只知道时间。一个间隔突然变长时，先看下一个：恢复原样就是中间缺了画面；也这么长，多半是帧率变低了。
+// 编码器只知道时间，所以这里没有一项是确定的。一个间隔突然变长时，先看下一个：短了同样多，只是到得不均匀；恢复原样就像是中间缺了画面；
+// 也这么长，多半是帧率变低了。突然变短时也先看下一个，帧率变高时会连着短。
 // 但如果正好是原来的整数倍，也可能是每隔一张就缺一张，只看时间分不清。所以在恢复原来的间隔之前，按缺了算会是几张，都记在 unclear 里
-struct rhythm { int64_t last, step, doubt, base; uint32_t missing, unclear; bool begun; };     // base：变长之前的间隔，0 表示没有疑问
+struct rhythm { int64_t last, step, doubt, brief, base; uint32_t missing, unclear, uneven; bool begun; };       // doubt、brief：刚才的一个长间隔、短间隔；base：变长之前的间隔，0 表示没有疑问
 void rhythm_add(struct rhythm *r, int64_t at);
 uint32_t rhythm_tail(const struct rhythm *r);                            // 最后一个间隔变长，没有下一个可以对照：如果是缺画面，缺了几张

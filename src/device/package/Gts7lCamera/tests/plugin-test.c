@@ -17,6 +17,7 @@ typedef void (^handler)(CVPixelBufferRef, CMTime);
 static unsigned frames, stills;
 static uint64_t last_at;
 static CMBaseObjectRef stream, stop_inside, restart_inside;
+static int slow_inside;                                      // 这一张里耽搁一会儿
 static int late_inside;                                      // 2：这一张里按快门；1：下一张里耽搁到过了期限
 static void restart(void), press(void);
 static unsigned get(unsigned *n) { return __atomic_load_n(n, __ATOMIC_ACQUIRE); }
@@ -46,6 +47,7 @@ static void prepare(void) {
     (void)picture;
     __atomic_store_n(&last_at, (uint64_t)at.value, __ATOMIC_RELEASE);
     __atomic_fetch_add(&frames, 1, __ATOMIC_ACQ_REL);
+    if (__atomic_exchange_n(&slow_inside, 0, __ATOMIC_ACQ_REL)) nap(300);
     CMBaseObjectRef mine = __atomic_exchange_n(&stop_inside, NULL, __ATOMIC_ACQ_REL);
     if (mine) stream_stop(mine);
     if (__atomic_exchange_n(&restart_inside, NULL, __ATOMIC_ACQ_REL)) restart();
@@ -127,6 +129,21 @@ static void conclusion(unsigned number, unsigned spare) {
   CHECK(a && b && sscanf(a, "read, %u converted", &converted) == 1 && sscanf(b, "sent %u", &sent) == 1, "%s", line);
   CHECK(converted >= 3 && sent <= converted && converted - sent <= spare, "%s", line);
 }
+// 同一次采集，插件和内核各记一行，编号相同。内核收到的 = 读到的 + 被盖掉的 + 停止时还没有读的
+static void adding_up(unsigned blocked, unsigned unread) {
+  char line[400] = "", missed[400] = "", stopped[400] = "", mark[40];
+  unsigned number = 0, read = 0, first = 0, later = 0, absent = 9, unclear = 9, late = 9, frames = 0, taken = 0, replaced = 0, after = 0;
+  WAIT(last_line("frames read", line, sizeof(line)) && last_line("before the first frame", missed, sizeof(missed)), 1000);
+  const char *a = strstr(line, "(number "), *b = strstr(missed, "NOT read "), *c;
+  CHECK(a && sscanf(a, "(number %u): %u frames read", &number, &read) == 2, "%s", line);
+  CHECK(b && sscanf(b, "NOT read %u before the first frame and %u later; judged by time only: %u not received, %u unclear, %u came late", &first, &later, &absent, &unclear, &late) == 5, "%s", missed);
+  snprintf(mark, sizeof(mark), "last one read, number %u", number);
+  WAIT(last_line(mark, stopped, sizeof(stopped)), 1000);
+  c = strstr(stopped, "after ");
+  CHECK(c && sscanf(c, "after %u frames: %u read, %u replaced before they were read, %u after", &frames, &taken, &replaced, &after) == 4, "%s", stopped);
+  CHECK(taken == read && replaced == first + later && frames == taken + replaced + after, "%s%s%s", line, missed, stopped);
+  CHECK(later >= blocked && after >= unread, "%s%s", missed, stopped);
+}
 static void counting(void) {
   const unsigned before = logged("frames read");
   CHECK(!start(), "");
@@ -135,6 +152,21 @@ static void counting(void) {
   conclusion(before + 1, 0);
   stream_stop(stream);
   conclusion(before + 2, 1);                                 // 最后一张转换完时可能已经要求停止，就不交了
+  adding_up(0, 0);
+  // 交出一张时耽搁了 300 毫秒：之间的画面没有读，这是编号能证明的
+  CHECK(!start(), "");
+  more_frames(5);
+  __atomic_store_n(&slow_inside, 1, __ATOMIC_RELEASE);
+  more_frames(5);
+  stream_stop(stream);
+  adding_up(2, 0);
+  // 耽搁之后就停止：最后几张也没有读，但不是来不及，要分开数
+  CHECK(!start(), "");
+  more_frames(5);
+  __atomic_store_n(&stop_inside, stream, __ATOMIC_RELEASE);
+  __atomic_store_n(&slow_inside, 1, __ATOMIC_RELEASE);
+  WAIT(!__atomic_load_n(&stop_inside, __ATOMIC_ACQUIRE), 1000);
+  adding_up(0, 2);
 }
 
 static void rates(void) {
@@ -235,7 +267,7 @@ static void encode(OSStatus calls_usage, OSStatus recording_usage, OSStatus firs
   char used[24];
   snprintf(used, sizeof(used), "usage %d", usage);
   CHECK(bad == refused && strstr(line, used), "%u refused, %s", bad, line);
-  if (!first) CHECK(strstr(line, "1 missing (and 0 at the end)"), "%s", line);
+  if (!first) CHECK(strstr(line, "judged by time only: 1 missing, 0 more at the end, 0 unclear, 0 came late"), "%s", line);
 }
 // 系统对同一个编码器再次开始：上一次的错误和计数都不算
 static void encode_again(void) {
@@ -250,7 +282,7 @@ static void encode_again(void) {
     f->complete(e, (CMTime){0});
     char line[300] = "";
     last_line("encoder: completed,", line, sizeof(line));
-    CHECK(bad == (round ? 0 : 10) && strstr(line, round ? "frame 10," : "frame 1,") && strstr(line, round ? " 0 refused, 0 dropped, 0 missing" : " 10 refused"), "round %d: %u refused, %s", round, bad, line);
+    CHECK(bad == (round ? 0 : 10) && strstr(line, round ? "frame 10," : "frame 1,") && strstr(line, round ? " 0 refused, 0 dropped, judged by time only: 0 missing" : " 10 refused"), "round %d: %u refused, %s", round, bad, line);
     first_answer = 0;
   }
   CFRelease(e);
@@ -273,6 +305,7 @@ static void plain_write(const void *self, const void *name, CMSampleBufferRef s,
 static Boolean plain_microphone(const void *self, const void *name, const void **error) { (void)self; (void)name; (void)error; return true; }
 struct method methods[4] = {{"BWAudioSourceNode", "start:", (void *)plain_microphone}, {"BWAudioConverterNode", "renderSampleBuffer:forInput:", (void *)plain_write},
                             {"BWQuickTimeMovieFileSinkNode", "renderSampleBuffer:forInput:", (void *)plain_write}};
+enum { MICROPHONE, CONVERTER, FILES };
 static void feed(int which, const void *self, uint32_t type, CMSampleBufferRef s) {
   ((void (*)(const void *, const void *, CMSampleBufferRef, const void *))methods[which].code)(self, "renderSampleBuffer:forInput:", s, &type);
   CFRelease(s);
@@ -282,16 +315,16 @@ static void movies(void) {
   static const int one_file, other_file;
   const void *const files[] = {&one_file, &other_file};
   const uint32_t types[] = {'vide', 'soun'};
-  for (int f = 0; f < 2; f++) for (int t = 0; t < 2; t++) feed(2, files[f], types[t], sample(0, 0, 0, "Start", 0));
+  for (int f = 0; f < 2; f++) for (int t = 0; t < 2; t++) feed(FILES, files[f], types[t], sample(0, 0, 0, "Start", 0));
   // 两个录像交错着写：一个从 10 秒开始，声音开头垫了 48 毫秒，结尾早 20 毫秒；另一个从 100 秒开始，声音晚 200 毫秒
   for (int i = 0; i < 30; i++) {
-    feed(2, files[0], 'vide', sample(10 + i / 30.0, 1 / 30.0, 1, NULL, 0));
-    feed(2, files[1], 'vide', sample(100 + i / 30.0, 1 / 30.0, 1, NULL, 0));
+    feed(FILES, files[0], 'vide', sample(10 + i / 30.0, 1 / 30.0, 1, NULL, 0));
+    feed(FILES, files[1], 'vide', sample(100 + i / 30.0, 1 / 30.0, 1, NULL, 0));
   }
-  feed(2, files[0], 'soun', sample(9.952, 0.5, 500, NULL, 0.048));
-  feed(2, files[1], 'soun', sample(100.2, 0.8, 800, NULL, 0));
-  feed(2, files[0], 'soun', sample(10.452, 0.528, 528, NULL, 0));
-  for (int f = 0; f < 2; f++) for (int t = 0; t < 2; t++) feed(2, files[f], types[t], sample(0, 0, 0, "Stop", 0));
+  feed(FILES, files[0], 'soun', sample(9.952, 0.5, 500, NULL, 0.048));
+  feed(FILES, files[1], 'soun', sample(100.2, 0.8, 800, NULL, 0));
+  feed(FILES, files[0], 'soun', sample(10.452, 0.528, 528, NULL, 0));
+  for (int f = 0; f < 2; f++) for (int t = 0; t < 2; t++) feed(FILES, files[f], types[t], sample(0, 0, 0, "Stop", 0));
   CHECK(written == 71, "%u", written);
   CHECK(logged("picture until Stop: 30 buffers, 30 samples, 3000 bytes, 10.000 s to 11.000 s") == 1 && logged("30 buffers, 30 samples, 3000 bytes, 100.000 s to 101.000 s") == 1, "");
   char line[300];
@@ -307,25 +340,25 @@ static void movies(void) {
   // 编码前的声音经过转换节点，它不说属于哪个文件。只有一个录像时就是它的；几个一起时只能给出合计，不能算在先停的那个头上
   static const int one_converter, other_converter;
   written = 0;
-  feed(2, files[0], 'soun', sample(0, 0, 0, "Start", 0));
-  feed(1, &one_converter, 'soun', sample(10, 0.5, 500, NULL, 0));
-  feed(2, files[1], 'soun', sample(0, 0, 0, "Start", 0));
-  for (int i = 0; i < 3; i++) feed(1, &one_converter, 'soun', sample(10.5 + i, 1, 1000, NULL, 0));
-  for (int i = 0; i < 5; i++) feed(1, &other_converter, 'soun', sample(100 + i, 1, 1000, NULL, 0));
-  for (int f = 0; f < 2; f++) feed(2, files[f], 'soun', sample(100 * f, 1, 1, NULL, 0));
-  feed(2, files[0], 'soun', sample(0, 0, 0, "Stop", 0));
+  feed(FILES, files[0], 'soun', sample(0, 0, 0, "Start", 0));
+  feed(CONVERTER, &one_converter, 'soun', sample(10, 0.5, 500, NULL, 0));
+  feed(FILES, files[1], 'soun', sample(0, 0, 0, "Start", 0));
+  for (int i = 0; i < 3; i++) feed(CONVERTER, &one_converter, 'soun', sample(10.5 + i, 1, 1000, NULL, 0));
+  for (int i = 0; i < 5; i++) feed(CONVERTER, &other_converter, 'soun', sample(100 + i, 1, 1000, NULL, 0));
+  for (int f = 0; f < 2; f++) feed(FILES, files[f], 'soun', sample(100 * f, 1, 1, NULL, 0));
+  feed(FILES, files[0], 'soun', sample(0, 0, 0, "Stop", 0));
   CHECK(!logged("sound before encoding until"), "the total of two recordings belongs to neither");
   CHECK(logged("sound before encoding, all recordings together, until Stop: 4 buffers, 3500 samples") == 1 &&
         logged("sound before encoding, all recordings together, until Stop: 5 buffers, 5000 samples") == 1, "");
-  feed(1, &other_converter, 'soun', sample(105, 1, 1000, NULL, 0));
-  feed(2, files[1], 'soun', sample(0, 0, 0, "Stop", 0));
+  feed(CONVERTER, &other_converter, 'soun', sample(105, 1, 1000, NULL, 0));
+  feed(FILES, files[1], 'soun', sample(0, 0, 0, "Stop", 0));
   CHECK(!logged("sound before encoding until") && logged("sound before encoding, all recordings together, until Stop: 6 buffers, 6000 samples") == 1, "");
   // 都停了之后重新算，单独的一个又是它自己的。转换节点比文件先开始也一样
-  feed(1, &one_converter, 'soun', sample(200, 1, 1000, NULL, 0));
-  feed(2, files[0], 'soun', sample(0, 0, 0, "Start", 0));
-  feed(1, &one_converter, 'soun', sample(201, 1, 1000, NULL, 0));
-  feed(2, files[0], 'soun', sample(200, 1, 1, NULL, 0));
-  feed(2, files[0], 'soun', sample(0, 0, 0, "Stop", 0));
+  feed(CONVERTER, &one_converter, 'soun', sample(200, 1, 1000, NULL, 0));
+  feed(FILES, files[0], 'soun', sample(0, 0, 0, "Start", 0));
+  feed(CONVERTER, &one_converter, 'soun', sample(201, 1, 1000, NULL, 0));
+  feed(FILES, files[0], 'soun', sample(200, 1, 1, NULL, 0));
+  feed(FILES, files[0], 'soun', sample(0, 0, 0, "Stop", 0));
   CHECK(logged("sound before encoding until Stop: 2 buffers, 2000 samples") == 1 && logged("sound before encoding until") == 1 && written == 21, "%u", written);
 }
 

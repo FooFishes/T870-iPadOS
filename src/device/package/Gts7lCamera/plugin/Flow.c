@@ -78,20 +78,47 @@ void meter_add(struct meter *m, uint64_t at, uint32_t sequence) {
 // 间隔 between 里面，按 step 一张算，中间还应该有几张
 static uint32_t gap(int64_t between, int64_t step) { const int64_t n = (between + step / 2) / step; return n > 1 ? (uint32_t)(n - 1) : 0; }
 
+enum { FRAME = 1024, WATCH = 3 };
+// 又过了 between，本来应该是 frames 帧。平时每帧减去一点（ease），时钟和帧期的误差就不会越积越多；比记着的还早，说明以前的都晚了，重新从这里算
+static void lateness_add(struct lateness *l, uint64_t between, uint32_t frames, uint32_t period, uint32_t ease) {
+  const int64_t now = l->now + (int64_t)(between * FRAME / period) - (int64_t)frames * (FRAME + ease);
+  l->now = now < 0 ? 0 : now > INT32_MAX ? INT32_MAX : (int32_t)now;
+  if (l->now > l->most) l->most = l->now;
+}
+static uint32_t whole_frames(const struct lateness *l) { return ((uint32_t)l->most + FRAME / 4) / FRAME; }        // 晚了四分之三帧以上才算一帧
+static void settle(struct supply *s, bool ended) {
+  const uint32_t absent = whole_frames(&s->by_most), possible = whole_frames(&s->by_least);
+  if (!possible) s->uneven++;
+  if (!ended) s->absent += absent;
+  s->unclear += ended ? possible : possible > absent ? possible - absent : 0;
+  s->by_least = s->by_most = (struct lateness){0};
+  s->watching = 0;
+}
+
 void supply_add(struct supply *s, uint64_t at, uint32_t sequence, uint32_t least, uint32_t most) {
-  if (s->last && sequence > s->sequence && at > s->last) {
+  if (!s->last) s->first = sequence ? sequence - 1 : 0;
+  else if (sequence > s->sequence && at > s->last) {
     // 前一帧的长短决定这个间隔，而它生效得可能比内核以为的还晚，所以前一次的范围也算
-    const uint32_t shortest = least < s->least ? least : s->least, longest = most > s->most ? most : s->most, unread = sequence - s->sequence - 1;
-    uint32_t sure = longest ? gap((int64_t)(at - s->last), longest) : 0, possible = shortest ? gap((int64_t)(at - s->last), shortest) : 0;
-    if (sure < unread) sure = unread;
-    s->missing += sure;
-    if (possible > sure) s->unclear += possible - sure;
+    const uint32_t shortest = least < s->least ? least : s->least, longest = most > s->most ? most : s->most, frames = sequence - s->sequence,
+                   ease = s->watching ? 0 : FRAME / 32;
+    s->unread += frames - 1;
+    if (shortest) {
+      lateness_add(&s->by_least, at - s->last, frames, shortest, ease);
+      lateness_add(&s->by_most, at - s->last, frames, longest, ease);
+      if (4 * s->by_least.now <= FRAME) {
+        s->uneven += s->watching != 0;
+        s->watching = 0;
+        s->by_least.most = s->by_most.most = 0;
+      } else if (!s->watching) s->watching = WATCH;
+      else if (!--s->watching) settle(s, false);
+    }
   }
   s->last = at;
   s->sequence = sequence;
   s->least = least;
   s->most = most;
 }
+void supply_end(struct supply *s) { if (s->watching) settle(s, true); }
 
 // 按缺了画面算，间隔 d 里缺几张。帧率一次最多慢到一半左右，所以在两倍附近才要看是不是整数倍，不是就一定是帧率变了
 static uint32_t whole(int64_t d, int64_t base) {
@@ -109,8 +136,17 @@ void rhythm_add(struct rhythm *r, int64_t at) {
   r->begun = true;
   r->last = at;
   if (first || d <= 0) return;
-  if (!r->step) { r->step = d; return; }
+  // 传感器最快 30 帧。第一个间隔更短时只是到得早了，不能拿来当帧期
+  if (!r->step) { const int64_t fastest = 1000 * (int64_t)second / RATE_MOST; r->step = d > fastest ? d : fastest; return; }
+  if (r->brief) {
+    const int64_t both = r->brief + d;
+    const bool even = 4 * (d > r->brief ? d - r->brief : r->brief - d) < r->brief;
+    r->brief = 0;
+    if (2 * both < 3 * r->step) { r->step = both / 2; r->uneven += !even; return; }        // 平均下来也短：帧率变高了，或者第一个间隔正好长了
+    if (4 * both < 9 * r->step) { r->uneven++; return; }
+  }
   if (r->doubt) {
+    if (4 * (r->doubt + d) < 9 * (r->base ? r->base : r->step)) { r->doubt = 0; r->uneven++; return; }
     const int64_t doubt = r->doubt, apart = d > doubt ? d - doubt : doubt - d;
     r->doubt = 0;
     if (4 * apart < doubt) {
@@ -128,6 +164,7 @@ void rhythm_add(struct rhythm *r, int64_t at) {
   else if (4 * d < 5 * r->base) {                // 恢复了。原来的间隔是多次平均的，比这一次的准
     r->step = r->base + (d - r->base) / 8;
     r->base = 0;
-  } else r->step = d;
+  } else if (r->base) r->step = d;
+  else { r->brief = d; return; }
   r->unclear += whole(d, r->base);
 }

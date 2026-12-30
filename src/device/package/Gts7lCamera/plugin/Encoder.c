@@ -49,9 +49,9 @@ static const EncoderClass *class_of(const struct encoder *e) { return CMBaseObje
 static void show(struct encoder *e, const char *when) {
   if (!e->part && !e->over) return;              // 已经放弃的没有新的调用，但要写出一共拒绝了多少
   const uint32_t part = e->part ? e->part : 1;
-  link_log("encoder: %s, frame %u, last %u calls took %u us on average, %u at most, %u without output yet, %u refused, %u dropped, %u missing (and %u at the end), %u unclear, "
-           "%u us apart, usage %d", when, e->frames, e->part, (uint32_t)(e->sum / part), (uint32_t)e->most, e->waiting, e->refused, e->dropped, e->rhythm.missing,
-           rhythm_tail(&e->rhythm), e->rhythm.unclear, (uint32_t)(e->rhythm.step / 1000), (int)e->confirmed);
+  link_log("encoder: %s, frame %u, last %u calls took %u us on average, %u at most, %u without output yet, %u refused, %u dropped, "
+           "judged by time only: %u missing, %u more at the end, %u unclear, %u came late, %u us apart, usage %d", when, e->frames, e->part, (uint32_t)(e->sum / part), (uint32_t)e->most, e->waiting, e->refused, e->dropped, e->rhythm.missing,
+           rhythm_tail(&e->rhythm), e->rhythm.unclear, e->rhythm.uneven, (uint32_t)(e->rhythm.step / 1000), (int)e->confirmed);
   e->sum = e->most = e->part = 0;
 }
 
