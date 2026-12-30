@@ -206,11 +206,18 @@ struct Mixing {
   ~Mixing() { __atomic_clear(&mixing, __ATOMIC_RELEASE); }
 };
 
+thread_call_t buttonsAgain;                // 系统没有收下时过一会儿再发
+
 // 调用时持有 Mixing
 void reportButtons() {
   uint8_t report;
-  if (buttons && buttons_report(&mixer, &report) && buttons->send(&report, sizeof(report))) buttons_delivered(&mixer, report);
+  if (!buttons || !buttons_report(&mixer, &report)) return;
+  if (buttons->send(&report, sizeof(report))) return buttons_delivered(&mixer, report);
+  uint64_t deadline;
+  clock_interval_to_deadline(buttons_refused(&mixer), kMillisecondScale, &deadline);
+  thread_call_enter_delayed(buttonsAgain, deadline);
 }
+void reportAgain(thread_call_param_t, thread_call_param_t) { Mixing alone; reportButtons(); }
 
 void press(enum button_source source, uint8_t pressed) {
   constexpr uint8_t both = BUTTON_VOLUME_UP | BUTTON_VOLUME_DOWN;
@@ -439,7 +446,8 @@ IOService *waitForDriver(IOService *device) {
 // 按键不依赖触摸屏，在自己的线程里发布
 bool publishing;
 void publishButtons(void *, wait_result_t) {
-  IOService *controller = hidController();
+  if (!buttonsAgain) buttonsAgain = thread_call_allocate(reportAgain, nullptr);
+  IOService *controller = buttonsAgain ? hidController() : nullptr;
   Gts7lHidPanel *panel = controller ? Gts7lHidPanel::publish(controller, buttonsKind) : nullptr;
   IOService *driver = panel ? waitForDriver(panel) : nullptr;
   LOG("buttons %s", driver ? "published" : panel ? "published, but no driver took them" : "FAILED");
