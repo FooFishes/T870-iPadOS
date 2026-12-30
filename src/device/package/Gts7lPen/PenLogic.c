@@ -119,6 +119,19 @@ void pen_power_answer(struct pen_power *p, bool wanted, bool answered, uint64_t 
   p->failures++;
 }
 
+void pen_rescue_lost(struct pen_rescue *r, bool dark, uint64_t worked) {
+  if (worked >= PEN_STEADY) r->tries = 0;
+  r->dark = dark;
+}
+
+bool pen_rescue_due(struct pen_rescue *r, bool dark) {
+  const bool woken = r->dark && !dark;
+  r->dark = dark;
+  if (!woken || r->tries >= PEN_RESCUES) return false;
+  r->tries++;
+  return true;
+}
+
 // 顶层集合必须是数字化仪的 Stylus（0x20），backboardd 靠它认出内置的手写笔。
 // 有 Untouch 时，IOHIDEventDriver 才会生成系统要求的“父事件加一个触点”的结构。
 // 倾角不在这里：这种结构的事件里它会被丢掉，由驱动另外写进事件

@@ -68,6 +68,16 @@ struct pen_power {
 uint8_t pen_power_command(const struct pen_power *p, bool wanted, uint64_t now);
 void pen_power_answer(struct pen_power *p, bool wanted, bool answered, uint64_t now);
 
+// 芯片运行中连着读不出来时关掉供电，以后每次亮屏重新识别一次。连着 PEN_RESCUES 次都不行就不再试；
+// 救活以后又工作了 PEN_STEADY 毫秒，重新计数。开始时全部为 0
+enum { PEN_RESCUES = 5, PEN_STEADY = 60000 };
+struct pen_rescue {
+  bool dark;                                    // 上一次看到的屏幕是熄灭的
+  unsigned tries;                               // 连着试过几次
+};
+void pen_rescue_lost(struct pen_rescue *r, bool dark, uint64_t worked);   // 刚关掉供电。worked 是这之前工作了多久
+bool pen_rescue_due(struct pen_rescue *r, bool dark);                     // 不断调用。刚刚亮屏、还可以试时返回 true，算作一次
+
 extern const uint8_t pen_descriptor[], cover_descriptor[];
 extern const size_t pen_descriptor_size, cover_descriptor_size;
 void pen_encode(const struct pen_sample *sample, uint8_t report[PEN_REPORT_SIZE]);
