@@ -86,6 +86,7 @@ static AdrenoHfi hfi;
 static struct gpu_speed speed;
 static struct throttle heat;
 static int processor;                // 处理器降了几档
+static bool asleep;                  // GMU 睡着，或者状态读错了
 static uint64_t trusted;             // 在这之前，温控可以认为图形核心的频率跟得上
 static bool follows(void) { return gmu.ms < trusted; }
 
@@ -96,6 +97,7 @@ static void boot(void) {
   memset(&heat, 0, sizeof heat);
   processor = 0;
   trusted = 0;
+  asleep = false;
   check(AdrenoHfiInitializeStopped(&hfi, gmu.shared, sizeof gmu.shared, 0x60000000, NULL, notify) == AdrenoHfiSuccess, "队列");
   gmu.level = speed.current = 7;
   speed.hfi = &hfi;
@@ -107,7 +109,7 @@ static void boot(void) {
 static void second(int celsius) {
   const int most = 6;
   throttle_gpu(&heat, celsius * 10, most);
-  gpu_speed_step(&speed, gpu_reduced_speed(7, heat.gpu), true, gmu.ms);
+  gpu_speed_step(&speed, gpu_reduced_speed(7, heat.gpu), !asleep, gmu.ms);
   trusted = gpu_speed_trusted_until(&speed, gmu.ms);
   processor = throttle_step(&heat, 500, heat.gpu < most && follows() ? INT_MIN : celsius * 10, 450, 16);
   for (unsigned i = 0; i < 1000; i++) gmuRun();
@@ -219,6 +221,31 @@ static void blinded(void) {
   check(gmu.measurements - before <= 61, "每十秒测一次，不会更多");
 }
 
+// 复核里的情况：很久都说没有醒着，其间频率自己变了回去
+static void slept(void) {
+  boot();
+  for (unsigned i = 0; i < 5; i++) second(88);
+  const unsigned goal = speed.goal;
+  check(goal < 7 && speed.current == goal && follows(), "降下来，测清了");
+  asleep = true;
+  gmu.level = 7;
+  const unsigned before = gmu.measurements, asked = gmu.requests;
+  unsigned trustedFor = 0;
+  for (unsigned i = 0; i < 115; i++) { second(80); trustedFor += follows(); }
+  check(trustedFor <= 30 && !follows() && gmu.measurements == before && gmu.requests == asked, "没有醒着：不测，不请求，只再相信一小段时间");
+  asleep = false;
+  second(80);
+  check(gmu.measurements > before && speed.current == 7, "醒来马上测");
+  for (unsigned i = 0; i < 5; i++) second(80);
+  check(gmu.level == goal && speed.current == goal && follows(), "几秒内改回来，恢复信任");
+  // 只有一次读错：不影响
+  asleep = true;
+  second(80);
+  asleep = false;
+  second(80);
+  check(follows() && speed.current == goal && !speed.unsure && gmu.level == goal, "偶尔一次没有影响");
+}
+
 // 温控按时间判断，和问了几次没有关系
 static void stale(void) {
   boot();
@@ -278,6 +305,7 @@ int main(void) {
   surprise();
   unconfirmed();
   blinded();
+  slept();
   stale();
   mixed();
   printf("%s：%u 项检查，%u 项失败\n", failures ? "FAIL" : "PASS", checks, failures);

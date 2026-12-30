@@ -88,7 +88,12 @@ static const char *follow(struct gpu_speed *s, unsigned wanted, bool awake, uint
     s->tries = 0;
     if (s->pause > 2) s->pause = 2;
   }
-  if (!awake) return NULL;
+  if (!awake) {
+    // 睡着时频率可能变，也可能只是状态读错了。从这时起存疑，太久就不再相信；醒来先测，不等下一次复测
+    if (!s->unsure) s->unsure = now;
+    s->measured = 0;
+    return NULL;
+  }
   if (s->asked) return collect(s, now);
   if (now - s->measured >= (s->lost || s->unsure ? GPU_SPEED_CHECK : GPU_SPEED_AGAIN)) {
     const bool unsure = s->unsure;

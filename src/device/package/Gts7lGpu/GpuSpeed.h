@@ -36,8 +36,8 @@ struct gpu_speed {
   unsigned goal, tries, pause; /* 要换到哪一档，连续失败了几次，还要过几秒再试 */
   unsigned asked, silent;     /* 发出去还没有回答的档位，0 表示没有；等了几秒 */
   uint64_t behind;            /* 从什么时候起比要求的快，0 表示没有 */
-  uint64_t unsure;            /* 从什么时候起，current 没有测清：只是 GMU 说的，或者以前测过、这次测不清。0 表示测清了 */
-  uint64_t measured;          /* 上一次测频率的时间，不管测没测清。0 表示还没有测过 */
+  uint64_t unsure;            /* 从什么时候起，current 没有测清：只是 GMU 说的，以前测过、这次测不清，或者 GMU 没有醒着。0 表示测清了 */
+  uint64_t measured;          /* 上一次测频率的时间，不管测没测清。0 表示还没有测过，或者要马上测 */
   bool lost;                  /* 有一条请求没有等到回答，它仍可能突然生效，所以也要隔一阵测一次频率 */
   bool broken;                /* 消息队列的内容不对，不能再用 */
   uint32_t error;             /* 以下只用于日志：GMU 说的原因，最近一次测到的频率 */
