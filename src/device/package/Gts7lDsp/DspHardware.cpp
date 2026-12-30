@@ -90,7 +90,12 @@ bool openInterrupts(void (*arrived)(unsigned, unsigned)) {
   LOG("interrupts: opening %llx", interruptBase);
   if (!interruptWindow.adopt(mapPhysical(interruptBase, 0x1000, 0))) return false;
   whenArrived = arrived;
-  const IOReturn result = armcpu_spi_attach(interruptNumber, false, interrupted, nullptr, nullptr, nullptr);
+  // 这里比中断控制器的驱动启动得早，它没准备好时等一会儿再登记
+  IOReturn result = kIOReturnNotReady;
+  for (unsigned i = 0; i < 60 && result == kIOReturnNotReady; i++) {
+    if (i) IOSleep(500);
+    result = armcpu_spi_attach(interruptNumber, false, interrupted, nullptr, nullptr, nullptr);
+  }
   LOG("interrupts: number %u, result %x", interruptNumber, result);
   return result == kIOReturnSuccess;                      // 即使失败也能工作：线程另外会定时查看
 }
