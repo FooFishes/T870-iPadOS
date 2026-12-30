@@ -6,6 +6,7 @@
 #include "Link.h"
 #include "Metal.h"
 #include "Objc.h"
+#include "Photo.h"
 #include "Values.h"
 
 typedef void *(*exception_filter)(void *exception);
@@ -31,6 +32,14 @@ static bool noise(const char *text) {
   return false;
 }
 
+// 软件 H.264 编码器（VideoProcessing）自己写的错误。它遇到错误时常常只写一行，然后照样继续
+static bool from_encoder(const char *text) {
+  static const char *const words[] = {"H.264: ", "H264VideoEncoder", "JVTLib", "Encoder failed", "EncodeFrame}", "EmitFrames}", "PrepareEncode", "Parameters failed",
+                                      "CodingParameters Failed", "hwEncoder"};
+  for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) if (contains(text, words[i])) return true;
+  return false;
+}
+
 static void forward(uint8_t type, void *message) {
   static uint32_t lines;
   char *text = os_log_copy_message_string(message);
@@ -38,7 +47,7 @@ static void forward(uint8_t type, void *message) {
   // 只要相机的：CMCapture 的每一行都以 <<<< 类名 >>>> 开头。其他内容（声音设备的名称等）不写。
   // 照片和录像还要经过别的库的编码器，它们只写断言和错误码，这两种行里没有名称之类的内容
   const bool ours = contains(text, "<<<< BW") || contains(text, "<<<< FigCapture") || contains(text, "<<<< FigVideoCapture") ||
-                    (type >= 16 && contains(text, "<<<< ") && (contains(text, "Fig assert") || contains(text, "signalled err")));
+                    (type >= 16 && ((contains(text, "<<<< ") && (contains(text, "Fig assert") || contains(text, "signalled err"))) || from_encoder(text)));
   if (ours && (type >= 16 || !noise(text)) && __atomic_load_n(&lines, __ATOMIC_RELAXED) < 600) {
     simplify(text, true);
     if (link_log("os %02x: %.400s", type, text)) __atomic_add_fetch(&lines, 1, __ATOMIC_RELAXED);
@@ -89,6 +98,7 @@ void watch_start(void) {
     metal_start();
     codecs_start();
     encoder_start();
+    photo_start();
     link_log("watching CMCapture%s", method ? "" : ", its camera node was not found");
   }
   pthread_mutex_unlock(&lock);

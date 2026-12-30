@@ -20,7 +20,7 @@ from sign import sign, trust_list  # noqa: E402
 NAME = 'H13ISP.mediacapture'                                   # CMCapture 里写死的文件名
 INSTALL = f'/System/Library/MediaCapture/{NAME}'
 TARGET = 'arm64-apple-ios17.0'
-SOURCES = ('Device', 'Stream', 'Values', 'Link', 'Develop', 'Exposure', 'Watch', 'Metal', 'Encoder', 'Codecs')
+SOURCES = ('Device', 'Stream', 'Values', 'Link', 'Develop', 'Exposure', 'Watch', 'Metal', 'Encoder', 'Codecs', 'Photo', 'Jpeg')
 CHECK = 'sleepd'                                               # 测试程序代替的后台程序，见 check/Check.c
 # 沙盒与系统自带的「相机」相同（MobileSlideShow），否则后台程序默认的沙盒不允许它找相机服务
 CHECK_ENTITLEMENTS = {'platform-application': True, 'com.apple.private.avfoundation.background-camera-access': True,
@@ -34,6 +34,7 @@ LIBRARIES = {
     f'{FRAMEWORKS}/CoreMedia.framework/CoreMedia': r'CM\w+',
     f'{FRAMEWORKS}/CoreVideo.framework/CoreVideo': r'CV\w+|kCV\w+',
     f'{FRAMEWORKS}/VideoToolbox.framework/VideoToolbox': r'VT\w+',
+    f'{FRAMEWORKS}/IOSurface.framework/IOSurface': r'IOSurface\w+',      # 要排在 IOKit 前面
     f'{FRAMEWORKS}/IOKit.framework/Versions/A/IOKit': r'IO\w+',
     '/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture': r'FigCapture\w+',
     '/usr/lib/libMobileGestalt.dylib': r'MG\w+',
