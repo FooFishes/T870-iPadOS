@@ -7,7 +7,7 @@
 
 namespace {
 constexpr uint64_t mainClocks = 0x100000, cameraClocks = 0xad00000;
-enum MainClock : unsigned { mainAhb = 0xb008, mainAxi = 0xb02c, mainCrystal = 0xb040 };
+enum MainClock : unsigned { mainAhb = 0xb008, mainAxi = 0xb02c, mainSlowAxi = 0xb030, mainCrystal = 0xb040 };
 // 每个时钟源有两个寄存器：+0 命令，+4 来源和分频
 enum ClockSource : unsigned { slowBusSource = 0x7058, dataBusSource = 0xc0f8, cci0Source = 0xc0bc, cci1Source = 0xc0d8, receiverSource = 0xa068,
                               liteSource = 0xc000, liteDecoderSource = 0xc01c, mclkSource = 0x5000, phyTimerSource = 0x6000 };
@@ -22,7 +22,7 @@ constexpr uint32_t clockOff = 1u << 31, pllLocked = 1u << 31, pllOutput = 1u << 
 
 Registers main, camera;
 Rpmh rpmh;
-bool opened;
+bool opened, memoryReady;
 
 bool map() {
   return (main.base || main.adopt(mapPhysical(mainClocks, 0x10000, 0))) && (camera.base || camera.adopt(mapPhysical(cameraClocks, 0x10000, 0)));
@@ -166,6 +166,22 @@ bool raiseLevels() {
 // 相机写内存经过的几段总线。MM0 和 MM1 上有屏幕的票。每段宽 32 字节，单位 KB/s，按 3264×2448、30 帧的两倍申请
 struct Path { const char *name; uint32_t address, before; bool added; };
 Path paths[] = {{"MM0", 0, 0, false}, {"MM1", 0, 0, false}, {"MM2", 0, 0, false}, {"MM3", 0, 0, false}};
+bool power_memory(bool on) {
+  constexpr uint32_t width = 32, average = 600000, peak = 1200000;
+  bool ok = true;
+  for (Path &path : paths) {
+    if (on == path.added) continue;
+    command_entry entry;
+    if (on && (!rpmh.find(path.name, &entry) || !rpmh.read(entry.address, &path.before))) { LOG("bus %s cannot be read", path.name); ok = false; break; }
+    if (on) path.address = entry.address;
+    const uint32_t ours = on ? bus_vote(&entry, width, average, peak) : 0;
+    const RpmhCommand command = {path.address, on ? bus_vote_add(path.before, ours) : bus_vote_again(path.before)};
+    const bool accepted = (!on || ours) && rpmh.write(&command, 1);
+    if (on || !accepted) LOG("bus %s: %08x, now %08x %s", path.name, path.before, command.value, accepted ? "accepted" : "NOT confirmed");
+    if (on) { path.added = accepted; ok &= accepted; } else path.added = false;
+  }
+  return ok;
+}
 }  // namespace
 
 void power_look() {
@@ -198,9 +214,10 @@ bool power_open() {
     if (!rpmh.write(supply, 2)) { LOG("%s not confirmed", rail.name); return false; }
   }
   if (!raiseLevels()) return false;
+  const bool votes = power_memory(true);
   // 先开总线时钟，否则读相机时钟控制器会使整个系统停住
-  bool ok = enable(main, mainAhb, "main ahb") && enable(main, mainCrystal, "main crystal") && enable(main, mainAxi, "main axi");
-  if (!ok) { lowerLevels(); return false; }
+  bool ok = enable(main, mainAhb, "main ahb") && enable(main, mainCrystal, "main crystal");
+  if (!ok) { power_memory(false); lowerLevels(); return false; }
   opened = true;                                       // 从这里起可以访问相机的时钟控制器，出错时由 power_close 收尾
   LOG("before: power %08x %08x, PLL mode %08x user %08x", camera.read(powerSwitch), camera.read(powerSwitch + 4), camera.read(pllMode), camera.read(pllUser));
   ok = enable(camera, powerSwitchClock, "power switch") && startPll() && switchPower(true);
@@ -208,37 +225,29 @@ bool power_open() {
   ok = ok && select(dataBusSource, pllThird, 2, "data bus") && enable(camera, dataBus, "data bus") && enable(camera, dataBusCrystal, "data bus crystal");
   ok = ok && select(cci0Source, pllHalf, 32, "cci0") && enable(camera, cci0Clock, "cci0") && select(cci1Source, pllHalf, 32, "cci1") && enable(camera, cci1Clock, "cci1");
   for (unsigned pin = 101; pin <= 108 && ok; pin++) ok = setPin(pin, pinPullUp | pinFirstFunction | pinStrength2);
-  if (!ok) power_close();
-  return ok;
+  if (!ok) { power_close(); return false; }
+  // 通往内存的时钟要等相机的总供电和 CAMNOC 时钟都有了才转得起来，Linux 的 camss.c 也把它（cam_hf_axi）放在最后。
+  // 读传感器编号用不到它，所以这里失败不影响，只是不能收画面
+  const bool fast = enable(main, mainAxi, "main axi"), slow = enable(main, mainSlowAxi, "main slow axi");
+  memoryReady = votes && fast;
+  LOG("path to memory: votes %s, axi %08x, slow axi %08x%s", votes ? "accepted" : "NOT confirmed", main.read(mainAxi), main.read(mainSlowAxi), fast && slow ? "" : ", NOT running");
+  return true;
 }
+
+bool power_memory_ready() { return opened && memoryReady; }
 
 void power_close() {
   if (!opened) return;
-  opened = false;
+  opened = memoryReady = false;
+  enable(main, mainAxi, "", false);
+  enable(main, mainSlowAxi, "", false);
   constexpr unsigned clocks[] = {cci0Clock, cci1Clock, dataBus, dataBusCrystal, coreBus, controlBus}, sources[] = {cci0Source, cci1Source, dataBusSource, slowBusSource};
   for (unsigned offset : clocks) enable(camera, offset, "", false);
   for (unsigned source : sources) select(source, crystal, 2, "idle");
   switchPower(false);
   stopPll();
-  enable(main, mainAxi, "", false);
+  power_memory(false);
   lowerLevels();
-}
-
-bool power_memory(bool on) {
-  constexpr uint32_t width = 32, average = 600000, peak = 1200000;
-  bool ok = true;
-  for (Path &path : paths) {
-    if (on == path.added) continue;
-    command_entry entry;
-    if (on && (!rpmh.find(path.name, &entry) || !rpmh.read(entry.address, &path.before))) { LOG("bus %s cannot be read", path.name); ok = false; break; }
-    if (on) path.address = entry.address;
-    const uint32_t ours = on ? bus_vote(&entry, width, average, peak) : 0;
-    const RpmhCommand command = {path.address, on ? bus_vote_add(path.before, ours) : bus_vote_again(path.before)};
-    const bool accepted = (!on || ours) && rpmh.write(&command, 1);
-    if (on || !accepted) LOG("bus %s: %08x, now %08x %s", path.name, path.before, command.value, accepted ? "accepted" : "NOT confirmed");
-    if (on) { path.added = accepted; ok &= accepted; } else path.added = false;
-  }
-  return ok;
 }
 
 bool receiver_clocks(unsigned phy, bool on) {
