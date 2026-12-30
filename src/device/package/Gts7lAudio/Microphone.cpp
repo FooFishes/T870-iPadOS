@@ -200,7 +200,8 @@ struct Codec {
   }
 } codec;
 
-// 时钟和数据引脚各看 200 次，数有多少次是高电平。时钟应当有高有低；数据一直不变说明麦克风没有回应
+// 时钟和数据引脚各看 200 次，数有多少次是高电平。数据约一半是高电平说明麦克风在工作，一直不变说明没有回应。
+// 时钟是输出引脚，这里总是读到 0，正常工作时也一样（v137）
 void logPins(const char *when) {
   unsigned highs[AUDIO_PINS] = {};
   for (unsigned i = 0; i < 200; i++) {
@@ -212,12 +213,12 @@ void logPins(const char *when) {
 
 // ---- 主麦克风的供电 ----
 
-// 只在它没有打开时才打开，电压固定 1.8 V，之后一直开着，与安卓相同。没有 gts7l-mic-supply=1 时只读
+// 只在它没有打开时才打开，电压固定 1.8 V，之后一直开着，与安卓相同。gts7l-mic-supply=0 时只读
 void supplyMain() {
   static Rpmh rpmh;
   static bool ready;
   struct command_entry entry;
-  uint32_t wanted = 0;
+  uint32_t wanted = 1;
   PE_parse_boot_argn("gts7l-mic-supply", &wanted, sizeof(wanted));
   if (!ready && !(ready = rpmh.start())) { LOG("cannot reach the supply hardware"); return; }
   if (!rpmh.find("ldoc4", &entry)) { LOG("ldoc4 is not in the command database"); return; }
@@ -228,7 +229,7 @@ void supplyMain() {
     LOG("supply ldoc4 at %05x %s: %s, %u mV, %s, mode %u, raw %08x %08x", entry.address, when, ok ? "read" : "NO ANSWER", volts & 0xffff, on & 1 ? "on" : "off", mode & 0xff, volts, on);
     return ok;
   };
-  if (!look("before") || (on & 1) || wanted != 1) return;
+  if (!look("before") || (on & 1) || !wanted) return;
   const RpmhCommand commands[] = {{entry.address, 1800}, {entry.address + 4, 1}};
   LOG("supply ldoc4 1800 mV %s", rpmh.write(commands, 2) ? "accepted" : "NOT confirmed");
   look("after");
@@ -392,7 +393,7 @@ void measure(const char *what, const struct codec_write *change, uint32_t count)
   logStream(what);
 }
 
-// 录 10 秒，前 2 秒主麦克风的供电保持原样，然后打开：主麦克风从没有声音变成有声音，才说明供电就是原因。
+// 录 10 秒，前 2 秒主麦克风的供电保持原样，然后打开：主麦克风应当从没有声音变成有声音。
 // 接着做几项不需要有人出声的检查：
 //   主麦克风仍然没有声音时，改听时钟的另一个边沿，排除左右接反；
 //   增益从 18 dB 降到 1 dB，底噪应当小到七分之一，说明数据确实来自解调器；

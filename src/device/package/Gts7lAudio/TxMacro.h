@@ -2,8 +2,8 @@
 // 这里只列出要写的寄存器和顺序，不接触硬件，可以在电脑上测试。
 //
 // 接线（设备树 bolero-cdc、lpi_pinctrl 和 vendor/etc/mixer_paths.xml）：
-//   主麦克风  DMIC1，时钟是音频引脚 6，数据是引脚 7，交给解调器 0。设备树没有写它的供电，推测是 pm8150a 的 L4（1.8 V）：
-//             三星的 audio_gts7xl_common.dtsi 让 L4 一直开着，又没有写给谁用；同系列的 canvas 和 picasso 用 L4 给麦克风供电
+//   主麦克风  DMIC1，时钟是音频引脚 6，数据是引脚 7，交给解调器 0。供电是 pm8150a 的 L4（1.8 V）。
+//             设备树只让 L4 一直开着，没有写给谁用（三星的 audio_gts7xl_common.dtsi）；v137 实测：关着时没有声音，打开后就有
 //   副麦克风  DMIC3，时钟是音频引脚 8，数据是引脚 9，交给解调器 1，供电是 pm8150a 的 L5（1.8 V）
 //   两个解调器接到端口 TX_CODEC_DMA_TX_3 的两个声道
 // 寄存器的含义取自 Linux 的 lpass-tx-macro.c、lpass-va-macro.c 和 pinctrl-lpass-lpi.c。

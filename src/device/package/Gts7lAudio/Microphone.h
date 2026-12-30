@@ -1,6 +1,6 @@
 // 平板内置麦克风的硬件部分：时钟、寄存器、ADSP 会话。声音按段交给 MicSink。
 // 副麦克风的供电（ldoc5）也是 Wi-Fi 天线开关的供电，由 Gts7lPcie 打开，所以要开着 Wi-Fi。
-// 主麦克风在 v133 里没有声音，供电推测是 ldoc4（见 TxMacro.h），启动参数 gts7l-mic-supply=1 时才打开，默认只读
+// 主麦克风的供电是 ldoc4（见 TxMacro.h），由这里打开。启动参数 gts7l-mic-supply=0 时只读它的状态，主麦克风没有声音
 #pragma once
 #include <stdint.h>
 
