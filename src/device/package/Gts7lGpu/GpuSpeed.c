@@ -15,12 +15,15 @@ static unsigned level_at(unsigned khz) {
   return 0;
 }
 
-// 实测现在是哪一档，测清了就记下来。连续两次一致才算，返回 0 表示测不清
+// 实测现在是哪一档，测清了就记下来。连续两次一致才算，返回 0 表示测不清：以前测清过的也从这时起存疑，隔一阵再测，太久就不再相信
 static unsigned measure(struct gpu_speed *s, uint64_t now) {
   s->measured = now;
   s->khz = s->clock();
   const unsigned level = level_at(s->khz);
-  if (!level || level != level_at(s->clock())) return 0;
+  if (!level || level != level_at(s->clock())) {
+    if (!s->unsure) s->unsure = now;
+    return 0;
+  }
   s->current = level;
   s->unsure = 0;
   return level;
@@ -57,7 +60,6 @@ static const char *answered(struct gpu_speed *s, AdrenoHfiStatus status, unsigne
   if (real) { s->tries = 0; return "changed"; }
   // 失败的次数要等测清以后才能清零
   s->current = level;
-  if (!s->unsure) s->unsure = now;
   return "agreed, the clock is not measured yet";
 }
 
@@ -90,7 +92,7 @@ static const char *follow(struct gpu_speed *s, unsigned wanted, bool awake, uint
   if (s->asked) return collect(s, now);
   if (now - s->measured >= (s->lost || s->unsure ? GPU_SPEED_CHECK : GPU_SPEED_AGAIN)) {
     const bool unsure = s->unsure;
-    if (measure(s, now) && unsure && s->current != wanted) return failed(s, "the clock did not change although the GMU agreed");
+    if (measure(s, now) && unsure && s->current != wanted) return failed(s, "the clock is not at the level it should be");
   }
   if (s->current == wanted) {
     if (!s->unsure) s->tries = s->pause = 0;

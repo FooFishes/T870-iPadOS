@@ -196,6 +196,29 @@ static void unconfirmed(void) {
   check(gmu.measurements < 20, "复测的次数不多");
 }
 
+// 复核里的情况：已经核实过，后来测不了了，频率又自己变了回去
+static void blinded(void) {
+  boot();
+  for (unsigned i = 0; i < 60; i++) second(88);
+  const unsigned goal = speed.goal;
+  check(goal < 7 && speed.current == goal && !speed.unsure && follows(), "降下来，测清了");
+  gmu.level = 7;
+  gmu.blindUntil = gmu.ms + 75000;
+  unsigned trustedFor = 0, corrected = 0;
+  for (unsigned i = 0; i < 75; i++) { second(80); trustedFor += follows(); }
+  check(trustedFor <= 60 + 30 && !follows(), "测不了以后，只再相信一小段时间");
+  while (gmu.level == 7 && corrected < 100) { second(80); corrected++; }
+  check(corrected <= 14 && gmu.level == goal && speed.current == goal, "又能测了，十几秒内改回来");
+  second(80);
+  check(follows(), "测清以后恢复信任");
+  // 再也测不了
+  gmu.noClock = true;
+  for (unsigned i = 0; i < 95; i++) second(80);
+  const unsigned before = gmu.measurements;
+  for (unsigned i = 0; i < 600; i++) { second(80); check(!follows(), "一直测不了，一直不相信"); }
+  check(gmu.measurements - before <= 61, "每十秒测一次，不会更多");
+}
+
 // 温控按时间判断，和问了几次没有关系
 static void stale(void) {
   boot();
@@ -254,6 +277,7 @@ int main(void) {
   damaged();
   surprise();
   unconfirmed();
+  blinded();
   stale();
   mixed();
   printf("%s：%u 项检查，%u 项失败\n", failures ? "FAIL" : "PASS", checks, failures);
