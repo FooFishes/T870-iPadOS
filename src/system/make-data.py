@@ -52,11 +52,14 @@ SETTINGS = {
     **{f'{home}/Library/Preferences/{name}': DISPLAY for home in ('root', 'mobile') for name in ('backboardd', '.GlobalPreferences')},
 }
 
-# watchdogd 需要苹果的硬件看门狗（IOWatchdog），没有时会反复崩溃，launchd 随后让系统 panic。
-# 这是 launchd 自己的停用列表：系统服务和 mobile 用户的服务各一份；migrated 表示不再从旧格式导入
+# 停用两个依赖苹果硬件的服务。这是 launchd 自己的停用列表：系统服务和 mobile 用户的服务各一份；migrated 表示不再从旧格式导入
+# watchdogd        没有硬件看门狗（IOWatchdog）时反复崩溃，launchd 随后让系统 panic
+# fairplayd.A2     一启动就退出，发给它的请求留在 launchd 里，永远没有答复。定位服务因此停住，地图、新闻等应用打开后是黑屏。
+#                  停用后请求立刻得到“没有这个服务”。受 FairPlay 保护的内容本来就不能播放
+OFF = plistlib.dumps({'com.apple.watchdogd': True, 'com.apple.fairplayd.A2': True})
 OVERRIDES = {
-    'db/com.apple.xpc.launchd/disabled.plist': plistlib.dumps({'com.apple.watchdogd': True}),
-    'db/com.apple.xpc.launchd/disabled.501.plist': plistlib.dumps({'com.apple.watchdogd': True}),
+    'db/com.apple.xpc.launchd/disabled.plist': OFF,
+    'db/com.apple.xpc.launchd/disabled.501.plist': OFF,
     'db/com.apple.xpc.launchd/disabled.migrated': b'',
 }
 
