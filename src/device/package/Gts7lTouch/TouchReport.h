@@ -1,4 +1,4 @@
-// 交给系统的 HID 报告：触摸屏和按键各一份描述符，以及把手指数据编成报告的规则。不访问硬件
+// 交给系统的 HID 报告：触摸屏、按键和设备方向各一份描述符，以及把手指数据编成报告的规则。不访问硬件
 //
 // 系统的 IOHIDEventDriver 为描述符里的每个 Finger 集合建立一个触点。几条由它的行为决定的规则：
 //   - 触摸屏集合（用法 0x0D/4）会被标记为内置主屏；
@@ -21,10 +21,15 @@ enum {
   TOUCH_REPORT_SIZE = 6 * NVT_CONTACTS,
   // 按键报告只有 1 字节
   BUTTON_HOME = 1, BUTTON_POWER = 2, BUTTON_VOLUME_UP = 4, BUTTON_VOLUME_DOWN = 8,
+  // 方向报告也只有 1 字节，每一位对应一个方向，同时只置一位
+  FACING_PORTRAIT = 2, FACING_UPSIDE_DOWN = 4, FACING_LANDSCAPE_LEFT = 8, FACING_LANDSCAPE_RIGHT = 16,
 };
 
-extern const uint8_t touch_descriptor[], button_descriptor[];
-extern const size_t touch_descriptor_size, button_descriptor_size;
+extern const uint8_t touch_descriptor[], button_descriptor[], facing_descriptor[];
+extern const size_t touch_descriptor_size, button_descriptor_size, facing_descriptor_size;
+
+// 从竖屏起每次转 90 度，第 quarter 次之后的方向
+uint8_t facing_report(unsigned quarter);
 
 struct touch_tracker {
   struct { uint8_t down, edge; uint16_t x, y; } fingers[NVT_CONTACTS];   // edge：这次触摸是从屏幕边缘开始的

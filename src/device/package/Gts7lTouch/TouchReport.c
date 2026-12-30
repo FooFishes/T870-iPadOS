@@ -31,6 +31,21 @@ const uint8_t button_descriptor[] = {
 };
 const size_t button_descriptor_size = sizeof button_descriptor;
 
+// CoreMotion 寻找用法 0x20/0x8A 的设备。0xFF0C 页的 0x64 到 0x6A 依次是：不确定、竖屏、倒竖屏、左横屏、右横屏、朝上、朝下。
+// 某一位从 0 变成 1 时，系统收到一次方向改变
+const uint8_t facing_descriptor[] = {
+  0x05, 0x20, 0x09, 0x8A, 0xA1, 0x01,
+  0x06, 0x0C, 0xFF, 0x19, 0x64, 0x29, 0x6A, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x07, 0x81, 0x02,
+  0x95, 0x01, 0x81, 0x03,
+  0xC0,
+};
+const size_t facing_descriptor_size = sizeof facing_descriptor;
+
+uint8_t facing_report(unsigned quarter) {
+  static const uint8_t turns[] = {FACING_PORTRAIT, FACING_LANDSCAPE_LEFT, FACING_UPSIDE_DOWN, FACING_LANDSCAPE_RIGHT};
+  return turns[quarter & 3];
+}
+
 enum { EDGE = 48 };                               // 像素，约 4.5 毫米
 
 static uint8_t at_edge(const struct nvt_contact *c) {

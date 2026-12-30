@@ -1,6 +1,6 @@
 // SM-T870 的触摸屏驱动：从 NT36523 读出手指数据，作为内置触摸屏交给 iPadOS。
 //
-// 向系统发布两个 HID 设备，触摸屏和按键，由系统自带的 IOHIDEventDriver 解释（描述符见 TouchReport.h）。
+// 向系统发布三个 HID 设备，触摸屏、按键和设备方向，由系统自带的 IOHIDEventDriver 解释（描述符见 TouchReport.h）。
 // 系统没有给这类内置触摸屏的匹配项，这里补一条。边缘手势需要的标记见 EdgeMarker。
 //
 // 启动参数
@@ -11,7 +11,7 @@
 //       t秒               只截图
 //       t秒:横.纵          点一下
 //       t秒:横.纵.横.纵[.毫秒]   从一处划到另一处，默认 200 毫秒
-//       t秒:k按键          按一下实体按键：1 主屏幕，2 电源，4 音量上，8 音量下
+//       t秒:k按键          按一下实体按键：1 主屏幕，2 电源，4 音量上，8 音量下，12 两个一起按（旋转屏幕）
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOCatalogue.h>
 #include <IOKit/IOLib.h>
@@ -51,32 +51,33 @@ extern "C" uintptr_t gts7l_event_driver_vtable[];   // IOHIDEventDriver 的虚�
 
 class Gts7lHidPanel : public IOHIDDevice {
   OSDeclareDefaultStructors(Gts7lHidPanel)
-  bool buttons;
-  IOBufferMemoryDescriptor *report;
 public:
-  static Gts7lHidPanel *publish(IOService *provider, bool buttons);
+  struct Kind { const char *name; const uint8_t *descriptor; const size_t *descriptorSize; size_t reportSize; };
+  static Gts7lHidPanel *publish(IOService *provider, const Kind &kind);
   void send(const uint8_t *data, size_t length) {
     memcpy(report->getBytesNoCopy(), data, length);
     handleReport(report, 0 /* 输入报告 */, 0);
   }
   void free() override { OSSafeReleaseNULL(report); IOHIDDevice::free(); }
   OSString *newTransportString() const override { return OSString::withCString("I2C"); }
-  OSString *newProductString() const override { return OSString::withCString(buttons ? "Tab S7 Buttons" : "Tab S7 Touch Screen"); }
+  OSString *newProductString() const override { return OSString::withCString(kind->name); }
   OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(VENDOR, 32); }
   OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(PRODUCT, 32); }
   IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
-    *descriptor = buttons ? IOBufferMemoryDescriptor::withBytes(button_descriptor, button_descriptor_size, kIODirectionOut)
-                          : IOBufferMemoryDescriptor::withBytes(touch_descriptor, touch_descriptor_size, kIODirectionOut);
+    *descriptor = IOBufferMemoryDescriptor::withBytes(kind->descriptor, *kind->descriptorSize, kIODirectionOut);
     return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
   }
+private:
+  const Kind *kind;
+  IOBufferMemoryDescriptor *report;
 };
 OSDefineMetaClassAndStructors(Gts7lHidPanel, IOHIDDevice)
 
-Gts7lHidPanel *Gts7lHidPanel::publish(IOService *provider, bool buttons) {
+Gts7lHidPanel *Gts7lHidPanel::publish(IOService *provider, const Kind &kind) {
   auto *panel = OSTypeAlloc(Gts7lHidPanel);
   if (!panel || !panel->init()) { OSSafeReleaseNULL(panel); return nullptr; }
-  panel->buttons = buttons;
-  panel->report = IOBufferMemoryDescriptor::withCapacity(buttons ? 1 : TOUCH_REPORT_SIZE, kIODirectionOut);
+  panel->kind = &kind;
+  panel->report = IOBufferMemoryDescriptor::withCapacity(kind.reportSize, kIODirectionOut);
   panel->setProperty("Built-In", kOSBooleanTrue);
   if (panel->report && panel->attach(provider)) {
     if (panel->start(provider)) return panel;
@@ -86,7 +87,7 @@ Gts7lHidPanel *Gts7lHidPanel::publish(IOService *provider, bool buttons) {
   return nullptr;
 }
 
-// 两个 HID 设备的父节点，给它们一个独立的工作循环
+// 这些 HID 设备的父节点，给它们一个独立的工作循环
 class Gts7lTouchController : public IOService {
   OSDeclareDefaultStructors(Gts7lTouchController)
   IOWorkLoop *loop = nullptr;
@@ -103,7 +104,10 @@ OSDefineMetaClassAndStructors(Gts7lTouchController, IOService)
 // ---- 触摸 ----
 
 namespace {
-Gts7lHidPanel *screen, *buttons;
+constexpr Gts7lHidPanel::Kind screenKind = {"Tab S7 Touch Screen", touch_descriptor, &touch_descriptor_size, TOUCH_REPORT_SIZE},
+  buttonsKind = {"Tab S7 Buttons", button_descriptor, &button_descriptor_size, 1},
+  facingKind = {"Tab S7 Orientation", facing_descriptor, &facing_descriptor_size, 1};
+Gts7lHidPanel *screen, *buttons, *facing;
 struct touch_tracker tracker;
 struct double_tap taps;
 uint64_t reports;
@@ -200,7 +204,25 @@ void demonstrate() {
 
 }  // namespace
 
-extern "C" void gts7l_buttons(uint8_t pressed) { if (buttons) buttons->send(&pressed, 1); }
+namespace {
+// 真正的加速度计由 SLPI 处理器管理，那颗处理器还没有启动。目前同时按下两个音量键转 90 度
+void turn() {
+  static unsigned quarter;
+  const uint8_t none = 0, now = facing_report(++quarter);
+  if (!facing) return;
+  facing->send(&none, 1);
+  facing->send(&now, 1);
+  LOG("turned to %u degrees", (quarter & 3) * 90);
+}
+}  // namespace
+
+extern "C" void gts7l_buttons(uint8_t pressed) {
+  constexpr uint8_t both = BUTTON_VOLUME_UP | BUTTON_VOLUME_DOWN;
+  static uint8_t before;
+  if ((pressed & both) == both && (before & both) != both) turn();
+  before = pressed;
+  if (buttons) buttons->send(&pressed, 1);
+}
 
 namespace {
 // 参数 gts7l-script 的内容，边走边读
@@ -215,7 +237,7 @@ class Script {
   }
   // 在竖屏的英文键盘上打字，G 是右侧的“前往”或换行，_ 是空格。遇到别的字符停止
   void type() {
-    static const struct { const char *keys; uint16_t x, y, step; } rows[] = {{"qwertyuiop", 72, 2062, 145}, {"asdfghjklG", 132, 2194, 144}, {"zxcvbnm,.", 212, 2322, 142}, {"_", 728, 2448, 0}};
+    static const struct { const char *keys; uint16_t x, y, step; } rows[] = {{"1234567890-=", 164, 1960, 109}, {"qwertyuiop", 232, 2072, 109}, {"asdfghjkl", 252, 2200, 109}, {"G", 1500, 2200, 0}, {"zxcvbnm,.", 306, 2328, 109}, {"_", 824, 2456, 0}};
     for (;; at++) {
       uint32_t x = 0, y = 0;
       for (const auto &row : rows)
@@ -318,9 +340,10 @@ bool publish() {
   IOService *platform = IOService::getPlatform();
   auto *controller = OSTypeAlloc(Gts7lTouchController);
   if (!added || !controller || !controller->init() || !controller->attach(platform) || !controller->start(platform)) { LOG("cannot start"); return false; }
-  screen = Gts7lHidPanel::publish(controller, false);
-  buttons = Gts7lHidPanel::publish(controller, true);
-  LOG("touch screen %s, buttons %s", screen ? "published" : "FAILED", buttons ? "published" : "FAILED");
+  screen = Gts7lHidPanel::publish(controller, screenKind);
+  buttons = Gts7lHidPanel::publish(controller, buttonsKind);
+  facing = Gts7lHidPanel::publish(controller, facingKind);
+  LOG("touch screen %s, buttons %s, orientation %s", screen ? "published" : "FAILED", buttons ? "published" : "FAILED", facing ? "published" : "FAILED");
   return screen && buttons;
 }
 
