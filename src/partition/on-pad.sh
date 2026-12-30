@@ -2,7 +2,7 @@
 # 在平板的 TWRP 里执行 plan.py 的方案；在电脑的模拟磁盘上演练时用的也是这一份。
 #   on-pad.sh <目录> <磁盘> <userdata 分区> <挂载点> check|shrink|table
 # check   只读：确认磁盘、分区表、文件系统与方案制定时一致
-# shrink  缩小已挂载的文件系统并确认结果，然后卸载。分区表不变，这时中止也没有问题
+# shrink  重做 check 的全部检查，缩小已挂载的文件系统并确认结果，然后卸载。分区表不变，这时中止也没有问题
 # table   先检查缩小后的文件系统，再写备份分区表，读回一致后再写主分区表
 # 平板的 shell 只有 32 位整数，所以这里只计算块数，字节数由 plan.py 算好
 # 任何一步不符合预期就停下，不自动重试。诊断留在 <目录> 的 fsck.txt、mount.txt、dmesg.txt
@@ -36,18 +36,37 @@ size_is() { # $1 应有的块数 $2 不符时的说明
   [ "$now" = "$1" ] || stop "文件系统是 $now 块，应当是 $1 块。$2"
 }
 
-# 挂载表里写的可能是 by-name 之类的链接，换成真实的设备再比较
-node=$(readlink -f "$user")
-kernel=/sys/class/block/${node##*/}
+kernel=$(readlink -f "$user")
+kernel=/sys/class/block/${kernel##*/}
+number=$(cat "$kernel/dev") && [ -n "$number" ] || stop "读不出 $user 的设备号"
+# 内核的挂载表，每行：编号 上级 设备号 根 目录 选项 … - 类型 来源 文件系统的选项。
+# 比较设备号，来源写成哪个链接都一样。读不出来时返回 1，不能当成没有挂载
+mounts() { list=$(cat /proc/self/mountinfo) && [ -n "$list" ] && printf '%s\n' "$list"; }
 places() { # userdata 挂载在哪些目录
-  while read -r from at _; do
-    case $from in /*) [ "$(readlink -f "$from")" != "$node" ] || echo "$at" ;; esac
-  done < /proc/mounts
+  list=$(mounts) || return 1
+  printf '%s\n' "$list" | while read -r _ _ dev _ at _; do [ "$dev" != "$number" ] || echo "$at"; done
 }
 mounted() { # userdata 以可写的 F2FS 挂载在 $data 上，而且那里没有别的东西
-  [ "$(grep -c " $data " /proc/mounts)" = 1 ] && grep -q " $data f2fs rw," /proc/mounts && places | grep -qxF "$data"
+  list=$(mounts) || return 1
+  list=$(printf '%s\n' "$list" | while read -r _ _ dev _ at options rest; do
+    [ "$at" = "$data" ] || continue
+    rest=${rest#*- }
+    echo "$dev ${options%%,*} ${rest%% *} ${rest##* }"
+  done)
+  case $list in "$number rw f2fs rw" | "$number rw f2fs rw,"*) [ "$(printf '%s\n' "$list" | wc -l)" -eq 1 ] ;; *) return 1 ;; esac
 }
-unused() { [ -z "$(places)" ] && [ -z "$(ls "$kernel/holders" 2> /dev/null)" ]; }
+unused() { # 没有挂载，也没有映射设备占着
+  at=$(places) || stop "读不出挂载信息，分区表没有改动"
+  held=$(ls "$kernel/holders") || stop "读不出谁在使用 userdata，分区表没有改动"
+  [ -z "$at$held" ] || stop "userdata 还在使用：$at $held"
+}
+ready() { # 与制定方案时一致，可以缩小
+  table before || stop "分区表与制定方案时不同"
+  size_is "$FILESYSTEM" "要重新制定方案"
+  mounted || stop "$user 没有以可写的 F2FS 挂载在 $data"
+  [ "$(stat -f -c '%S' "$data")" = 4096 ] || stop "文件系统的块大小不对"
+  [ "$(stat -f -c '%a' "$data")" -gt $((FILESYSTEM - REQUEST + 2097152)) ] || stop "可用空间不够"
+}
 
 # 平板的 4.19 内核缩小 f2fs 后，检查点的 SIT 日志里可能留下指向已删除区段的空记录，重启后挂载失败
 # （dmesg：Wrong journal entry on segno …）。fsck.f2fs 对它只提示 build_sit_entries: segno(…) is invalid，仍然返回 0，
@@ -75,19 +94,15 @@ parent=${parent%/*}
 [ "$(cat "$kernel/start")" = $((USER_AT * 8)) ] || stop "userdata 的位置不对"
 case $step in
   check)
-    table before || stop "分区表与制定方案时不同"
-    size_is "$FILESYSTEM" "要重新制定方案"
-    mounted || stop "$user 没有以可写的 F2FS 挂载在 $data"
-    [ "$(stat -f -c '%S' "$data")" = 4096 ] || stop "文件系统的块大小不对"
-    [ "$(stat -f -c '%a' "$data")" -gt $((FILESYSTEM - REQUEST + 2097152)) ] || stop "可用空间不够"
+    ready
     echo "检查通过，没有写入" ;;
   shrink)
-    table before || stop "分区表与制定方案时不同"
-    mounted || stop "$user 没有以可写的 F2FS 挂载在 $data"
+    ready   # 上次 check 以后，大小和空间都可能变了
     ./shrink "$data" "$REQUEST" || stop "内核拒绝缩小（errno $?），分区表没有改动"
     size_is "$EXPECTED" "分区表没有改动"
     # 先卸载绑定在上面的目录，例如 /sdcard
-    for m in $(places | sort -r); do
+    at=$(places) || stop "读不出挂载信息，分区表没有改动"
+    for m in $(printf '%s\n' "$at" | sort -r); do
       umount "$m" || stop "不能卸载 $m，分区表没有改动"
     done
     size_is "$EXPECTED" "分区表没有改动"
@@ -96,9 +111,9 @@ case $step in
     table before || stop "分区表与制定方案时不同"
     [ "$EXPECTED" -le "$LIMIT" ] || stop "方案里的大小不对"
     size_is "$EXPECTED" "分区表没有改动"
-    unused || stop "userdata 还在使用"
+    unused
     sound
-    unused || stop "userdata 还在使用"
+    unused
     size_is "$EXPECTED" "分区表没有改动"
     table before || stop "分区表与制定方案时不同"
     dd if=backup.after of="$disk" bs=4096 seek="$BACKUP_AT" conv=notrunc,fsync 2> /dev/null || stop "备份分区表没有写成，主分区表没有改动"
