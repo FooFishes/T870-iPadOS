@@ -15,16 +15,21 @@ static int same(const char *a, const char *b) {
   while (*a && *a == *b) { a++; b++; }
   return *a == *b;
 }
-/* 去掉重复和末尾的斜杠 */
+/* 整理路径：去掉多余的斜杠，处理 . 和 ..。固件用“登记目录/../文件名”这样的写法 */
 static int clean(const char *from, char *to) {
   uint32_t n = 0;
   if (from[0] != '/') return 0;
-  for (; *from; from++) {
-    if (*from == '/' && n && to[n - 1] == '/') continue;
-    if (n == DSP_PATH - 1) return 0;
-    to[n++] = *from;
+  while (*from) {
+    while (*from == '/') from++;
+    uint32_t length = 0;
+    while (from[length] && from[length] != '/') length++;
+    if (!length || (length == 1 && from[0] == '.')) { from += length; continue; }
+    if (length == 2 && from[0] == '.' && from[1] == '.') { while (n && to[--n] != '/') {} from += 2; continue; }
+    if (n + 1 + length >= DSP_PATH) return 0;
+    to[n++] = '/';
+    while (length--) to[n++] = *from++;
   }
-  if (n > 1 && to[n - 1] == '/') n--;
+  if (!n) to[n++] = '/';
   to[n] = 0;
   return 1;
 }

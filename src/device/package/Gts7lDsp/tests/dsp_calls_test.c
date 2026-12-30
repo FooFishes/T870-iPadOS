@@ -199,6 +199,10 @@ static void service(void) {
   CHECK(openPath(REGISTRY "list.csv", "a", &fd) == 0 && writeText(fd, "!", 1) == 0 && withFile(4, fd, 1, 0, WORDS(8, 1), 2) == 9 && withFile(3, fd, 0, 0, NULL, 0) == 0);
   CHECK(dsp_files_find(&files, REGISTRY "list.csv")->size == 14004);
   CHECK(openPath(REGISTRY "list.csv", "r+", &fd) == 0 && withFile(32, 32, fd, 5, NULL, 0) == 0 && dsp_files_find(&files, REGISTRY "list.csv")->size == 5 && withFile(3, fd, 0, 0, NULL, 0) == 0);
+  // 固件用 .. 写到上一级
+  CHECK(openPath(REGISTRY "../sns_reg_version", "w", &fd) == 0 && withFile(3, fd, 0, 0, NULL, 0) == 0);
+  CHECK(dsp_files_find(&files, "/mnt/vendor/persist/sensors/registry/sns_reg_version") && withPath(24, "/../mnt/./vendor/persist/sensors/registry/registry/../sns_reg_version/", NULL, 0) == 0);
+  CHECK(withPath(31, "/..", WORDS(96), 1) == 0);
   // 建立和删除目录
   CHECK(withPath(29, REGISTRY "new", NULL, 0) == 0 && withPath(29, REGISTRY "new", NULL, 0) == 17);
   CHECK(openPath(REGISTRY "new/x", "w", &fd) == 0 && withFile(3, fd, 0, 0, NULL, 0) == 0 && withPath(30, REGISTRY "new", NULL, 0) == 39);
