@@ -115,13 +115,17 @@ bool openBuses() {
   return true;
 }
 
-// 处理器到内存的几段总线。别的系统随处理器频率调整这几票，这里处理器一直是最高频，用 Linux 为最高频配的带宽。
-// 和 PCIe 的投票用同一个硬件，所以放在这里
+// 处理器到内存的几段总线，用 Linux 为最高频配的带宽。和 PCIe 的投票用同一个硬件，所以放在这里。
+// 处理器跟随负载时，gts7l_memory_vote 让前三票在最高和启动时读到的值之间切换。不低于启动时的值，因为屏幕也靠它
+RpmhCommand fastVotes[3], slowVotes[3];
+bool votesKnown;
+
 void openProcessorBuses() {
   uint32_t wanted = 0;
   if (!PE_parse_boot_argn("gts7l-memory-bus", &wanted, sizeof(wanted)) || !wanted) return;
   constexpr uint32_t bandwidth = 8368000, everyVote = 1u << 30 | 1u << 29, ourPriority = 1u << 3;
   constexpr Bus path[] = {{"SH4", 32}, {"SH0", 16}, {"MC0", 4}, {"ACV", 0}};
+  unsigned known = 0;
   for (const Bus &bus : path) {
     struct command_entry entry;
     if (!rpmh.find(bus.name, &entry)) { LOG("%s is not in the command database", bus.name); continue; }
@@ -129,8 +133,14 @@ void openProcessorBuses() {
     rpmh.read(entry.address, &before);
     const uint32_t vote = bus.bytes ? bus_vote(&entry, bus.bytes, 0, bandwidth) : everyVote | ourPriority;
     const RpmhCommand command = {entry.address, vote};
-    LOG("memory bus %s at %05x: %08x, vote %08x %s", bus.name, entry.address, before, vote, vote && rpmh.write(&command, 1) ? "accepted" : "FAILED");
+    const bool accepted = vote && rpmh.write(&command, 1);
+    LOG("memory bus %s at %05x: %08x, vote %08x %s", bus.name, entry.address, before, vote, accepted ? "accepted" : "FAILED");
+    if (bus.bytes && accepted && (before & 1u << 29)) {
+      fastVotes[known] = command;
+      slowVotes[known++] = {entry.address, before | everyVote};
+    }
   }
+  __atomic_store_n(&votesKnown, known == 3, __ATOMIC_RELEASE);
 }
 
 // 等寄存器里的几位变成想要的值，最多 20 毫秒
@@ -335,6 +345,11 @@ uint32_t pcie::takeMessages() {
 
 void pcie::logErrors() {
   LOG("link %08x, root port %08x, device %08x, control %08x", port.read(linkStatus), port.read(command), configuration.read(command), control.read(systemControl));
+}
+
+// 只能在线程里调用。gts7l-memory-bus 没有打开，或者启动时没有全部成功，返回 false
+extern "C" bool gts7l_memory_vote(bool fast) {
+  return __atomic_load_n(&votesKnown, __ATOMIC_ACQUIRE) && rpmh.write(fast ? fastVotes : slowVotes, 3);
 }
 
 // 由 Gts7lPlatform 在 bsd_init 里调用
