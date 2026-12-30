@@ -166,24 +166,31 @@ extern "C" void gts7l_trace_start (void)
 // 停在同一处满 10、30、90、270 秒时各报告一次，满 30 秒时还列出同一进程的所有线程（THREAD 行）。
 // 编号为正是 BSD 系统调用，为负是 Mach 陷入。
 // 有些 Mach 陷入不经过返回处，所以线程也可能是在用户态运行；调用栈是进入内核那一刻的。
+//
+// 同时最多记录 512 个线程。线程正常退出时马上让出位置；被结束的线程来不及，由报告线程每 5 秒清理一次。
+// 没有位置的调用不记录，但会计数，报告成“STUCK table full”：看到这一行，就不能由日志里没有 STUCK 推出没有卡顿。
 extern "C" {
+#include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 uint64_t thread_tid (thread_t thread);
+task_t   proc_task (proc_t p);
+thread_t task_findtid (task_t task, uint64_t tid);
 void gts7l_stuck_enter (int code, const uint64_t *arguments, const uint64_t *caller);
 void gts7l_stuck_exit (void);
 }
 
 struct Waiting {
-  uint64_t  Thread, Since, Arguments[4], Frames[mFrameCount];
+  uint64_t  Thread, Since, Arguments[4], Frames[mFrameCount];   // Thread 为 0 是空位
   int       Code, Pid, Count;
-  unsigned  Next;         // 下一次报告的时间，秒
   bool      Inside;
   char      Name[33];
 };
-static char       mNames[128];
-static Waiting    *mWaiting;
-static const int  mWaitingCount = 512;
+static const int     mWaitingCount = 512;
+static char          mNames[128];
+static Waiting       *mWaiting;       // 只在持有 mWaitingLock 时读写。持有期间只比较和复制，不访问用户内存
+static uint64_t      mDropped;        // 没有位置的调用数，同一把锁
+static IOSimpleLock  *mWaitingLock;
 
 static bool isWatched (const char *name)
 {
@@ -199,44 +206,64 @@ static bool isWatched (const char *name)
   return false;
 }
 
-static Waiting *findWaiting (uint64_t thread, bool create)
+// 返回线程的记录。没有时，wanted 为真就返回一个空位，满了返回 nullptr。
+// 线程编号是连续的，从编号对应的位置找起，多半第一次就找到；中间会有让出的空位，所以要找完一圈才能说没有
+static Waiting *findWaiting (uint64_t thread, bool wanted)
 {
+  Waiting  *empty = nullptr;
   for (int i = 0; i < mWaitingCount; i++) {
-    uint64_t  owner = __atomic_load_n (&mWaiting[i].Thread, __ATOMIC_RELAXED);
-    if (owner == thread) { return &mWaiting[i]; }
-    if (owner == 0) {
-      if (!create) { return nullptr; }
-      if (__atomic_compare_exchange_n (&mWaiting[i].Thread, &owner, thread, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) { return &mWaiting[i]; }
-    }
+    Waiting  *w = &mWaiting[(thread + i) % mWaitingCount];
+    if (w->Thread == thread) { return w; }
+    if ((w->Thread == 0) && (empty == nullptr)) { empty = w; }
   }
-  return nullptr;
+  return wanted ? empty : nullptr;
+}
+
+static void forgetWaiting (uint64_t thread)
+{
+  IOSimpleLockLock (mWaitingLock);
+  if (Waiting *w = findWaiting (thread, false)) { w->Thread = 0; }
+  IOSimpleLockUnlock (mWaitingLock);
 }
 
 extern "C" void gts7l_stuck_enter (int code, const uint64_t *arguments, const uint64_t *caller)
 {
   if (mWaiting == nullptr) { return; }
-  char  name[33] = {};
-  proc_selfname (name, sizeof (name));
-  if (!isWatched (name)) { return; }
-  Waiting  *w = findWaiting (thread_tid (current_thread ()), true);
-  if (w == nullptr) { return; }
-  w->Inside = false;
-  __atomic_thread_fence (__ATOMIC_RELEASE);
-  w->Code = code;
-  w->Pid = proc_selfpid ();
-  w->Next = 10;
-  strlcpy (w->Name, name, sizeof (w->Name));
-  memcpy (w->Arguments, arguments, sizeof (w->Arguments));
-  w->Count = UserFrames (caller, w->Frames);
-  w->Since = mach_absolute_time ();
-  __atomic_store_n (&w->Inside, true, __ATOMIC_RELEASE);
+  Waiting  now = {};
+  proc_selfname (now.Name, sizeof (now.Name));
+  if (!isWatched (now.Name)) { return; }
+  now.Thread = thread_tid (current_thread ());
+  // 361 是 bsdthread_terminate，不再返回
+  if (code == 361) { forgetWaiting (now.Thread); return; }
+  now.Code = code;
+  now.Pid = proc_selfpid ();
+  now.Inside = true;
+  memcpy (now.Arguments, arguments, sizeof (now.Arguments));
+  now.Count = UserFrames (caller, now.Frames);
+  now.Since = mach_absolute_time ();
+  IOSimpleLockLock (mWaitingLock);
+  if (Waiting *w = findWaiting (now.Thread, true)) { *w = now; } else { mDropped++; }
+  IOSimpleLockUnlock (mWaitingLock);
 }
 
 extern "C" void gts7l_stuck_exit (void)
 {
   if (mWaiting == nullptr) { return; }
-  Waiting  *w = findWaiting (thread_tid (current_thread ()), false);
-  if (w != nullptr) { w->Inside = false; }
+  const uint64_t  thread = thread_tid (current_thread ());
+  IOSimpleLockLock (mWaitingLock);
+  if (Waiting *w = findWaiting (thread, false)) { w->Inside = false; }
+  IOSimpleLockUnlock (mWaitingLock);
+}
+
+static bool isAlive (const Waiting *w)
+{
+  proc_t    p = proc_find (w->Pid);
+  if (p == nullptr) { return false; }
+  task_t    task = proc_task (p);
+  thread_t  thread = task != nullptr ? task_findtid (task, w->Thread) : nullptr;
+  if (thread != nullptr) { thread_deallocate (thread); }
+  proc_rele (p);
+  return thread != nullptr;
 }
 
 static uint64_t PrintWaiting (const char *kind, const Waiting *w)
@@ -250,25 +277,50 @@ static uint64_t PrintWaiting (const char *kind, const Waiting *w)
   return elapsed;
 }
 
-static void ReportWaiting (void *, wait_result_t)
+// 报告线程自己的一份。Copy 是这一次看到的全部记录，每条都是完整的；Since 和 Next 记住各个位置报告到第几次
+struct Report {
+  Waiting   Copy[mWaitingCount];
+  uint64_t  Since[mWaitingCount];
+  unsigned  Next[mWaitingCount];   // 下一次报告的时间，秒
+};
+
+static void ReportWaiting (void *context, wait_result_t)
 {
-  int  listed = 0;   // 已经列过所有线程的进程
+  Report    *report = static_cast<Report *> (context);
+  uint64_t  dropped = 0, reported = 0;
+  int       listed = 0;   // 已经列过所有线程的进程
   for (;;) {
     IOSleep (5000);
-    for (int i = 0; (i < mWaitingCount) && (mWaiting[i].Thread != 0); i++) {
-      Waiting   *w = &mWaiting[i];
-      uint64_t  elapsed;
+    // 逐条加锁，每次只挡住别的线程一条记录的时间
+    for (int i = 0; i < mWaitingCount; i++) {
+      IOSimpleLockLock (mWaitingLock);
+      report->Copy[i] = mWaiting[i];
+      dropped = mDropped;
+      IOSimpleLockUnlock (mWaitingLock);
+    }
+    for (auto &w : report->Copy) {
+      if ((w.Thread != 0) && !isAlive (&w)) { forgetWaiting (w.Thread); w.Thread = 0; }
+    }
+    if (dropped != reported) {
+      IOLog ("STUCK table full: %llu calls not recorded\n", dropped);
+      reported = dropped;
+    }
+    for (int i = 0; i < mWaitingCount; i++) {
+      const Waiting  *w = &report->Copy[i];
+      uint64_t       elapsed;
+      if (w->Thread == 0) { continue; }
+      if (report->Since[i] != w->Since) { report->Since[i] = w->Since; report->Next[i] = 10; }
       absolutetime_to_nanoseconds (mach_absolute_time () - w->Since, &elapsed);
-      // 361 和 368 是线程退出和空闲的工作线程；主线程等在消息循环里也很常见，所以列线程时看的是信号量和锁
-      if (!w->Inside || (w->Code == 361) || (w->Code == 368) || (elapsed < w->Next * NSEC_PER_SEC)) { continue; }
+      // 368 是空闲的工作线程；主线程等在消息循环里也很常见，所以列线程时看的是信号量和锁
+      if (!w->Inside || (w->Code == 368) || (elapsed < report->Next[i] * NSEC_PER_SEC)) { continue; }
       PrintWaiting ("STUCK", w);
-      if ((w->Next == 30) && (w->Code != -47) && (w->Pid != listed)) {
+      if ((report->Next[i] == 30) && (w->Code != -47) && (w->Pid != listed)) {
         listed = w->Pid;
-        for (int k = 0; (k < mWaitingCount) && (mWaiting[k].Thread != 0); k++) {
-          if (mWaiting[k].Pid == listed) { PrintWaiting (mWaiting[k].Inside ? "THREAD in" : "THREAD out", &mWaiting[k]); }
+        for (auto &other : report->Copy) {
+          if ((other.Thread != 0) && (other.Pid == listed)) { PrintWaiting (other.Inside ? "THREAD in" : "THREAD out", &other); }
         }
       }
-      w->Next *= 3;
+      report->Next[i] *= 3;
     }
   }
 }
@@ -277,11 +329,17 @@ extern "C" void gts7l_stuck_start (void)
 {
   if (!PE_parse_boot_argn ("gts7l-stuck", mNames, sizeof (mNames)) || (mNames[0] == 0)) { return; }
   thread_t  thread;
-  mWaiting = static_cast<Waiting *> (IOMallocZero (sizeof (Waiting) * mWaitingCount));
-  if ((mWaiting != nullptr) && (kernel_thread_start (ReportWaiting, nullptr, &thread) == KERN_SUCCESS)) {
+  Report    *report = static_cast<Report *> (IOMallocZero (sizeof (Report)));
+  Waiting   *table = static_cast<Waiting *> (IOMallocZero (sizeof (Waiting) * mWaitingCount));
+  mWaitingLock = IOSimpleLockAlloc ();
+  if ((report == nullptr) || (table == nullptr) || (mWaitingLock == nullptr)) { return; }
+  mWaiting = table;
+  if (kernel_thread_start (ReportWaiting, report, &thread) == KERN_SUCCESS) {
     thread_deallocate (thread);
     gts7l_tracing = 1;
     IOLog ("Gts7lPlatform: watching %s\n", mNames);
+  } else {
+    mWaiting = nullptr;
   }
 }
 
@@ -291,7 +349,6 @@ extern "C" void gts7l_stuck_start (void)
 // 写成“用户态+内核态”，后面是缺页次数。进程号 0 是内核自己的线程。
 extern "C" {
 #include <sys/proc_info.h>
-task_t proc_task (proc_t p);
 extern unsigned int  vm_page_free_count, vm_page_active_count, vm_page_inactive_count, vm_page_wire_count, vm_page_speculative_count, vm_page_pageable_external_count;
 extern int           vm_num_swap_files;
 extern int64_t       compressor_bytes_used;
