@@ -32,6 +32,7 @@ DIRECTORIES = [
     ('./containers/Bundle', INSTALLD, 0o755), ('./containers/Data', INSTALLD, 0o755),
     ('./containers/Data/System', INSTALLD, 0o755), ('./containers/Shared', INSTALLD, 0o755),
     ('./containers/Shared/SystemGroup', INSTALLD, 0o755), ('./containers/Temp', INSTALLD, 0o755),
+    ('./db/dhcpclient', ROOT, 0o755), ('./db/dhcpclient/leases', ROOT, 0o755),    # 地址租约。configd 启动时数据卷还没有挂载，它自己建不了
 ]
 BUILD = '21H461'
 # 没有压缩格式的帧缓冲，也还没有 GPU

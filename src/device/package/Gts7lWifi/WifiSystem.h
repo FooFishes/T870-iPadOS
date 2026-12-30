@@ -1,0 +1,34 @@
+// iPadOS 的 Wi-Fi 请求和网卡之间的转换。系统用两个 ioctl 读写编号的项目，用内核事件得知结果；
+// 各项的格式来自对 17.7.11 的 IO80211 动态库的分析，见 WifiSystem.c。
+// 这里不涉及内核的接口，可以在电脑上测试
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include "nw_abi.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// 事件编号，内核事件的类别是 KEV_IEEE80211_CLASS
+enum { WIFI_EVENT_POWER = 1, WIFI_EVENT_SSID = 2, WIFI_EVENT_BSSID = 3, WIFI_EVENT_LINK = 4, WIFI_EVENT_JOINED = 9, WIFI_EVENT_SCANNED = 10 };
+enum { WIFI_REQUEST_BYTES = 10240 };                                   // 缓冲区最多这么大
+
+struct wifi_channel { uint16_t mhz; uint8_t passive, radar, wide40, wide80; };   // 只能被动扫描、要避让雷达、可用 40 和 80 MHz
+
+struct wifi_request { uint32_t type, value, length; uint8_t *data; };  // data 有 length 字节，已经从进程复制进来
+
+// 返回 errno。读取时把结果写回 value、data 和 length
+int wifi_system_get(struct wifi_request *request);
+int wifi_system_set(struct wifi_request *request);
+void wifi_system_scanned(void);                                        // 以下三个是网卡的消息
+void wifi_system_joined(int result);
+void wifi_system_lost(int reason);
+
+// 由使用者提供
+void wifi_system_event(uint32_t code, const void *data, size_t length);
+void wifi_system_link(int up);                                         // 网络接口应当报告的连接状态
+int wifi_system_channel(int index, struct wifi_channel *channel);      // 0 表示有这一项
+int wifi_system_country(uint8_t code[2]);                              // 0 表示知道所在国家
+#ifdef __cplusplus
+}
+#endif

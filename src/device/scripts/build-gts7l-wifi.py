@@ -139,7 +139,7 @@ def linux_objects():
         raise SystemExit('两个源文件的目标文件重名')
     stamp.write_text(key)
     module = clang(SOURCE / 'WifiModule.c', OUT / 'WifiModule.o', *common, *own, '-Wall', '-Wextra')
-    own = [clang(SOURCE / f'{name}.c', OUT / f'{name}.o', *common, '-Wall', '-Wextra') for name in ('WifiStation', 'WifiKeys')]
+    own = [clang(SOURCE / f'{name}.c', OUT / f'{name}.o', *common, '-Wall', '-Wextra') for name in ('WifiStation', 'WifiKeys', 'WifiSystem')]
     return [*objects, module, *own]
 
 
@@ -148,16 +148,18 @@ def main():
     platform, ufs = load('build-gts7l-platform.py'), load('build-gts7l-ufs.py')
     archive = OUT / 'libGts7lWifi.a'
     archive.unlink(missing_ok=True)
+    ufs.compile_object(platform, SOURCE / 'NetworkStack.cpp', OUT / 'NetworkStack.o')
     if not (COMPONENT / 'out/mac80211').is_dir():
         print(f'没有 {COMPONENT}，不包含 Wi-Fi 驱动')
         (OUT / 'none.c').write_text('void gts7l_wifi_start(void) {}\n')
-        subprocess.run(['xcrun', 'ar', 'rcs', archive, clang(OUT / 'none.c', OUT / 'none.o')], check=True)
+        subprocess.run(['xcrun', 'ar', 'rcs', archive, clang(OUT / 'none.c', OUT / 'none.o'), OUT / 'NetworkStack.o'], check=True)
         return
 
     objects = linux_objects()
     ufs.compile_core(SOURCE / 'WifiMemory.c', OUT / 'WifiMemory.o')
     smmu = UNIXNU / 'kits/ArmSmmu4K'
     ufs.compile_object(platform, SOURCE / 'Gts7lWifi.cpp', OUT / 'Gts7lWifi.o', '-I', str(smmu), '-I', str(COMPONENT / 'include'))
+    ufs.compile_object(platform, SOURCE / 'WifiInterface.cpp', OUT / 'WifiInterface.o', '-I', str(COMPONENT / 'include'))
     lines = ['.section __DATA,__const']
     for name, file in FIRMWARE.items():
         path = firmware(file)
@@ -166,7 +168,7 @@ def main():
                   f'.globl _gts7l_wifi_{name}_end', f'_gts7l_wifi_{name}_end:', '.quad 0']
     (OUT / 'firmware.S').write_text('\n'.join(lines) + '\n')
     subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-Wno-incompatible-sysroot', '-c', OUT / 'firmware.S', '-o', OUT / 'firmware.o'], check=True)
-    objects += [OUT / f'{name}.o' for name in ('WifiMemory', 'Gts7lWifi', 'firmware')]
+    objects += [OUT / f'{name}.o' for name in ('WifiMemory', 'Gts7lWifi', 'WifiInterface', 'NetworkStack', 'firmware')]
     subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects], check=True)
 
     # 适配层自己提供 Linux 的接口。重名和缺少的符号在这里报告，比链接内核时的错误容易看懂

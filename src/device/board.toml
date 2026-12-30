@@ -74,7 +74,6 @@ roots = [
   "com.apple.security.sandbox",
   "com.apple.iokit.IOHIDFamily",
   "com.apple.iokit.IOHIDEventDriver",
-  "com.apple.iokit.IONetworkingFamily",
 ]
 
 [device_tree]

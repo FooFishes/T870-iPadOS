@@ -1,0 +1,311 @@
+// 各项的格式取自 iPadOS 17.7.11 的 IO80211 动态库：它怎样填写请求，怎样读取结果。
+// 没有列出的项目一律回答“不支持”，系统按网卡没有这项功能处理
+#include "WifiSystem.h"
+#include <string.h>
+
+enum {
+  SSID = 1, AUTH_TYPE = 2, CHANNEL = 4, POWERSAVE = 5, TXPOWER = 7, RATE = 8, BSSID = 9, SCAN = 10, SCAN_RESULT = 11, CARD_CAPS = 12, STATE = 13,
+  PHY_MODE = 14, OP_MODE = 15, RSSI = 16, NOISE = 17, POWER = 19, ASSOCIATE = 20, ASSOCIATE_RESULT = 21, DISASSOCIATE = 22, SUPPORTED_CHANNELS = 27,
+  DRIVER_VERSION = 43, HARDWARE_VERSION = 44, COUNTRY = 51, SCANCACHE_CLEAR = 90, CURRENT_NETWORK = 103, CHANNELS_INFO = 207, HW_SUPPORTED_CHANNELS = 254, ABORT_SCAN = 382,
+};
+enum { E_IO = 5, E_BUSY = 16, E_INVALID = 22, E_DOWN = 50, E_NOT_CONNECTED = 57, E_UNSUPPORTED = 102 };
+enum { FLAG_20MHZ = 2, FLAG_2GHZ = 8, FLAG_5GHZ = 0x10, FLAG_ACTIVE = 0x80 };
+enum { AUTH_OPEN = 1, WPA_PSK = 2, WPA2_PSK = 8, STATION = 1, MODES = 0x1be };   // 自动以外的 a、b、g、n、ac、ax
+enum { KEY_PASSPHRASE = 10, IE_BYTES = 1024, MOST_CHANNELS = 400 };
+
+struct channel { uint32_t version, number, flags; };
+struct network {                                                      // SCAN_RESULT、CURRENT_NETWORK
+  uint32_t version;
+  struct channel channel;
+  uint16_t has_noise;
+  int16_t noise, snr, rssi;
+  uint16_t beacon, capabilities;
+  uint8_t bssid[6], rate_count, unused;
+  uint32_t rates[15];
+  uint8_t ssid_length, ssid[32], unused2[3];
+  uint32_t age;
+  uint8_t flags, unused3;
+  uint16_t ie_length;
+  uint8_t ie[IE_BYTES], source[64];
+};
+struct scan {
+  uint32_t version, network_type;
+  uint8_t bssid[6], unused[2];
+  uint32_t ssid_length;
+  uint8_t ssid[32];
+  uint32_t scan_type, phy_mode, dwell, rest, channel_count;
+  struct channel channels[MOST_CHANNELS];
+  uint64_t flags;
+  int32_t signal;
+  uint32_t ssid_count;
+  struct { uint32_t version, length; uint8_t ssid[32], unused[16]; } ssids[10];
+  uint8_t rest_of_request[0x1590 - 0x1548];
+};
+struct join {
+  uint32_t version;
+  uint16_t mode, lower, upper, unused;
+  uint32_t ssid_length;
+  uint8_t ssid[32], bssid[6], unused2[2];
+  uint32_t key_version, key_length, key_type, key_index;
+  uint8_t key[0xcc - 0x48];
+  uint16_t ie_length;
+  uint8_t ie[0x1d4 - 0xce];
+  uint32_t pmk_length;
+  uint8_t pmk[32];
+  uint8_t rest[0x358 - 0x1f8];
+};
+struct channels_info {
+  uint32_t version, unused[2];
+  uint16_t count;
+  uint8_t unused2[0x32e - 0x0e], number[MOST_CHANNELS], indoor[MOST_CHANNELS], radar[MOST_CHANNELS], passive[MOST_CHANNELS], wide40[MOST_CHANNELS], wide80[MOST_CHANNELS];
+  uint8_t unused3[0x12d0 - 0xc8e];
+  uint32_t bitmap[MOST_CHANNELS];
+  uint8_t unused4[MOST_CHANNELS], band6[MOST_CHANNELS], unused5[0x2720 - 0x1c30];
+};
+#define AT(type, field, offset) _Static_assert(offsetof(struct type, field) == offset, #field)
+AT(network, rates, 0x24); AT(network, ssid, 0x61); AT(network, age, 0x84); AT(network, ie_length, 0x8a); AT(network, ie, 0x8c); _Static_assert(sizeof(struct network) == 1228, "");
+AT(scan, scan_type, 0x34); AT(scan, channels, 0x48); AT(scan, flags, 0x1308); AT(scan, ssids, 0x1318); _Static_assert(sizeof(struct scan) == 5520, "");
+AT(channels_info, count, 0xc); AT(channels_info, number, 0x32e); AT(channels_info, radar, 0x64e); AT(channels_info, wide80, 0xafe); AT(channels_info, bitmap, 0x12d0); AT(channels_info, band6, 0x1aa0);
+_Static_assert(sizeof(struct channels_info) == 10016, "");
+AT(join, ssid, 0x10); AT(join, bssid, 0x30); AT(join, key, 0x48); AT(join, ie, 0xce); AT(join, pmk, 0x1d8); _Static_assert(sizeof(struct join) == 856, "");
+
+// 请求可能来自不同的线程。这些值各自独立，读到旧值也没有害处
+static int next_network;                                              // 系统一项一项地取扫描结果，这是下一项
+static uint32_t join_result = 1;                                          // 动态库按这个数字查表得到错误，1 是成功
+static int powered = 1, linked;
+
+static int answer(struct wifi_request *request, const void *bytes, size_t length) {
+  if (request->length < length || !request->data) return E_INVALID;
+  memcpy(request->data, bytes, length);
+  request->length = (uint32_t)length;
+  return 0;
+}
+static int value(struct wifi_request *request, uint32_t number) { request->value = number; return 0; }
+
+static struct channel channel_of(uint32_t mhz) {
+  struct channel channel = {1, 0, 0};
+  if (mhz == 2484) channel.number = 14;
+  else if (mhz >= 2412 && mhz <= 2472) channel.number = (mhz - 2407) / 5;
+  else if (mhz >= 5000 && mhz < 5950) channel.number = (mhz - 5000) / 5;
+  if (channel.number) channel.flags = FLAG_20MHZ | FLAG_ACTIVE | (mhz < 3000 ? FLAG_2GHZ : FLAG_5GHZ);
+  return channel;
+}
+
+static void describe(const struct nw_bss_info *from, struct network *to) {
+  memset(to, 0, sizeof(*to));
+  to->version = 1;
+  to->channel = channel_of(from->freq_mhz);
+  to->rssi = from->signal_dbm;
+  to->beacon = from->beacon_int;
+  to->capabilities = from->caps;
+  memcpy(to->bssid, from->bssid, sizeof(to->bssid));
+  to->ssid_length = from->ssid_len <= 32 ? from->ssid_len : 32;
+  memcpy(to->ssid, from->ssid, to->ssid_length);
+  to->age = from->age_ms;
+  // 组件只保留前 384 字节，最后一个元素可能不完整，不能交给系统
+  const unsigned length = from->ie_len < sizeof(from->ie) ? from->ie_len : sizeof(from->ie);
+  unsigned at = 0;
+  while (at + 2 <= length && at + 2 + from->ie[at + 1] <= length) {
+    const uint8_t kind = from->ie[at], bytes = from->ie[at + 1];
+    for (unsigned i = 0; (kind == 1 || kind == 50) && i < bytes && to->rate_count < 15; i++) to->rates[to->rate_count++] = (from->ie[at + 2 + i] & 0x7f) / 2;
+    at += 2 + bytes;
+  }
+  memcpy(to->ie, from->ie, at);
+  to->ie_length = (uint16_t)at;
+}
+
+static int connected(struct nw_wifi_status *status) {
+  nw_wifi_status_get(status);
+  return status->state == NW_STA_UP;
+}
+
+static int channels(struct wifi_request *request) {
+  struct { uint32_t version, count; struct channel list[]; } *list = (void *)request->data;
+  if (!list || request->length < sizeof(*list) + MOST_CHANNELS * sizeof(struct channel)) return E_INVALID;
+  memset(list, 0, request->length);
+  list->version = 1;
+  struct wifi_channel channel;
+  for (int i = 0; i < MOST_CHANNELS && !wifi_system_channel(i, &channel); i++) {
+    struct channel entry = channel_of(channel.mhz);
+    if (!entry.number) continue;
+    if (channel.passive) entry.flags &= ~(uint32_t)FLAG_ACTIVE;
+    list->list[list->count++] = entry;
+  }
+  return 0;
+}
+
+static int channels_info(struct wifi_request *request) {
+  struct channels_info *info = (struct channels_info *)(void *)request->data;
+  if (!info || request->length < sizeof(*info)) return E_INVALID;
+  memset(info, 0, request->length);
+  info->version = 1;
+  struct wifi_channel channel;
+  for (int i = 0; i < MOST_CHANNELS && !wifi_system_channel(i, &channel); i++) {
+    const struct channel entry = channel_of(channel.mhz);
+    if (!entry.number) continue;
+    const unsigned at = info->count++;
+    info->number[at] = (uint8_t)entry.number;
+    info->radar[at] = channel.radar;
+    info->passive[at] = channel.passive;
+    info->wide40[at] = channel.wide40;
+    info->wide80[at] = channel.wide80;
+  }
+  return 0;
+}
+
+int wifi_system_get(struct wifi_request *request) {
+  static const char driver[] = "ath11k", hardware[] = "QCA6390";
+  struct nw_wifi_status status;
+  const int up = connected(&status);
+  switch (request->type) {
+  case SSID: return up ? answer(request, status.ssid, status.ssid_len <= 32 ? status.ssid_len : 32) : E_NOT_CONNECTED;
+  case BSSID: return up ? answer(request, status.bssid, 6) : E_NOT_CONNECTED;
+  case CHANNEL: {
+    struct { uint32_t version; struct channel channel; } now = {1, channel_of(status.freq_mhz)};
+    return up ? answer(request, &now, sizeof(now)) : E_NOT_CONNECTED;
+  }
+  case RSSI: {
+    struct { uint32_t version, radios, unit; int32_t each[4], all, extension[4], extension_all; } signal = {1, 1, 0, {status.signal_dbm}, status.signal_dbm, {0}, 0};
+    return up ? answer(request, &signal, sizeof(signal)) : E_NOT_CONNECTED;
+  }
+  case RATE: return up ? value(request, status.tx_rate_100kbps / 10) : E_NOT_CONNECTED;
+  case STATE: {
+    static const uint32_t states[] = {[NW_STA_OFF] = 0, [NW_STA_IDLE] = 0, [NW_STA_SCANNING] = 1, [NW_STA_AUTH] = 2, [NW_STA_ASSOC] = 3, [NW_STA_KEYS] = 3, [NW_STA_UP] = 4};
+    const uint32_t now[2] = {1, status.state <= NW_STA_UP ? states[status.state] : 0};
+    return answer(request, now, sizeof(now));
+  }
+  case PHY_MODE: {
+    const uint32_t modes[3] = {1, MODES, up ? MODES : 0};
+    return answer(request, modes, sizeof(modes));
+  }
+  case OP_MODE: return value(request, STATION);
+  case POWERSAVE: return value(request, 0);
+  case CARD_CAPS: {
+    // 每一位是一项功能：TKIP（只用于组密钥）1、CCMP 3、短时隙 9、短前导 10、WPA2 14、WMM 17。驱动没有的功能不能声明
+    static const uint32_t able[4] = {1 << 1 | 1 << 3 | 1 << 9 | 1 << 10 | 1 << 14 | 1 << 17};
+    return answer(request, able, sizeof(able));
+  }
+  case POWER: {
+    const uint32_t power[6] = {1, 1, (uint32_t)powered};
+    return answer(request, power, sizeof(power));
+  }
+  case SCAN_RESULT: {
+    struct nw_bss_info found;
+    if (request->length < sizeof(struct network) || !request->data) return E_INVALID;
+    if (!powered) return E_DOWN;
+    if (nw_wifi_bss_get(next_network, &found)) { next_network = 0; return E_IO; }
+    next_network++;
+    describe(&found, (struct network *)request->data);
+    request->length = sizeof(struct network);
+    return 0;
+  }
+  case CURRENT_NETWORK: {
+    struct nw_bss_info found;
+    if (request->length < sizeof(struct network) || !request->data) return E_INVALID;
+    if (!up) return E_NOT_CONNECTED;
+    for (int i = 0; !nw_wifi_bss_get(i, &found); i++) {
+      if (memcmp(found.bssid, status.bssid, 6)) continue;
+      describe(&found, (struct network *)request->data);
+      request->length = sizeof(struct network);
+      return 0;
+    }
+    return E_NOT_CONNECTED;
+  }
+  case ASSOCIATE_RESULT: return value(request, join_result);
+  case SUPPORTED_CHANNELS: case HW_SUPPORTED_CHANNELS: return channels(request);
+  case CHANNELS_INFO: return channels_info(request);
+  case COUNTRY: {
+    uint8_t code[3] = {0};
+    return wifi_system_country(code) ? E_UNSUPPORTED : answer(request, code, sizeof(code));
+  }
+  case DRIVER_VERSION: return answer(request, driver, sizeof(driver));
+  case HARDWARE_VERSION: return answer(request, hardware, sizeof(hardware));
+  }
+  return E_UNSUPPORTED;
+}
+
+static int join(const struct join *wanted) {
+  if (!wanted->ssid_length || wanted->ssid_length > 32) return E_INVALID;
+  if (!powered) return E_DOWN;
+  char password[65];
+  size_t length = 0;
+  if (wanted->upper & (WPA_PSK | WPA2_PSK)) {
+    // 动态库通常已经由密码算出 32 字节的密钥。写成 64 个十六进制数字，驱动就不再计算
+    if (wanted->pmk_length == 32) {
+      for (; length < 64; length++) password[length] = "0123456789abcdef"[wanted->pmk[length / 2] >> (length % 2 ? 0 : 4) & 15];
+    } else if (wanted->key_type == KEY_PASSPHRASE && wanted->key_length >= 8 && wanted->key_length <= 63) {
+      memcpy(password, wanted->key, length = wanted->key_length);
+    } else return E_INVALID;
+  } else if (wanted->upper || wanted->lower != AUTH_OPEN || wanted->key_length) return E_UNSUPPORTED;
+  wifi_system_lost(0);                                                // 换网络时先离开原来的
+  const int result = nw_wifi_connect(wanted->ssid, wanted->ssid_length, NULL, length ? password : NULL, length);
+  for (volatile char *at = password; at < password + sizeof(password); at++) *at = 0;
+  return result ? E_BUSY : 0;
+}
+
+int wifi_system_set(struct wifi_request *request) {
+  switch (request->type) {
+  case POWER: {
+    const uint32_t *power = (const uint32_t *)(const void *)request->data;
+    if (!power || request->length < 12) return E_INVALID;
+    const int on = power[2] != 0;
+    if (on == powered) return 0;
+    wifi_system_lost(0);
+    powered = on; next_network = 0;
+    nw_wifi_power(on);
+    wifi_system_event(WIFI_EVENT_POWER, NULL, 0);
+    return 0;
+  }
+  case SCAN: {
+    const struct scan *scan = (const struct scan *)request->data;
+    if (!scan || request->length < sizeof(*scan)) return E_INVALID;
+    if (!powered) return E_DOWN;
+    const uint8_t *ssid = NULL;
+    uint32_t length = 0;
+    if (scan->ssid_length && scan->ssid_length <= 32) { ssid = scan->ssid; length = scan->ssid_length; }
+    else if (scan->ssid_count == 1 && scan->ssids[0].length && scan->ssids[0].length <= 32) { ssid = scan->ssids[0].ssid; length = scan->ssids[0].length; }
+    next_network = 0;
+    return nw_wifi_scan(ssid, length) ? E_BUSY : 0;
+  }
+  case ASSOCIATE: return request->data && request->length >= sizeof(struct join) ? join((const struct join *)request->data) : E_INVALID;
+  case DISASSOCIATE: nw_wifi_disconnect(); wifi_system_lost(0); return 0;
+  case ABORT_SCAN: case SCANCACHE_CLEAR: return 0;                    // 扫描很快会自己结束，结果每次都是新的
+  }
+  return E_UNSUPPORTED;
+}
+
+void wifi_system_scanned(void) {
+  const uint32_t status = 0;
+  next_network = 0;
+  wifi_system_event(WIFI_EVENT_SCANNED, &status, sizeof(status));
+}
+
+struct link { uint8_t down, unused[3]; int32_t rssi; int16_t snr, noise; uint32_t unused2; uint8_t unexpected, unused3[3]; uint32_t reason, detail, unused4; };
+_Static_assert(sizeof(struct link) == 32, "");
+
+void wifi_system_joined(int result) {
+  static const uint8_t meanings[] = {
+    [NW_RES_OK] = 1, [NW_RES_NOT_FOUND] = 2, [NW_RES_TIMEOUT] = 9, [NW_RES_REJECTED] = 5, [NW_RES_BAD_KEY] = 21, [NW_RES_UNSUPPORTED] = 3, [NW_RES_FAILED] = 2,
+  };
+  struct nw_wifi_status status;
+  join_result = result >= 0 && result <= NW_RES_FAILED ? meanings[result] : 2;
+  if (result == NW_RES_OK && connected(&status)) {
+    const struct link link = {.rssi = status.signal_dbm};
+    linked = 1;
+    wifi_system_link(1);
+    wifi_system_event(WIFI_EVENT_SSID, NULL, 0);
+    wifi_system_event(WIFI_EVENT_BSSID, NULL, 0);
+    wifi_system_event(WIFI_EVENT_JOINED, NULL, 0);                   // 不带数据，动态库会来读 ASSOCIATE_RESULT
+    wifi_system_event(WIFI_EVENT_LINK, &link, sizeof(link));
+  } else wifi_system_event(WIFI_EVENT_JOINED, NULL, 0);
+}
+
+void wifi_system_lost(int reason) {
+  const struct link link = {.down = 1, .unexpected = reason != 0, .reason = (uint32_t)reason};
+  if (!linked) return;
+  linked = 0;
+  wifi_system_link(0);
+  wifi_system_event(WIFI_EVENT_SSID, NULL, 0);
+  wifi_system_event(WIFI_EVENT_BSSID, NULL, 0);
+  wifi_system_event(WIFI_EVENT_LINK, &link, sizeof(link));
+}

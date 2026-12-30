@@ -14,7 +14,7 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `package/Gts7lTouch` | 触摸屏驱动：经 I2C 读取 NT36523 的触点，作为标准触摸屏交给系统；边缘手势的标记也在这里补上 |
 | `package/Gts7lPower` | 时钟、电量、温度和侧面按键：经 SPMI 读电源芯片，经 I2C 读 MAX77705 |
 | `package/Gts7lPcie` | 0 号 PCIe 控制器，另一端是 Wi‑Fi 芯片 QCA6390：经 RPMh 供电，打开时钟和 PHY，建立链路。`PcieDevice.h` 是给网卡驱动用的接口 |
-| `package/Gts7lWifi` | Wi‑Fi 驱动里属于本机的部分：给网卡划定 96 MiB 内存窗口、接收中断、启动 Linux 的 ath11k；`WifiStation.c` 和 `WifiKeys.c` 负责选择网络和 WPA2 握手。正在开发，默认关闭 |
+| `package/Gts7lWifi` | Wi‑Fi 驱动里属于本机的部分：给网卡划定 96 MiB 内存窗口、接收中断、启动 Linux 的 ath11k；`WifiStation.c` 和 `WifiKeys.c` 负责选择网络和 WPA2 握手；`WifiInterface.cpp` 和 `NetworkStack.cpp` 向 iPadOS 提供网卡 `en0`，`WifiSystem.c` 回答系统的查询、扫描和连接请求。正在开发，默认关闭 |
 | `package/Gts7lGpu` | Adreno 650 驱动：供电、GMU、GPU 的 SMMU、命令处理器、中断。内存管理、进程隔离和用户接口用上游的 `drivers/Adreno740`，命令环和 SMMU 上下文是自己写的。硬件之外的计算是纯 C，在 `tests/` 里有电脑上的测试 |
 | `package/Common` | 各驱动共用的寄存器访问函数 |
 | `scripts/` | 编译上面各部分，并对照内核缓存核对苹果驱动的布局 |
@@ -29,7 +29,7 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `gts7l-last=1` | 重启前（包括内核崩溃）把最后的日志写进数据分区的 `gts7l-last.txt`。平板重启会断电，内存里的日志留不下来 |
 | `gts7l-power=1` | 启用时钟、电量、温度和侧面按键 |
 | `gts7l-pcie=N` | PCIe 启动到第几步：1 只读状态，2 供电，3 控制器和 PHY，4 建立链路并读出网卡编号，5 读网卡的寄存器；0 关闭（默认） |
-| `gts7l-wifi=N` | 1 启动网卡；2 另外每 30 秒扫描一次，日志里只有网络数量和最强信号，没有名称；0 关闭（默认） |
+| `gts7l-wifi=N` | 1 启动网卡并提供 `en0`；2 另外每 30 秒扫描一次，日志里只有网络数量和最强信号，没有名称；3 只启动网卡，不提供 `en0`；0 关闭（默认） |
 | `gts7l-wifi-log=掩码` | 打开 ath11k 的调试日志，数值是它的 `ath11k_debug_mask` |
 | `gts7l-health=1` | 定时把温度、电量和频率记进 `gts7l-health.txt` |
 | `gts7l-trace=N` | 记录进程号不大于 N 的进程的系统调用 |

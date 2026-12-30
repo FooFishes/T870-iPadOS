@@ -12,6 +12,7 @@
 #include "nw_qrtr.h"
 #include "nw_wifi.h"
 #include "WifiStation.h"
+#include "WifiSystem.h"
 #include <linux/mhi.h>
 
 int mhi_init_hook(void);
@@ -120,6 +121,34 @@ static const struct { const char *name; int (*start)(void); void (*stop)(void); 
 };
 
 void nw_wifi_hw_ready(struct ieee80211_hw *hw) { radio = hw; }
+
+// 频道表在网卡启动时建立，以后只有标志会随地区变化，所以其他线程也可以读
+int wifi_system_channel(int index, struct wifi_channel *out) {
+  for (int band = 0; radio && band < NUM_NL80211_BANDS; band++) {
+    const struct ieee80211_supported_band *list = radio->wiphy->bands[band];
+    for (int i = 0; list && i < list->n_channels; i++) {
+      const struct ieee80211_channel *channel = &list->channels[i];
+      if (channel->flags & IEEE80211_CHAN_DISABLED || index--) continue;
+      *out = (struct wifi_channel){.mhz = (uint16_t)channel->center_freq, .passive = !!(channel->flags & (IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR)),
+        .radar = !!(channel->flags & IEEE80211_CHAN_RADAR), .wide40 = (channel->flags & IEEE80211_CHAN_NO_HT40) != IEEE80211_CHAN_NO_HT40,
+        .wide80 = band != NL80211_BAND_2GHZ && !(channel->flags & IEEE80211_CHAN_NO_80MHZ)};
+      return 0;
+    }
+  }
+  return -1;
+}
+
+int wifi_system_country(uint8_t code[2]) {
+  int known = 0;
+  rcu_read_lock();
+  const struct ieee80211_regdomain *region = radio ? get_wiphy_regdom(radio->wiphy) : NULL;
+  if (region && region->alpha2[0] >= 'A' && region->alpha2[0] <= 'Z' && region->alpha2[1] >= 'A' && region->alpha2[1] <= 'Z') {
+    code[0] = region->alpha2[0]; code[1] = region->alpha2[1];
+    known = 1;
+  }
+  rcu_read_unlock();
+  return known ? 0 : -1;
+}
 void nw_wifi_set_platform(const struct lx_platform *platform) { lx_plat = platform; }
 
 int nw_wifi_start(const struct lx_platform *platform, const struct nw_board *board) {

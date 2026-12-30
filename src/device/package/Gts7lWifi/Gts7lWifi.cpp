@@ -6,8 +6,9 @@
 //
 // 启动参数 gts7l-wifi
 //   0 或没有   关闭
-//   1          启动网卡和它的固件
+//   1          启动网卡和它的固件，建立 en0（见 WifiInterface.cpp）
 //   2          另外每 30 秒扫描一次，日志里只写找到的网络数量和信号强度
+//   3          只启动网卡，不建立 en0
 // gts7l-wifi-log=掩码  ath11k 的调试信息，各位的含义见它的 debug.h，例如 0x1064
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/clock.h>
@@ -18,12 +19,15 @@
 #include "../Gts7lPcie/PcieDevice.h"
 #include "ArmSmmu4KMmio.h"
 #include "ArmSmmu4KProgram.h"
+#include "WifiInterface.h"
 #include "WifiMemory.h"
 #include "nw_abi.h"
 
 #define LOG(format, ...) IOLog("Gts7lWifi: " format "\n", ##__VA_ARGS__)
 
 extern "C" void read_random(void *buffer, unsigned bytes);
+extern "C" void _disable_preemption(void);
+extern "C" void _enable_preemption(void);
 // Gts7lPlatform
 extern "C" void gts7l_smmu_lock(void);
 extern "C" void gts7l_smmu_unlock(void);
@@ -111,21 +115,38 @@ bool openStream(const ArmSmmu4KConfig *config, const ArmSmmu4KResult *tables) {
   return ok;
 }
 
+// 网卡经过 SMMU 访问内存，所以这块内存只需要在内核里连续。开机一段时间后很难再找到 96 MiB 物理上连续的内存
+size_t describeWindow(ArmSmmu4KRange *ranges, size_t most) {
+  size_t count = 0;
+  for (IOByteCount at = 0, length = 0; at < windowBytes; at += length) {
+    const uint64_t physical = windowMemory->getPhysicalSegment(at, &length, kIOMemoryMapperNone);
+    if (!physical || !length || count == most) return 0;
+    length = min(length, windowBytes - at);
+    ranges[count++] = {windowBus + at, physical, length, ArmSmmu4KRead | ArmSmmu4KWrite, 1, 3};
+  }
+  return count;
+}
+
 bool openWindow() {
   static ArmSmmu4KConfig config;
   static ArmSmmu4KResult result;
-  uint64_t physical = 0, tables = 0;
-  if (!contiguous(&windowMemory, windowBytes, kIOMapCopybackCache, &physical) || !contiguous(&tableMemory, tableBytes, kIOMapWriteCombineCache, &tables)) {
+  uint64_t tables = 0;
+  constexpr size_t mostRanges = windowBytes / PAGE_SIZE;
+  windowMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+    static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMapCopybackCache), windowBytes, PAGE_SIZE);
+  auto *ranges = static_cast<ArmSmmu4KRange *>(IOMallocZeroData(mostRanges * sizeof(ArmSmmu4KRange)));
+  const size_t count = windowMemory && ranges ? describeWindow(ranges, mostRanges) : 0;
+  if (!count || !contiguous(&tableMemory, tableBytes, kIOMapWriteCombineCache, &tables)) {
     LOG("no memory for the radio");
     return false;
   }
-  const ArmSmmu4KRange range = {windowBus, physical, windowBytes, ArmSmmu4KRead | ArmSmmu4KWrite, 1, 3};
   config = {32, 36, tables, windowBytes / 4096};
   auto *words = static_cast<uint64_t *>(tableMemory->getBytesNoCopy());
   for (uint32_t i = 0; i < tableBytes / 8; i++) const_cast<volatile uint64_t *>(words)[i] = 0;
-  const ArmSmmu4KStatus status = ArmSmmu4KBuild(&config, &range, 1, words, tableBytes / 4096, &result);
+  const ArmSmmu4KStatus status = ArmSmmu4KBuild(&config, ranges, count, words, tableBytes / 4096, &result);
   barrier();
-  LOG("memory at %llx, tables status %d, %zu tables", physical, status, result.table_pages);
+  LOG("%u MiB in %zu pieces, tables status %d, %zu tables", windowBytes >> 20, count, status, result.table_pages);
+  IOFreeData(ranges, mostRanges * sizeof(ArmSmmu4KRange));
   if (status != ArmSmmu4KSuccess) return false;
   gts7l_smmu_lock();
   const bool ok = openStream(&config, &result);
@@ -237,11 +258,20 @@ const struct lx_platform platform = {
   .now_ms = milliseconds, .sleep_ms = rest, .poll = gatherEvents, .log = report, .halt = halt, .alloc = allocate, .free = release,
   .dma_alloc = takeShared, .dma_free = giveShared, .dma_map = busAddress, .dma_sync = synchronize, .fw_get = firmware,
   .now_ns = nanoseconds, .boottime_ns = bootNanoseconds, .busy_delay_us = delay,
+  .preempt_disable = _disable_preemption, .preempt_enable = _enable_preemption,
 };
 struct nw_board board;
 
 // ---- 工作线程 ----
 
+int awake;
+void pause(unsigned ms) {
+  assert_wait_timeout(&awake, THREAD_UNINT, ms, NSEC_PER_MSEC);
+  if (__atomic_exchange_n(&awake, 0, __ATOMIC_ACQ_REL)) clear_wait(current_thread(), THREAD_AWAKENED);
+  thread_block(THREAD_CONTINUE_NULL);
+}
+
+void (*scanEnded)(void);
 void scanned() {
   int strongest = -200;
   const int count = nw_wifi_bss_count();
@@ -250,6 +280,7 @@ void scanned() {
     if (!nw_wifi_bss_get(i, &network) && network.signal_dbm > strongest) strongest = network.signal_dbm;
   }
   LOG("scan finished: %d networks, strongest %d dBm", count, count ? strongest : 0);
+  if (scanEnded) scanEnded();
 }
 
 [[noreturn]] void work() {
@@ -264,6 +295,8 @@ void scanned() {
   pcie::write(4, 2, pcie::read(4, 2) | 6);
   nw_wifi_set_platform(&platform);
   static struct nw_wifi_events events;
+  wifi::handlers(&events);
+  scanEnded = events.scan_done;
   events.scan_done = scanned;
   nw_wifi_set_events(&events);
   nw_wifi_irq_mode(1);
@@ -279,7 +312,12 @@ void scanned() {
     if (nw_wifi_stats.stage != stage) {
       stage = nw_wifi_stats.stage;
       LOG("stage %u%s", stage, stage == ready ? ", the radio is ready" : "");
-      if (stage == ready) nw_wifi_power(1);
+      if (stage == ready) {
+        struct nw_wifi_status status;
+        nw_wifi_status_get(&status);
+        nw_wifi_power(1);
+        if (mode != 3) wifi::publish(status.mac);
+      }
     }
     if (now >= nextReport) {
       nextReport = now + 20000;
@@ -287,12 +325,12 @@ void scanned() {
           nw_wifi_stats.frames, nw_wifi_stats.last_err, window.used, window.most);
       if (stage < ready) { pcie::logErrors(); logFaults(); }
     }
-    if (mode >= 2 && stage == ready && now >= nextScan) {
+    if (mode == 2 && stage == ready && now >= nextScan) {
       nextScan = now + 30000;
       LOG("scan requested: %d", nw_wifi_scan(nullptr, 0));
     }
     const unsigned wait = nw_wifi_wait_ms(2);
-    if (wait) IOSleep(wait);
+    if (wait) pause(wait);
   }
 }
 
@@ -316,6 +354,11 @@ extern "C" int gts7l_wifi_address(uint8_t *address) {
   if (!chosen[0]) { read_random(chosen, sizeof(chosen)); chosen[0] = static_cast<uint8_t>((chosen[0] & 0xfc) | 2); }
   memcpy(address, chosen, sizeof(chosen));
   return 0;
+}
+
+extern "C" void gts7l_wifi_wake(void) {
+  __atomic_store_n(&awake, 1, __ATOMIC_RELEASE);
+  thread_wakeup(&awake);
 }
 
 // 由 Gts7lPlatform 在 bsd_init 里调用

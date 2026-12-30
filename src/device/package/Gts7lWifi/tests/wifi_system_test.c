@@ -1,0 +1,169 @@
+// WifiSystem.c 的检查：用假的网卡和事件接收者，按系统动态库的读写方式使用每一项
+#include "../WifiSystem.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int checks, failures;
+#define CHECK(condition) do { checks++; if (!(condition)) { failures++; printf("失败 %s:%d %s\n", __FILE__, __LINE__, #condition); } } while (0)
+
+static struct nw_bss_info air[3];
+static int found, scans, joins, leaves, power = 1, link_up, refuse;
+static struct nw_wifi_status status = {.state = NW_STA_IDLE};
+static uint8_t scan_name[32]; static size_t scan_length;
+static char password[65]; static size_t password_length;
+static struct { uint32_t code; uint8_t data[64]; size_t length; } events[16];
+static int event_count;
+
+int nw_wifi_scan(const uint8_t *ssid, size_t length) { scans++; scan_length = length; if (length) memcpy(scan_name, ssid, length); return refuse; }
+int nw_wifi_bss_get(int index, struct nw_bss_info *out) { if (index < 0 || index >= found) return -2; *out = air[index]; return 0; }
+int nw_wifi_connect(const uint8_t *ssid, size_t length, const uint8_t *bssid, const char *pass, size_t bytes) {
+  (void)bssid; joins++; memset(password, 0, sizeof(password)); password_length = bytes;
+  if (pass) memcpy(password, pass, bytes);
+  status.ssid_len = (uint8_t)length; memcpy(status.ssid, ssid, length);
+  return refuse;
+}
+void nw_wifi_disconnect(void) { leaves++; status.state = NW_STA_IDLE; }
+void nw_wifi_power(int on) { power = on; }
+void nw_wifi_status_get(struct nw_wifi_status *out) { *out = status; }
+int wifi_system_channel(int index, struct wifi_channel *channel) {
+  static const struct wifi_channel list[] = {{2412, 0, 0, 1, 0}, {2484, 1, 0, 0, 0}, {5180, 0, 0, 1, 1}, {5260, 1, 1, 1, 1}, {5825, 0, 0, 0, 0}, {5955, 0, 0, 1, 1}};
+  if (index >= 6) return -1;
+  *channel = list[index]; return 0;
+}
+static const char *country = NULL;
+int wifi_system_country(uint8_t code[2]) { if (!country) return -1; memcpy(code, country, 2); return 0; }
+void wifi_system_link(int up) { link_up = up; }
+void wifi_system_event(uint32_t code, const void *data, size_t length) {
+  events[event_count].code = code; events[event_count].length = length;
+  if (length) memcpy(events[event_count].data, data, length);
+  event_count++;
+}
+
+// 缓冲区按请求的长度分配，越界由检查工具发现
+static uint8_t *box; static struct wifi_request request;
+static int ask(int set, uint32_t type, const void *bytes, uint32_t length) {
+  free(box); box = length ? calloc(1, length) : NULL;
+  if (bytes && length) memcpy(box, bytes, length);
+  request = (struct wifi_request){type, 0, length, box};
+  return set ? wifi_system_set(&request) : wifi_system_get(&request);
+}
+static uint32_t word(const uint8_t *bytes, unsigned at) { uint32_t v; memcpy(&v, bytes + at, 4); return v; }
+static uint16_t half(const uint8_t *bytes, unsigned at) { uint16_t v; memcpy(&v, bytes + at, 2); return v; }
+
+static void networks(void) {
+  static const uint8_t elements[] = {0, 4, 'H', 'o', 'm', 'e', 1, 4, 0x82, 0x84, 0x8b, 0x96, 50, 2, 0x30, 0x6c, 48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 2, 0, 0, 221, 200, 1, 2};
+  air[0] = (struct nw_bss_info){.bssid = {2, 1, 1, 1, 1, 1}, .ssid_len = 4, .ssid = "Home", .freq_mhz = 5180, .signal_dbm = -47, .caps = 0x411, .beacon_int = 100, .age_ms = 70, .ie_len = sizeof(elements)};
+  memcpy(air[0].ie, elements, sizeof(elements));
+  air[1] = (struct nw_bss_info){.bssid = {2, 2, 2, 2, 2, 2}, .freq_mhz = 2484, .signal_dbm = -90, .ie_len = 60000};
+  memset(air[1].ie, 0xff, sizeof(air[1].ie));
+  found = 2;
+  CHECK(ask(0, 11, NULL, 1228) == 0);
+  CHECK(word(box, 8) == 36 && word(box, 12) == (2 | 0x10 | 0x80) && half(box, 0x10) == 0 && (int16_t)half(box, 0x16) == -47);
+  CHECK(half(box, 0x18) == 100 && half(box, 0x1a) == 0x411 && !memcmp(box + 0x1c, air[0].bssid, 6));
+  CHECK(box[0x22] == 6 && word(box, 0x24) == 1 && word(box, 0x34) == 24 && word(box, 0x38) == 54);
+  CHECK(box[0x60] == 4 && !memcmp(box + 0x61, "Home", 4) && word(box, 0x84) == 70);
+  CHECK(half(box, 0x8a) == sizeof(elements) - 4 && !memcmp(box + 0x8c, elements, sizeof(elements) - 4));   // 去掉不完整的最后一个元素
+  CHECK(ask(0, 11, NULL, 1228) == 0 && word(box, 8) == 14 && box[0x60] == 0 && half(box, 0x8a) == 257);
+  CHECK(ask(0, 11, NULL, 1228) == 5);                                 // 结束
+  CHECK(ask(0, 11, NULL, 1228) == 0 && word(box, 8) == 36);           // 从头再来
+  wifi_system_scanned();
+  CHECK(ask(0, 11, NULL, 1228) == 0 && word(box, 8) == 36);
+  CHECK(ask(0, 11, NULL, 1227) == 22 && ask(0, 11, NULL, 0) == 22);
+  CHECK(event_count == 1 && events[0].code == 10 && events[0].length == 4 && !word(events[0].data, 0));
+  event_count = 0;
+}
+
+static void channel_table(void) {
+  CHECK(ask(0, 207, NULL, 10015) == 22 && ask(0, 207, NULL, 0) == 22 && ask(0, 207, NULL, 10016) == 0);
+  CHECK(word(box, 0) == 1 && half(box, 12) == 5 && request.length == 10016);
+  static const uint8_t numbers[] = {1, 14, 36, 52, 165, 0}, radar[] = {0, 0, 0, 1, 0, 0}, passive[] = {0, 1, 0, 1, 0, 0}, wide40[] = {1, 0, 1, 1, 0, 0}, wide80[] = {0, 0, 1, 1, 0, 0};
+  CHECK(!memcmp(box + 0x32e, numbers, 6) && !memcmp(box + 0x64e, radar, 6) && !memcmp(box + 0x7de, passive, 6) && !memcmp(box + 0x96e, wide40, 6) && !memcmp(box + 0xafe, wide80, 6));
+  CHECK(ask(0, 51, NULL, 3) == 102);
+  country = "CN";
+  CHECK(ask(0, 51, NULL, 2) == 22 && ask(0, 51, NULL, 3) == 0 && !memcmp(box, "CN", 3));
+  country = NULL;
+}
+
+static void scanning(void) {
+  uint8_t scan[5520] = {0};
+  CHECK(ask(1, 10, scan, 5520) == 0 && scans == 1 && scan_length == 0);
+  scan[0x10] = 5; memcpy(scan + 0x14, "Cafe1", 5);
+  CHECK(ask(1, 10, scan, 5520) == 0 && scan_length == 5 && !memcmp(scan_name, "Cafe1", 5));
+  scan[0x10] = 0; scan[0x1314] = 1; scan[0x131c] = 3; memcpy(scan + 0x1320, "abc", 3);
+  CHECK(ask(1, 10, scan, 5520) == 0 && scan_length == 3 && !memcmp(scan_name, "abc", 3));
+  scan[0x131c] = 200;
+  CHECK(ask(1, 10, scan, 5520) == 0 && scan_length == 0);
+  CHECK(ask(1, 10, scan, 5519) == 22 && scans == 4);
+  refuse = -1; CHECK(ask(1, 10, scan, 5520) == 16); refuse = 0;
+}
+
+static void joining(void) {
+  uint8_t join[856] = {0};
+  CHECK(ask(0, 1, NULL, 32) == 57 && ask(0, 9, NULL, 6) == 57 && ask(0, 103, NULL, 1228) == 57);
+  join[0xc] = 4; memcpy(join + 0x10, "Home", 4); join[6] = 1; join[8] = 8;
+  CHECK(ask(1, 20, join, 856) == 22 && joins == 0);                   // 没有密钥
+  join[0x40] = 10; join[0x3c] = 8; memcpy(join + 0x48, "12345678", 8);
+  CHECK(ask(1, 20, join, 856) == 0 && password_length == 8 && !memcmp(password, "12345678", 9));
+  join[0x1d4] = 32; for (int i = 0; i < 32; i++) join[0x1d8 + i] = (uint8_t)(i * 9 + 1);
+  CHECK(ask(1, 20, join, 856) == 0 && password_length == 64 && !memcmp(password, "010a131c", 8) && !memcmp(password + 62, "18", 2));
+  CHECK(joins == 2 && event_count == 0);
+  status.state = NW_STA_UP; status.signal_dbm = -47; status.freq_mhz = 5180; status.tx_rate_100kbps = 8667; memcpy(status.bssid, air[0].bssid, 6);
+  wifi_system_joined(NW_RES_OK);
+  CHECK(link_up && event_count == 4 && events[0].code == 2 && events[1].code == 3 && events[2].code == 9 && !events[2].length);
+  CHECK(ask(0, 21, NULL, 0) == 0 && request.value == 1);
+  CHECK(events[3].code == 4 && events[3].length == 32 && !events[3].data[0] && (int32_t)word(events[3].data, 4) == -47);
+  CHECK(ask(0, 1, NULL, 32) == 0 && request.length == 4 && !memcmp(box, "Home", 4));
+  CHECK(ask(0, 9, NULL, 6) == 0 && !memcmp(box, air[0].bssid, 6));
+  CHECK(ask(0, 4, NULL, 16) == 0 && word(box, 8) == 36);
+  CHECK(ask(0, 16, NULL, 52) == 0 && word(box, 4) == 1 && (int32_t)word(box, 12) == -47);
+  CHECK(ask(0, 8, NULL, 0) == 0 && request.value == 866);
+  CHECK(ask(0, 13, NULL, 8) == 0 && word(box, 4) == 4);
+  CHECK(ask(0, 103, NULL, 1228) == 0 && box[0x60] == 4);
+  event_count = 0;
+  wifi_system_lost(7);
+  CHECK(!link_up && event_count == 3 && events[2].code == 4 && events[2].data[0] == 1 && events[2].data[0x10] == 1 && word(events[2].data, 0x14) == 7);
+  wifi_system_lost(7);
+  CHECK(event_count == 3);                                            // 只报告一次
+  status.state = NW_STA_IDLE; event_count = 0;
+  wifi_system_joined(NW_RES_BAD_KEY);
+  CHECK(!link_up && event_count == 1 && events[0].code == 9 && !events[0].length);
+  CHECK(ask(0, 21, NULL, 0) == 0 && request.value == 21);
+  event_count = 0;
+  memset(join + 6, 0, 0xcc - 6); join[6] = 1; join[0xc] = 4;
+  CHECK(ask(1, 20, join, 856) == 0 && password_length == 0);          // 没有密码的网络
+  join[9] = 0x10; CHECK(ask(1, 20, join, 856) == 102);                // 只支持 WPA3 的网络
+  join[9] = 0; join[0xc] = 33; CHECK(ask(1, 20, join, 856) == 22);
+  join[0xc] = 4; CHECK(ask(1, 20, join, 855) == 22 && joins == 3);
+}
+
+static void other(void) {
+  uint32_t off[6] = {1, 1, 0}, on[6] = {1, 1, 1, 1, 1, 1};
+  uint8_t scan[5520] = {0};
+  CHECK(ask(0, 19, NULL, 24) == 0 && word(box, 4) == 1 && word(box, 8) == 1);
+  CHECK(ask(1, 19, on, 24) == 0 && event_count == 0);                 // 没有变化
+  CHECK(ask(1, 19, off, 24) == 0 && !power && event_count == 1 && events[0].code == 1);
+  CHECK(ask(0, 19, NULL, 24) == 0 && word(box, 8) == 0);
+  CHECK(ask(1, 10, scan, 5520) == 50 && ask(0, 11, NULL, 1228) == 50);
+  CHECK(ask(1, 19, on, 24) == 0 && power && event_count == 2);
+  CHECK(ask(0, 27, NULL, 4824) == 0 && word(box, 4) == 5);            // 6 GHz 的频道不列出
+  CHECK(word(box, 0xc) == 1 && word(box, 0x10) == 0x8a && word(box, 0x18) == 14 && word(box, 0x1c) == 0xa && word(box, 0x24) == 36 && word(box, 0x28) == 0x92);
+  CHECK(ask(0, 12, NULL, 16) == 0 && ask(0, 12, NULL, 15) == 22 && ask(0, 27, NULL, 100) == 22);
+  CHECK(ask(0, 43, NULL, 256) == 0 && !strcmp((char *)box, "ath11k"));
+  CHECK(ask(0, 400, NULL, 8) == 102 && ask(1, 400, NULL, 8) == 102);
+  // 任意类型和长度都不能越界
+  for (int i = 0; i < 200000; i++) {
+    uint8_t noise[6000]; const uint32_t length = (uint32_t)rand() % (i % 7 ? 128 : 6000);
+    for (uint32_t at = 0; at < length; at++) noise[at] = (uint8_t)rand();
+    event_count = 0;
+    ask(rand() & 1, (uint32_t)rand() % 400, noise, length);
+    CHECK(request.length <= length);
+  }
+}
+
+int main(void) {
+  networks(); scanning(); joining(); other(); channel_table();
+  free(box);
+  printf("wifi_system_test：%d 项检查，%d 项失败\n", checks, failures);
+  return failures != 0;
+}

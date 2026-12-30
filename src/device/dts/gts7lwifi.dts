@@ -17,6 +17,14 @@
     };
 };
 
+// 系统在 arm-io 下看到名为 wlan 的节点才会启动 wifid。网卡接在 PCIe 上，驱动在 package/Gts7lWifi
+/ {
+    wlan {
+        compatible = "qcom,qca6390";
+        unixnu,adt-name = "wlan";
+    };
+};
+
 &ufs {
     status = "okay";
 };

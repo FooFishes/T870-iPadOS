@@ -11,3 +11,4 @@ for f in sha1 sha1-internal sha1-prf sha1-pbkdf2 aes-wrap aes-internal aes-inter
 done
 gcc -Wall -Wextra -Werror "${FLAGS[@]}" -I.. -I"$COMPONENT/include" wifi_station_test.c ../WifiStation.c ../WifiKeys.c "$COMPONENT/src/nw_control_wire.c" "$OUT"/*.o -o "$OUT/station"
 "$OUT/station"
+gcc -Wall -Wextra -Werror "${FLAGS[@]}" -I"$COMPONENT/include" wifi_system_test.c ../WifiSystem.c -o "$OUT/system"; "$OUT/system"
