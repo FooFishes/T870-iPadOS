@@ -29,7 +29,7 @@ enum shutdown_settled shutdown_settle(struct shutdown_settle *s, uint64_t now, u
 
 bool shutdown_restarts(bool known, int howto) { return known && !(howto & HALT); }
 
-enum shutdown_volumes shutdown_volumes(unsigned before, unsigned total, unsigned writable) {
-  if (writable) return SHUTDOWN_MOUNTED;
-  return before && total ? SHUTDOWN_UNMOUNTED : SHUTDOWN_UNKNOWN;
+enum shutdown_volumes shutdown_volumes(const struct shutdown_count *c) {
+  if (c->writable) return SHUTDOWN_MOUNTED;
+  return c->before && c->released >= c->before && c->total && c->total >= c->listed ? SHUTDOWN_UNMOUNTED : SHUTDOWN_UNKNOWN;
 }

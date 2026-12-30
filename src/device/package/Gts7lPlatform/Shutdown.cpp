@@ -38,6 +38,8 @@ void        gts7l_last_write (unsigned type, const char *problem, const char *vo
 void        gts7l_cut_power (bool restart);              // Gts7lPlatform.cpp
 void        gts7l_shutdown_start (void);
 void        gts7l_shutdown_stage (int howto, const char *name);
+void        gts7l_volume_released (mount_t mount, int error);
+void        gts7l_volumes_left (int listed);
 }
 
 #define LOG(format, ...) IOLog ("Gts7lPlatform: " format "\n", ##__VA_ARGS__)
@@ -87,14 +89,17 @@ void keepSyncing (void *, wait_result_t)
   }
 }
 
-// 挂着的卷。除了 devfs，可写的都算，不靠来源的名字判断。正在卸载的会被 vfs_iterate 跳过，所以只有走完了 reboot 才能用它下结论
+// 除了 devfs，可写的都算，不靠来源的名字判断
+bool holdsData (mount_t mount) { return !vfs_isrdonly (mount) && strcmp (vfs_statfs (mount)->f_fstypename, "devfs") != 0; }
+
+// 挂着的卷。停在文件系统自己的卸载函数里的卷，vfs_iterate 看不到，所以下结论时还要看 volumes 里内核逐个报告的结果
 struct Volumes { unsigned total, writable; bool name; };
 int countVolume (mount_t mount, void *result)
 {
   auto        *volumes = static_cast<Volumes *> (result);
   const auto  *about = vfs_statfs (mount);
   volumes->total++;
-  if (vfs_isrdonly (mount) || strcmp (about->f_fstypename, "devfs") == 0) { return VFS_RETURNED; }
+  if (!holdsData (mount)) { return VFS_RETURNED; }
   volumes->writable++;
   if (volumes->name) { LOG ("%s (%s) is still mounted", about->f_mntonname, about->f_fstypename); }
   return VFS_RETURNED;
@@ -105,7 +110,7 @@ Volumes countVolumes (bool name)
   vfs_iterate (VFS_ITERATE_NOSKIP_UNMOUNT, countVolume, &volumes);
   return volumes;
 }
-unsigned  writableBefore;                    // 开始卸载之前有几个可写的卷
+struct shutdown_count  counted;              // before 在开始卸载时数，released 和 listed 由内核报告
 
 // 最后一步自己也停住时的紧急退路，不是正常的关机：数据没有确认写完，标记也没有清。正常情况下早就断电了
 void overdue (thread_call_param_t restart, thread_call_param_t)
@@ -189,9 +194,20 @@ extern "C" void gts7l_shutdown_stage (int howto, const char *name)
   // 之后就没有地方可写了：把攒着的状态记录写完
   if (strcmp (name, "unmounting volumes") == 0) {
     gts7l_health_stop (1000);
-    writableBefore = countVolumes (false).writable;
+    counted.before = countVolumes (false).writable;
+    __atomic_store_n (&counted.released, 0, __ATOMIC_SEQ_CST);
   }
 }
+
+// 由同一个补丁在 dounmount 里调用，文件系统刚刚给出卸载的结果
+extern "C" void gts7l_volume_released (mount_t mount, int error)
+{
+  if (!stage || !holdsData (mount)) { return; }
+  LOG ("%s: %s (%d)", vfs_statfs (mount)->f_mntonname, error ? "NOT unmounted" : "unmounted", error);
+  if (!error) { __atomic_add_fetch (&counted.released, 1, __ATOMIC_SEQ_CST); }
+}
+// 每一轮卸载结束时调用，listed 是内核的列表里还有几个卷，包括正停在卸载里的
+extern "C" void gts7l_volumes_left (int listed) { counted.listed = listed > 0 ? static_cast<unsigned> (listed) : 0; }
 
 extern "C" int gts7l_finish (unsigned type, enum finish_by by)
 {
@@ -216,8 +232,10 @@ extern "C" int gts7l_finish (unsigned type, enum finish_by by)
   if (by == FINISH_SYSTEM) {
     static const char *const     words[] = {"unknown", "STILL MOUNTED", "unmounted"};
     const Volumes                now = countVolumes (true);
-    const enum shutdown_volumes  state = shutdown_volumes (writableBefore, now.total, now.writable);
-    LOG ("%u writable volumes before unmounting, now %u of %u", writableBefore, now.writable, now.total);
+    counted.total = now.total;
+    counted.writable = now.writable;
+    const enum shutdown_volumes  state = shutdown_volumes (&counted);
+    LOG ("%u writable volumes before unmounting, %u unmounted, now %u of %u, %u in the list", counted.before, counted.released, now.writable, now.total, counted.listed);
     volumes = words[state];
     unmounted = state == SHUTDOWN_UNMOUNTED;
   }

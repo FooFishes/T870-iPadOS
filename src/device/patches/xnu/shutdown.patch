@@ -36,6 +36,29 @@
  		printf("unmount(%d) %s skipped\n", uip->u_only_non_system, mntname);
  		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
  	} else {
+@@ -4317,7 +4324,10 @@
+ 		tsleep(&nummounts, PVFS, "missed mount", 2 * hz);
+ 	}
+ 
++	/* package/Gts7lPlatform/Shutdown.cpp: includes a volume that is stuck inside its own unmount function */
++	extern void gts7l_volumes_left(int listed);
+ out:
++	gts7l_volumes_left(mount_getvfscnt());
+ 	printf("vfs_unmountall(%ssystem) end\n", only_non_system ? "non" : "");
+ 
+ 	/*
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -2878,6 +2878,9 @@
+ 	mount_iterdrain(mp);
+ 
+ 	error = VFS_UNMOUNT(mp, flags, ctx);
++	/* package/Gts7lPlatform/Shutdown.cpp: a volume that cannot be seen any more counts as unmounted only when this succeeded */
++	extern void gts7l_volume_released(mount_t mp, int error);
++	gts7l_volume_released(mp, error);
+ 	if (error) {
+ 		mount_iterreset(mp);
+ 		mount_lock(mp);
 --- a/bsd/kern/kern_shutdown.c
 +++ b/bsd/kern/kern_shutdown.c
 @@ -173,6 +173,9 @@

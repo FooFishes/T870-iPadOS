@@ -36,8 +36,14 @@ int main(void) {
   CHECK(settle(ever, 0, ever) == SHUTDOWN_NOT_SYNCED && settledAt == SHUTDOWN_SETTLE_MS); // 同步的线程没有起来，或者停住了
   CHECK(settle(200, ever, ever) == SHUTDOWN_STILL_BUSY && settledAt == SHUTDOWN_SETTLE_MS);
   CHECK(settle(ever, ever, 3000) == SHUTDOWN_NO_STORAGE && settledAt == 3000);
-  CHECK(shutdown_volumes(1, 3, 0) == SHUTDOWN_UNMOUNTED && shutdown_volumes(1, 3, 1) == SHUTDOWN_MOUNTED && shutdown_volumes(0, 0, 1) == SHUTDOWN_MOUNTED);
-  CHECK(shutdown_volumes(1, 0, 0) == SHUTDOWN_UNKNOWN && shutdown_volumes(0, 3, 0) == SHUTDOWN_UNKNOWN); // 遍历没有数到东西，不能说已经卸载
+  // 依次是：之前可写的、报告卸载成功的、列表里剩下的、遍历到的、其中可写的
+  #define VOLUMES(...) shutdown_volumes(&(struct shutdown_count){__VA_ARGS__})
+  CHECK(VOLUMES(1, 1, 3, 3, 0) == SHUTDOWN_UNMOUNTED && VOLUMES(2, 3, 3, 3, 0) == SHUTDOWN_UNMOUNTED);
+  CHECK(VOLUMES(1, 0, 4, 4, 1) == SHUTDOWN_MOUNTED && VOLUMES(0, 0, 0, 1, 1) == SHUTDOWN_MOUNTED && VOLUMES(1, 1, 4, 4, 1) == SHUTDOWN_MOUNTED);
+  CHECK(VOLUMES(1, 1, 0, 0, 0) == SHUTDOWN_UNKNOWN && VOLUMES(0, 0, 3, 3, 0) == SHUTDOWN_UNKNOWN);   // 遍历没有数到东西
+  CHECK(VOLUMES(1, 0, 4, 3, 0) == SHUTDOWN_UNKNOWN);   // 数据卷正停在卸载里，遍历跳过了它
+  CHECK(VOLUMES(1, 0, 3, 3, 0) == SHUTDOWN_UNKNOWN);   // 不见了，但是没有报告成功
+  CHECK(VOLUMES(1, 1, 3, 1, 0) == SHUTDOWN_UNKNOWN);   // 遍历只到 devfs 就结束了
   const uint64_t never = UINT64_MAX;
   CHECK(finish(LIMIT, 3000, never) == LIMIT);                    // 早就停住了，到期限收尾
   CHECK(finish(LIMIT, 44000, never) == 49000);                   // 刚刚还有进展，等它静下来
