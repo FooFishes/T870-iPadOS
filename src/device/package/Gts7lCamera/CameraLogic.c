@@ -58,22 +58,37 @@ bool loan_settle(struct loan *l, bool read, uint32_t now) {
   return l->state != LOAN_UNKNOWN;
 }
 
-enum share_step bus_share_add(struct loan *l, bool read, uint32_t now, uint32_t wanted, uint32_t *command) {
+// wanted 里只留下 now 还不到 enough 的几项
+static uint32_t lacking(uint32_t now, uint32_t enough, uint32_t wanted) {
+  if (!(now & voteValid)) return wanted;
+  const uint32_t peak = VOTE_FIELD, average = peak << 14;
+  return ((now & average) < (enough & average) ? wanted & average : 0) | ((now & peak) < (enough & peak) ? wanted & peak : 0);
+}
+
+enum share_step bus_share_add(struct bus_share *s, bool read, uint32_t now, uint32_t wanted, uint32_t *command) {
+  struct loan *l = &s->loan;
   now &= ~voteNow;
   if (!read) return SHARE_STUCK;
   if (loan_settle(l, read, now) && l->state == LOAN_HELD && now == l->with) return SHARE_DONE;
-  *command = bus_vote_add(now, wanted);
+  if (l->state != LOAN_NONE && !s->enough) s->enough = l->with;
+  const uint32_t ours = s->enough ? lacking(now, s->enough, wanted) : wanted;
+  if (!ours) return SHARE_ENOUGH;
+  *command = bus_vote_add(now, ours);
   loan_try(l, true, now, *command & ~voteNow);
   return SHARE_WRITE;
 }
 
-enum share_step bus_share_remove(struct loan *l, bool read, uint32_t now, uint32_t *command) {
+enum share_step bus_share_remove(struct bus_share *s, bool read, uint32_t now, uint32_t *command) {
+  struct loan *l = &s->loan;
   now &= ~voteNow;
   if (l->state == LOAN_NONE) return SHARE_DONE;
   if (!read) return SHARE_STUCK;
   loan_settle(l, read, now);
   if (l->state == LOAN_NONE) return SHARE_DONE;
-  if (now != l->with) return SHARE_LEFT;
+  if (now != l->with) {
+    if (!s->enough) s->enough = l->with;
+    return SHARE_LEFT;
+  }
   const uint32_t before = l->without & voteValid ? voteValid | (l->without & (voteValid - 1)) : 0;                     // 原来的票无效时，它的内容不算
   *command = voteNow | before;
   loan_try(l, false, now, before);

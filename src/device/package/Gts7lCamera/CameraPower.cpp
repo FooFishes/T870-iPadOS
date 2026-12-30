@@ -197,37 +197,52 @@ bool raiseLevels() {
 }
 
 // 相机写内存经过的几段总线。MM0 和 MM1 上有屏幕的票。每段宽 32 字节，单位 KB/s，按 3264×2448、30 帧的两倍申请
-struct Path { const char *name; loan share; };
+struct Path { const char *name; bus_share share; };
 Path paths[] = {{"MM0", {}}, {"MM1", {}}, {"MM2", {}}, {"MM3", {}}};
-// 份额的记录见 CameraLogic.h：每次先读回来，再决定补上、保留还是归还。PCIe 和处理器用的是另外几段（Gts7lPcie.cpp），这几段只有相机会改
-bool power_memory(bool on) {
+enum Memory { memoryDone, memoryLeft, memoryFailed };       // 要的带宽都有了，或者都还了；有几段被别人改过，关闭时原样留着；有几段没有得到确认
+// 份额的记录见 CameraLogic.h：每次先读回来，再决定补上、保留还是归还。
+// 按平板的设备树，会用到这几段的只有屏幕、视频解码器和相机。前两样我们没有投票的驱动，显示控制器自己投的在另一个请求组（rsc-disp）里；
+// PCIe 和处理器用的是另外几段（Gts7lPcie.cpp）。所以开机以后只有相机会改，不需要一个大家共用的登记处
+Memory power_memory(bool on) {
   constexpr uint32_t width = 32, average = 600000, peak = 1200000;
-  bool ok = true;
+  Memory result = memoryDone;
   for (Path &path : paths) {
-    if (!on && path.share.state == LOAN_NONE) continue;
+    if (!on && path.share.loan.state == LOAN_NONE) continue;
     command_entry entry = {};
     uint32_t now = 0, after = 0;
     const bool found = rpmh.find(path.name, &entry), read = found && rpmh.read(entry.address, &now);
     const uint32_t wanted = on && found ? bus_vote(&entry, width, average, peak) : 0;
-    if (on && read && !wanted) { LOG("bus %s: no vote for this width", path.name); ok = false; continue; }
+    if (on && read && !wanted) { LOG("bus %s: no vote for this width", path.name); result = memoryFailed; continue; }
     RpmhCommand command = {entry.address, 0};
-    const loan before = path.share;
+    const loan before = path.share.loan;
     const share_step step = on ? bus_share_add(&path.share, read, now, wanted, &command.value) : bus_share_remove(&path.share, read, now, &command.value);
     if (step == SHARE_DONE) continue;
-    if (step == SHARE_LEFT) { LOG("bus %s: %08x is NOT the %08x the camera left, our share stays in it", path.name, now, before.with); continue; }
+    if (step == SHARE_ENOUGH) { LOG("bus %s: %08x was changed by someone else, enough for the camera (%08x), nothing added", path.name, now, path.share.enough); continue; }
+    if (step == SHARE_LEFT) {
+      LOG("bus %s: %08x is NOT the %08x the camera left, NOT given back", path.name, now, before.with);
+      if (result == memoryDone) result = memoryLeft;
+      continue;
+    }
     if (step == SHARE_STUCK) {
       LOG("bus %s: the vote cannot be read, NOT changed", path.name);
-      ok = false;
+      result = memoryFailed;
       if (on) break;
       continue;
     }
-    if (on && before.state != LOAN_NONE && path.share.without != before.without) LOG("bus %s: %08x is NOT the %08x the camera left, adding our share again", path.name, now, before.with);
+    if (on && path.share.enough) LOG("bus %s: %08x was changed by someone else, NOT enough for the camera (%08x), adding to it", path.name, now, path.share.enough);
     const bool accepted = rpmh.write(&command, 1) || (rpmh.read(entry.address, &after) && bus_vote_same(after, command.value));
-    loan_tried(&path.share, on, accepted);
+    loan_tried(&path.share.loan, on, accepted);
     if (on || !accepted) LOG("bus %s: %08x, now %08x %s", path.name, now, command.value, accepted ? "accepted" : "NOT confirmed");
-    ok &= accepted;
+    if (!accepted) result = memoryFailed;
   }
-  return ok;
+  return result;
+}
+void returnMemory() {
+  switch (power_memory(false)) {
+    case memoryDone: return LOG("bandwidth of the camera: given back");
+    case memoryLeft: return LOG("bandwidth of the camera: changed by someone else, left as it is");
+    case memoryFailed: return LOG("bandwidth of the camera is NOT given back, next close tries again");
+  }
 }
 }  // namespace
 
@@ -261,10 +276,10 @@ bool power_open() {
     if (!rpmh.write(supply, 2)) { LOG("%s not confirmed", rail.name); return false; }
   }
   if (!raiseLevels()) return false;
-  const bool votes = power_memory(true);
+  const bool votes = power_memory(true) == memoryDone;
   // 先开总线时钟，否则读相机时钟控制器会使整个系统停住
   bool ok = enable(main, mainAhb, "main ahb") && enable(main, mainCrystal, "main crystal");
-  if (!ok) { power_memory(false); lowerLevels(); return false; }
+  if (!ok) { returnMemory(); lowerLevels(); return false; }
   opened = true;                                       // 从这里起可以访问相机的时钟控制器，出错时由 power_close 收尾
   LOG("before: power %08x %08x, PLL mode %08x user %08x", camera.read(powerSwitch), camera.read(powerSwitch + 4), camera.read(pllMode), camera.read(pllUser));
   ok = enable(camera, powerSwitchClock, "power switch") && startPll() && switchPower(true);
@@ -293,7 +308,7 @@ bool power_close() {
   for (unsigned source : sources) select(source, crystal, 2, "idle");
   const bool off = switchPower(false);
   stopPll();
-  if (!power_memory(false)) LOG("bandwidth of the camera is NOT given back, next close tries again");
+  returnMemory();
   lowerLevels();
   return off;
 }

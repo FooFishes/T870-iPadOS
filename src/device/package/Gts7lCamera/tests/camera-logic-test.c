@@ -68,15 +68,15 @@ static void check_noise(void) {
 // 一次写入的结局：写进去了；没有写进去；写进去了，却没有收到应答；没有写进去，也不知道
 enum fate { WRITTEN, LOST, WRITTEN_SILENTLY, LOST_SILENTLY };
 static const uint32_t valid = 1u << 29, share = 1u << 30 | 1u << 29 | 32u << 14 | 64;
-struct bus { uint32_t value; struct loan s; };
+struct bus { uint32_t value; struct bus_share s; };
 static enum share_step change(struct bus *b, bool on, bool read, enum fate fate) {
   uint32_t command = 0;
   const enum share_step step = on ? bus_share_add(&b->s, read, b->value, share, &command) : bus_share_remove(&b->s, read, b->value, &command);
   if (step != SHARE_WRITE) return step;
   if (fate == WRITTEN || fate == WRITTEN_SILENTLY) b->value = command & ~(1u << 30);
   // 写完再读一次能分清前两种。连读都没有应答时是后两种
-  loan_tried(&b->s, on, fate == WRITTEN);
-  if (fate == LOST) CHECK(loan_settle(&b->s, true, b->value));
+  loan_tried(&b->s.loan, on, fate == WRITTEN);
+  if (fate == LOST) CHECK(loan_settle(&b->s.loan, true, b->value));
   return step;
 }
 // 开关相机三次，每次写入都有四种结局。任何时候最多有一份；读得到时，打开后恰好有一份，关闭后和开始前一样
@@ -84,7 +84,7 @@ static void check_shares(void) {
   const uint32_t start[] = {0x60004002, 0x243092b1, 0, valid | 0x3ff0u << 14 | 0x3ff0};
   for (unsigned i = 0; i < sizeof(start) / sizeof(*start); i++)
     for (unsigned fates = 0; fates < 4096; fates++) {
-      struct bus b = {start[i] & ~(1u << 30), {0}};
+      struct bus b = {start[i] & ~(1u << 30), {{0}, 0}};
       const uint32_t none = b.value, one = bus_vote_add(none, share) & ~(1u << 30);
       for (unsigned step = 0; step < 6; step++) {
         const enum share_step answer = change(&b, !(step & 1), true, fates >> 2 * step & 3);
@@ -96,38 +96,79 @@ static void check_shares(void) {
       CHECK(change(&b, false, true, WRITTEN) != SHARE_STUCK && b.value == none);
       CHECK(change(&b, false, true, WRITTEN) == SHARE_DONE && b.value == none);
     }
-  // 份额借着的时候，票变成了别的：总量再大，也说明不了里面有没有我们的。关闭时原样留着，不从来源不明的总量里减；
-  // 再打开时重新加一份，最多多占一点带宽。审查里的例子 0x60100050 就是够大、却是别人重新算出来的
+  // 份额借着的时候，票变成了别的：说明不了里面有没有我们的。关闭时原样留着，不从来源不明的总量里减。再打开时，够用就不加，
+  // 哪一项比以前的总数少才补哪一项，关闭时只减去这次补的
   const uint32_t later[] = {0, 0x20008003, 0x20100050, valid | 31u << 14 | 200, valid | 40u << 14 | 63, 33u << 14 | 66, valid | 0x3fffu << 14 | 0x3fff};
   for (unsigned i = 0; i < sizeof(start) / sizeof(*start); i++)
     for (unsigned j = 0; j < sizeof(later) / sizeof(*later); j++)
       for (unsigned fates = 0; fates < 64; fates++) {
-        struct bus b = {start[i] & ~(1u << 30), {0}};
+        struct bus b = {start[i] & ~(1u << 30), {{0}, 0}};
         change(&b, true, true, fates >> 4);                                  // 借的时候就可能没有得到确认
         CHECK(change(&b, true, false, WRITTEN) == SHARE_STUCK);
-        if (later[j] == b.s.with || later[j] == b.s.without) continue;       // 正好是我们留下的或者原来的，就不算变成了别的
+        if (later[j] == b.s.loan.with || later[j] == b.s.loan.without) continue;       // 正好是我们留下的或者原来的，就不算变成了别的
         struct bus closed = b;
         b.value = closed.value = later[j];
-        CHECK(change(&closed, false, true, WRITTEN) != SHARE_WRITE && closed.value == later[j]);
-        CHECK(change(&closed, false, true, WRITTEN) != SHARE_WRITE && closed.value == later[j]);
-        const uint32_t one = bus_vote_add(later[j], share) & ~(1u << 30);
-        CHECK(change(&b, true, true, fates & 3) == SHARE_WRITE && (b.value == later[j] || b.value == one));
+        if (b.s.loan.state == LOAN_NONE) continue;                           // 第一次就没有写进去，手上什么也没有
+        CHECK(change(&closed, false, true, WRITTEN) == SHARE_LEFT && closed.value == later[j]);
+        CHECK(change(&closed, false, true, WRITTEN) == SHARE_LEFT && closed.value == later[j]);
+        const uint32_t had = later[j] & valid ? later[j] : 0, with = b.s.loan.with, half = 0x3fffu << 14, low = 0x3fff;
+        const uint32_t ours = ((had & half) < (with & half) || !had ? share & half : 0) | ((had & low) < (with & low) || !had ? share & low : 0);
+        const uint32_t one = ours ? bus_vote_add(later[j], ours) & ~(1u << 30) : later[j];
+        const enum share_step step = change(&b, true, true, fates & 3);
+        CHECK(step == (ours ? SHARE_WRITE : SHARE_ENOUGH) && (b.value == later[j] || b.value == one));
         CHECK(change(&b, true, true, WRITTEN) != SHARE_STUCK && b.value == one);
         change(&b, false, true, fates >> 2 & 3);
-        CHECK(change(&b, false, true, WRITTEN) != SHARE_LEFT && (b.value & (valid - 1)) == (later[j] & valid ? later[j] & (valid - 1) : 0));
-        CHECK(change(&closed, true, true, WRITTEN) == SHARE_WRITE && closed.value == one);            // 关闭时留下过，也一样
+        change(&b, false, true, WRITTEN);
+        CHECK((b.value & (valid - 1)) == (had & (valid - 1)) && (ours || b.value == later[j]));
+        CHECK(change(&closed, true, true, WRITTEN) == step && closed.value == one);                   // 关闭时留下过，也一样
       }
   // 撤回其实写进去了，只是没有收到应答。再打开时要补上，不能当成还在
-  struct bus b = {0x20004002, {0}};
+  struct bus b = {0x20004002, {{0}, 0}};
   change(&b, true, true, WRITTEN);
   CHECK(b.value == (valid | 33u << 14 | 66));                                // 平均 1 + 32，峰值 2 + 64
   change(&b, false, true, WRITTEN_SILENTLY);
-  CHECK(b.s.state == LOAN_UNKNOWN && change(&b, true, true, WRITTEN) == SHARE_WRITE && b.value == (valid | 33u << 14 | 66));
+  CHECK(b.s.loan.state == LOAN_UNKNOWN && change(&b, true, true, WRITTEN) == SHARE_WRITE && b.value == (valid | 33u << 14 | 66));
   // 变了又变回来：接着用原来的记录
   b.value += 5u << 14 | 7;
   CHECK(change(&b, false, true, WRITTEN) == SHARE_LEFT && b.value == (valid | 38u << 14 | 73));
   b.value -= 5u << 14 | 7;
   CHECK(change(&b, false, true, WRITTEN) == SHARE_WRITE && b.value == 0x20004002);
+
+  // 审查里的模拟：每次打开之后，别人又加上 0x4001。以前十次以后积了十份。现在只有第一次的一份留着，别人的一点也没有少
+  b = (struct bus){0x20008003, {{0}, 0}};
+  for (int i = 0; i < 10; i++) {
+    CHECK(change(&b, true, true, WRITTEN) == (i ? SHARE_ENOUGH : SHARE_WRITE));
+    b.value += 0x4001;
+    CHECK(change(&b, false, true, WRITTEN) == SHARE_LEFT);
+  }
+  CHECK(b.value == (valid | (12u + 32) << 14 | (13 + 64)));
+  // 反过来每次减一点，或者只减平均，也不会越积越多
+  for (uint32_t less = 0x4000; less <= 0x4001; less++) {
+    b = (struct bus){valid | 3000u << 14 | 3000, {{0}, 0}};
+    for (int i = 0; i < 1000; i++) { change(&b, true, true, WRITTEN); b.value -= less; change(&b, false, true, WRITTEN); }
+    CHECK((b.value >> 14 & 0x3fff) <= 3000 + 2 * 32 && (b.value & 0x3fff) <= 3000 + 2 * 64);
+  }
+  // 别人任意地加减，或者重新算过、把我们的漏掉。票里的总比他们要的多，多出来的不超过第一次的总数再加一份
+  for (int run = 0; run < 2000; run++) {
+    uint32_t average = 2000 + (uint32_t)rand() % 50, peak = 2000 + (uint32_t)rand() % 50;
+    const uint32_t most = average + 2 * 32, highest = peak + 2 * 64;
+    b = (struct bus){valid | average << 14 | peak, {{0}, 0}};
+    for (int i = 0; i < 60; i++) {
+      change(&b, true, rand() % 8, (enum fate)(rand() % 4));
+      if (rand() % 2) {
+        const uint32_t more = (uint32_t)rand() % 40, less = (uint32_t)rand() % 40, before = b.value;
+        const uint32_t nowAverage = average + more - less, nowPeak = peak + less - more;
+        uint32_t next = valid | nowAverage << 14 | nowPeak;
+        if (rand() % 4) next = b.value + ((nowAverage - average) << 14) + nowPeak - peak;               // 加减；否则重新算过
+        if (next == b.s.loan.with || next == b.s.loan.without) next = before;                             // 碰巧一样时分辨不了
+        else average = nowAverage, peak = nowPeak;
+        b.value = next;
+      }
+      change(&b, false, rand() % 8, (enum fate)(rand() % 4));
+      const uint32_t a = b.value >> 14 & 0x3fff, p = b.value & 0x3fff;
+      CHECK(a >= average && p >= peak && (a <= average || a - average <= most) && (p <= peak || p - peak <= highest));
+    }
+  }
 
   // 供电档位用同一份记录：升高没有得到确认，读回来已经升了，要当成借到的，之后才会还
   struct loan l = {0};

@@ -32,11 +32,14 @@ void loan_tried(struct loan *l, bool take, bool confirmed);
 bool loan_settle(struct loan *l, bool read, uint32_t now);                       // read 为假：读不到。返回假：还是不知道。供电档位这时不能借也不能还
 
 // 总线上的份额。「借到了」是上次的结论，每次都要再读：读不到就不知道带宽够不够，不能启动，也不能归还。
-// 读到的正好是我们留下的那个值，才知道里面有我们的一份。总量够大说明不了什么：可能已经被重新算过，那时做减法减掉的是别人的。
-// 我们的内核里只有相机改这几票，所以平时不会变；变了也只是关闭时原样留着，打开时重新加一份，最多多占一点带宽
-enum share_step { SHARE_DONE, SHARE_WRITE, SHARE_STUCK, SHARE_LEFT };           // 不用写；要写 *command，写完调用 loan_tried；读不到，不能写；已经不是我们留下的值，不动它
-enum share_step bus_share_add(struct loan *l, bool read, uint32_t now, uint32_t wanted, uint32_t *command);
-enum share_step bus_share_remove(struct loan *l, bool read, uint32_t now, uint32_t *command);
+// 读到的正好是我们留下的那个值，才知道里面有我们的一份，才能减。别的值来源不明，可能已经被重新算过，减掉的会是别人的，所以关闭时原样留着。
+// 那时我们的一份也许还在里面。每次打开都再加的话会越积越多，所以先和第一次被改之前的总数（enough）比：够了就不加，哪一项不够只补哪一项。
+// 这样最多多占一份。平板上只有相机改这几票（见 CameraPower.cpp），平时走不到这里
+struct bus_share { struct loan loan; uint32_t enough; };                        // enough 为 0：从来没有被别人改过
+// 已经是要的样子；要写 *command，写完调用 loan_tried；读不到，不能写；来源不明，关闭时不动它；来源不明，但是够用，打开时不加
+enum share_step { SHARE_DONE, SHARE_WRITE, SHARE_STUCK, SHARE_LEFT, SHARE_ENOUGH };
+enum share_step bus_share_add(struct bus_share *s, bool read, uint32_t now, uint32_t wanted, uint32_t *command);
+enum share_step bus_share_remove(struct bus_share *s, bool read, uint32_t now, uint32_t *command);
 
 // ---- CSID ----
 enum { CSI_RAW10 = 0x2b };
