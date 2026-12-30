@@ -19,3 +19,12 @@ int file_replace(const struct file_steps *steps, const struct wanted_file *f) {
   steps->remove(steps->context, fresh);                 // 删不掉也没有关系，下次会先清空它
   return error;
 }
+
+int file_check(const struct file_steps *steps, const struct wanted_file *f, unsigned tries, void (*pause)(void)) {
+  int result = steps->same(steps->context, f->path, f);
+  while (result > 0 && --tries) {
+    pause();
+    result = steps->same(steps->context, f->path, f);
+  }
+  return result;
+}

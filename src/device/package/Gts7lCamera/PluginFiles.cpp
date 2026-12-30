@@ -81,7 +81,7 @@ int same(void *steps, const char *path, const wanted_file *f) {
     const int count = static_cast<int>(min(size - at, static_cast<uint64_t>(piece)));
     int left = 0;
     result = vn_rdwr(UIO_READ, node, reinterpret_cast<caddr_t>(data), count, static_cast<off_t>(at), UIO_SYSSPACE, 0, vfs_context_ucred(context), &left, vfs_context_proc(context));
-    if (!result && left) result = EIO;
+    if (!result && left) result = FILE_DIFFERENT;      // 比它自己报告的短
     if (!result && memcmp(data, f->data + at, static_cast<size_t>(count))) result = FILE_DIFFERENT;
   }
   if (data) IOFreeData(data, piece);
@@ -245,16 +245,17 @@ extern "C" void gts7l_camera_write(gts7l_move_t move, void *moveContext) {
 }
 
 // 叠加之后调用。叠加可能只成功一半，那时系统看到的格式表里没有我们的镜头，所以照系统的路径读回来核对。
-// 只有确实不同才算没有就绪：读不出来不等于系统也读不到，不能因此关掉能用的相机
+// 读不出来时隔一会儿再试；一直读不出来就不能说它是我们的，系统按别的表认镜头时，应用只会一直等
 extern "C" void gts7l_camera_shown(void) {
   if (!camera) return;
   Steps steps = {vfs_context_kernel(), nullptr, nullptr};
+  const file_steps reading = {&steps, same, nullptr, nullptr, nullptr};
   for (const File &f : files) {
     if (!f.shown || !used(f)) continue;
     const wanted_file wanted = {f.shown, f.start, static_cast<size_t>(f.end - f.start), 0755, 0};
-    const int result = same(&steps, f.shown, &wanted);
-    LOG("%s: %s (%d)", f.shown, !result ? "ours" : result == FILE_DIFFERENT ? "NOT ours" : "cannot be checked", result);
-    if (f.path == profile && result != FILE_DIFFERENT) parts |= CAMERA_PART_FORMATS;
+    const int result = file_check(&reading, &wanted, 5, [] { IOSleep(20); });
+    LOG("%s: %s (%d)", f.shown, !result ? "ours" : result == FILE_DIFFERENT ? "NOT ours" : "CANNOT be read, treated as not ours", result);
+    if (f.path == profile && !result) parts |= CAMERA_PART_FORMATS;
   }
   camera_set_parts(parts);
 }
