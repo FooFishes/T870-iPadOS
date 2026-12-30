@@ -28,6 +28,43 @@ void battery_track(struct battery_tracker *t, struct battery_state *state, bool 
   if (t->empty == BATTERY_READINGS) state->percent = 0;
 }
 
+bool battery_must_stop(struct battery_guard *g, int percent, uint32_t second) {
+  const bool empty = !percent;
+  if (empty && !g->empty) g->since = second;
+  g->empty = empty;
+  if (!empty || g->acted || second - g->since < BATTERY_PATIENCE) return false;
+  return g->acted = true;
+}
+
+void battery_script(unsigned step, struct battery_state *state, bool *connected) {
+  enum { START = 21, PLUG = 9, UNPLUG = 12 };     // 第 9 步接上，第 12 步拔掉
+  *connected = step >= PLUG && step < UNPLUG;
+  const unsigned used = step < PLUG ? step : step < UNPLUG ? 2 * PLUG - step : step - 2 * (UNPLUG - PLUG - 1);
+  const int percent = used < START ? (int)(START - used) : 0;
+  *state = (struct battery_state){.percent = percent, .raw = percent << 8, .millivolts = 3300 + 40 * percent, .milliamps = *connected ? 900 : -900, .tenths = 250};
+}
+
+// ---- 充电 ----
+
+void charger_decode(const uint8_t chip[CHARGER_COUNT], const uint8_t port[PORT_COUNT], struct charger_state *state) {
+  const uint8_t mode = chip[0xB7 - CHARGER_FIRST] & 0x0F, input = chip[0xC0 - CHARGER_FIRST] & 0x7F, cutoff = chip[0xBB - CHARGER_FIRST] & 0x3F;
+  state->connected = chip[0xB2 - CHARGER_FIRST] & CHARGER_CONNECTED;
+  state->enabled = (0xA0E0 >> mode) & 1;          // 5、6、7、13、15 打开充电
+  state->watchdog = chip[0xB7 - CHARGER_FIRST] & 0x10;
+  state->phase = chip[0xB4 - CHARGER_FIRST] & 0x0F;
+  state->expired = state->phase == 0x0B;
+  state->input = input <= 3 ? 100 : (input + 1) * 25;
+  state->charge = (chip[0xB9 - CHARGER_FIRST] & 0x3F) * 50;
+  state->cutoff = cutoff == 0x39 ? 3900 : cutoff == 0x38 ? 3800 : cutoff >= 0x23 ? 4500 : cutoff <= 4 ? 4000 + 50 * cutoff : 4160 + 10 * cutoff;
+
+  // 接口的 0x08：低两位是数据线的类型（1 电脑，2 可以多给电的电脑，3 充电器）；0x0A：低三位 1 表示由对方供电，4、5 位是它声明的电流
+  const uint8_t line = port[0x08 - PORT_FIRST], pins = port[0x0A - PORT_FIRST], kind = line >> 3 & 7;
+  static const int special[8] = {0, 2000, 500, 1000, 2000, 2400, 3000, 0};   // 各家充电器自己的约定
+  const int declared = (pins & 7) == 1 ? (pins >> 4 & 3) == 3 ? 3000 : (pins >> 4 & 3) == 2 ? 1500 : 500 : 500;
+  const int detected = (line & 3) == 3 ? special[kind] ? special[kind] : 1500 : (line & 3) == 2 ? 1500 : 500;
+  state->offered = !state->connected ? 0 : declared > detected ? declared : detected;
+}
+
 // ---- 按键 ----
 
 bool buttons_changed(struct button_filter *filter, uint8_t sample, uint8_t *stable) {

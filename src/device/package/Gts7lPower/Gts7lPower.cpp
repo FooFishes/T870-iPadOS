@@ -2,7 +2,8 @@
 // 实体按键、电池、硬件时钟和温度。对电源管理芯片和充电芯片只读不写。
 //
 // 按键：电源键和音量下接在 PM8150 的 PON，音量上接在 PM8150L 的 3 号引脚，每 20 毫秒看一次，经触摸驱动发布的按键设备交给系统。
-// 电池：MAX77705 里的电量计，每 10 秒读一次，作为 IOPMPowerSource 交给 powerd。
+// 电池：MAX77705 里的电量计，每 10 秒读一次，作为 IOPMPowerSource 交给 powerd。有没有接电源每秒看一次。
+// 充电：充电芯片的设置只读不改，状态变化时写进日志。怎样充电现在由引导程序留下的设置决定。
 // 时钟：PM8150 的 RTC 从上电开始计数，三星把它和真实时间的差存在别处，所以差值由启动参数给出。
 // 温度：两组 TSENS，每秒读一次。芯片过热时逐档降低图形核心和处理器的最高频率，冷却后恢复。
 // 每样一个线程，写记录的另有一个，哪个停住都不影响别的。
@@ -10,6 +11,7 @@
 // 启动参数
 //   gts7l-power=1        启用
 //   gts7l-power=2        不接触硬件，发布一个 80% 的电池，并照常写 gts7l-health.txt（QEMU 测试用）
+//   gts7l-power=2 gts7l-battery-test=N   同上，电量每 N 秒变一次，从 21% 用到 0，用来检查低电量提示和关机
 //   gts7l-clock=N        RTC 计数加上 N 等于 UTC 秒数
 //   gts7l-health=1       每 2 秒把温度、电池和频率写进 /private/var/gts7l-health.txt 并落盘，用来查突然断电的原因
 //   gts7l-health=N       2 到 60：仍然每 2 秒记一次，先攒在内存里，每 N 秒写一次，少打扰闪存
@@ -25,6 +27,9 @@
 extern "C" {
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
+#include <sys/reboot.h>
+#include <libkern/sysctl.h>
+int reboot_kernel(int how, char *message);          // bsd/kern/kern_shutdown.c
 }
 
 #define LOG(format, ...) IOLog("Gts7lPower: " format "\n", ##__VA_ARGS__)
@@ -48,6 +53,7 @@ public:
     setVoltage(static_cast<unsigned>(state.millivolts));
     setAmperage(state.milliamps);
     setCycleCount(static_cast<unsigned>(state.cycles));
+    setAtCriticalLevel(!state.percent);
     setProperty("FullyCharged", state.percent == 100);
     setProperty("Temperature", static_cast<unsigned long long>(state.tenths > 0 ? state.tenths * 10 : 0), 32);
     updateStatus();
@@ -134,8 +140,43 @@ public:
     if (bus.transfer(CHARGER_ADDRESS, &at, 1, &input, 1)) *connected = input & CHARGER_CONNECTED;
     return true;
   }
+  // 只看有没有接电源，一次很短的读取
+  bool plugged(bool *connected) {
+    uint8_t at = CHARGER_INPUT_OK, input = 0;
+    if (!bus.transfer(CHARGER_ADDRESS, &at, 1, &input, 1)) return false;
+    *connected = input & CHARGER_CONNECTED;
+    return true;
+  }
+  bool charger(uint8_t chip[CHARGER_COUNT], uint8_t port[PORT_COUNT]) {
+    uint8_t first = CHARGER_FIRST, second = PORT_FIRST;
+    return bus.transfer(CHARGER_ADDRESS, &first, 1, chip, CHARGER_COUNT) && bus.transfer(PORT_ADDRESS, &second, 1, port, PORT_COUNT);
+  }
   uint32_t error() const { return bus.lastError; }
 };
+
+// 充电芯片的状态有变化时记一行，后面是原始数值，用来核对换算
+void showCharger(FuelGauge &gauge, struct charger_state *before) {
+  uint8_t values[CHARGER_COUNT + PORT_COUNT];
+  struct charger_state now = {};
+  if (!gauge.charger(values, values + CHARGER_COUNT)) return;
+  charger_decode(values, values + CHARGER_COUNT, &now);
+  if (memcmp(&now, before, sizeof(now)) == 0) return;
+  *before = now;
+  char text[3 * sizeof(values) + 1] = {};
+  for (unsigned i = 0; i < sizeof(values); i++) snprintf(text + 3 * i, 4, " %02x", values[i]);
+  LOG("charger: %s, charging %s, phase %d, input %d of %d mA, battery up to %d mA and %d mV, watchdog %s;%s", now.connected ? "powered" : "no power",
+      now.enabled ? "on" : "off", now.phase, now.input, now.offered, now.charge, now.cutoff, now.expired ? "EXPIRED" : now.watchdog ? "on" : "off", text);
+}
+
+// 系统没有理会耗尽的电池时由内核关机：通知系统、结束进程、卸载所有卷，再断电。系统自己已经开始关机时不插手，那条路有自己的期限
+void stopNow(void *, wait_result_t) {
+  static char reason[] = "the battery is empty";
+  int stopping = 0;
+  size_t size = sizeof(stopping);
+  if (kernel_sysctlbyname("kern.willshutdown", &stopping, &size, nullptr, 0) == 0 && stopping) return LOG("the system is already shutting down");
+  LOG("the battery has been empty for %d s, shutting down", BATTERY_PATIENCE);
+  LOG("shutting down returned %d", reboot_kernel(RB_HALT, reason));
+}
 
 Gts7lBattery *publishBattery(const struct battery_state &state, bool connected, bool charging) {
   auto *source = OSTypeAlloc(Gts7lBattery);
@@ -298,14 +339,20 @@ void watchHeat(void *, wait_result_t) {
 void watchBattery(void *, wait_result_t) {
   static FuelGauge gauge;
   struct battery_tracker tracker = {};
+  struct battery_guard guard = {};
+  struct charger_state charger = {};
   Gts7lBattery *source = nullptr;
   uint32_t failures = 0;
   const bool measuring = gauge.start();
   LOG("fuel gauge bus %s", measuring ? "ready" : "unavailable");
   if (!measuring) return;
-  for (;; IOSleep(10000)) {
+  for (unsigned second = 0;; second++, IOSleep(1000)) {
     struct battery_state state;
     bool connected = tracker.connected;
+    // 插上或拔掉马上告诉系统，其余的每 10 秒读一次
+    const bool changed = gauge.plugged(&connected) && connected != tracker.connected;
+    if (second % 10 && !changed) continue;
+    showCharger(gauge, &charger);
     if (!gauge.read(&state, &connected)) {
       // 系统继续显示上一次的数值，记录里会注明是多久以前的
       if (worthLogging(++failures)) LOG("cannot read the fuel gauge, %u times in a row, bus status %08x", failures, gauge.error());
@@ -319,6 +366,31 @@ void watchBattery(void *, wait_result_t) {
     locked([&] { latest.battery = state; latest.powered = connected; batteryRead = uptime(); });
     if (source) source->publish(state, connected, tracker.charging);
     else source = publishBattery(state, connected, tracker.charging);
+    if (battery_must_stop(&guard, state.percent, uptime())) launch(stopNow);
+  }
+}
+
+// 不接触硬件。gts7l-battery-test 给出每一步几秒，不给时电量一直是 80%
+void simulateBattery() {
+  unsigned seconds = 0;
+  PE_parse_boot_argn("gts7l-battery-test", &seconds, sizeof(seconds));
+  struct battery_state state;
+  struct battery_guard guard = {};
+  bool connected = true;
+  battery_decode(0x5000, 0x1900, 0xC800, 0, 0, &state);
+  auto *source = publishBattery(state, connected, connected);
+  LOG("test battery %s, %u s for each step", source ? "published" : "FAILED", seconds);
+  locked([&] { latest.battery = state; latest.powered = connected; });
+  startHealth();
+  for (unsigned second = 0; source && (batch || seconds); second++, IOSleep(1000)) {
+    if (seconds && second % seconds == 0) {
+      battery_script(second / seconds, &state, &connected);
+      source->publish(state, connected, connected);
+      if (state.percent || !guard.empty) LOG("test battery %d%%%s", state.percent, connected ? ", powered" : "");
+      locked([&] { latest.battery = state; latest.powered = connected; batteryRead = uptime(); });
+      if (battery_must_stop(&guard, state.percent, uptime())) launch(stopNow);
+    }
+    if (second % 2 == 0) recordHealth();
   }
 }
 
@@ -341,14 +413,7 @@ void setClock(uint32_t offset) {
 
 void run(void *parameter, wait_result_t) {
   static Spmi spmi;
-  if (!parameter) {
-    battery_decode(0x5000, 0x1900, 0xC800, 0, 0, &latest.battery);
-    latest.powered = true;
-    LOG("test battery %s", publishBattery(latest.battery, true, true) ? "published" : "FAILED");
-    startHealth();
-    for (; batch; IOSleep(2000)) recordHealth();
-    return;
-  }
+  if (!parameter) return simulateBattery();
   if (!isThisChip()) return;
   startHealth();
   launch(watchHeat);

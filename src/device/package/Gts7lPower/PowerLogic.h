@@ -39,6 +39,31 @@ struct battery_tracker {
 };
 void battery_track(struct battery_tracker *tracker, struct battery_state *state, bool connected, uint32_t second);
 
+// 电量报成 0 表示已经耗尽而且还在放电，系统应当自己关机。它一直没有动时由内核来关，不等到电池撑不住突然断电
+enum { BATTERY_PATIENCE = 120 };                  // 秒
+struct battery_guard { bool empty, acted; uint32_t since; };
+// 每次读到电量时调用。返回 true 时应当关机，只返回一次
+bool battery_must_stop(struct battery_guard *guard, int percent, uint32_t second);
+
+// 模拟器用的电量：从 21% 开始每步减 1，到 12% 时接上电源升 3%，再拔掉，一直用到 0
+void battery_script(unsigned step, struct battery_state *state, bool *connected);
+
+// ---- 充电 ----
+
+// 只读。充电芯片的 0xB2 到 0xC3，和接口芯片的 0x06 到 0x0D；接口的 0x02 到 0x05 读了会清除中断，不要读。
+// 换算方法来自三星内核的 max77705_charger.c 和 max77705.h
+enum { CHARGER_FIRST = 0xB2, CHARGER_COUNT = 18, PORT_ADDRESS = 0x25, PORT_FIRST = 0x06, PORT_COUNT = 8 };
+struct charger_state {
+  bool connected;       // 有外接电源
+  bool enabled;         // 充电开关打开
+  bool watchdog;        // 芯片的看门狗开着：80 秒没有清零，芯片就停止充电
+  bool expired;         // 已经因此停止
+  int phase;            // 芯片报告的阶段：1 恒流，2 恒压，3 收尾，4 充满，8 关闭，10 过热
+  int input, charge, cutoff;   // 输入电流上限、充电电流上限（毫安）、截止电压（毫伏）
+  int offered;          // 接口另一端说它最多能给多少毫安，不知道时按 500
+};
+void charger_decode(const uint8_t chip[CHARGER_COUNT], const uint8_t port[PORT_COUNT], struct charger_state *state);
+
 // ---- 按键 ----
 
 // 按键去抖：连续两次读到相同的值才算数。有变化时返回 true，*stable 是新的状态

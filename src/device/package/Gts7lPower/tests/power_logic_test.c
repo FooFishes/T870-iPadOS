@@ -91,6 +91,45 @@ int main(void) {
     s.milliamps = 900;
     for (int i = 0; i < 5; i++) { track(&t, &s, false); CHECK(!t.charging); }  // 没有接电时无论电流多少都不算
   }
+  // 电量耗尽后系统两分钟没有关机，才由内核来关，只关一次。中途恢复要重新计时
+  {
+    struct battery_guard g = {0};
+    CHECK(!battery_must_stop(&g, 1, 1000) && !battery_must_stop(&g, 0, 2000) && !battery_must_stop(&g, 0, 2119));
+    CHECK(!battery_must_stop(&g, 1, 2125) && !battery_must_stop(&g, 0, 2130) && !battery_must_stop(&g, 0, 2249));
+    CHECK(battery_must_stop(&g, 0, 2250) && !battery_must_stop(&g, 0, 2260) && !battery_must_stop(&g, 1, 2270) && !battery_must_stop(&g, 0, 9000));
+  }
+  // 模拟器用的放电过程：每步变 1%，中间接电三步，最后停在 0
+  {
+    int last = 22, lowest = 21;
+    unsigned plugged = 0;
+    for (unsigned step = 0; step < 60; step++) {
+      bool connected;
+      battery_script(step, &s, &connected);
+      CHECK(s.percent == last + (connected ? 1 : last ? -1 : 0) || (connected && !plugged && s.percent == last - 1));
+      plugged += connected; last = s.percent;
+      if (last < lowest) lowest = last;
+    }
+    CHECK(plugged == 3 && last == 0 && lowest == 0);
+  }
+  // 充电芯片：平板在 TWRP 里充满以后读出的真实数值，三星的驱动同时报告 3000 mA、3150 mA 和 4380 mV
+  {
+    uint8_t chip[CHARGER_COUNT] = {0xdf, 0xe0, 0x38, 0x00, 0xff, 0x14, 0x38, 0x7f, 0x9f, 0x16, 0x6f, 0xec, 0x34, 0x02, 0xf7, 0x7b, 0x00, 0x68};
+    uint8_t port[PORT_COUNT] = {0x27, 0x05, 0x82, 0x00, 0xb1, 0x09, 0x3f, 0x57};
+    struct charger_state c;
+    charger_decode(chip, port, &c);
+    CHECK(c.connected && !c.enabled && c.watchdog && !c.expired && c.phase == 8 && c.input == 3000 && c.charge == 3150 && c.cutoff == 4380 && c.offered == 3000);
+    chip[5] = 0x05; chip[2] = 0x3b; chip[14] = 0x93;                           // 充电打开，看门狗到期，输入 500 mA
+    charger_decode(chip, port, &c);
+    CHECK(c.enabled && !c.watchdog && c.expired && c.input == 500);
+    // 接口声明的电流和数据线的类型，取大的
+    static const struct { uint8_t line, pins; int offered; } sources[] = {
+        {0x81, 0x91, 500}, {0x81, 0xa1, 1500}, {0x82, 0x91, 1500}, {0x83, 0x91, 1500}, {0x83, 0xb1, 3000}, {0x8b, 0x91, 2000}, {0x93, 0x91, 500}, {0xb3, 0x91, 3000}, {0x80, 0x00, 500}, {0x81, 0xb2, 500}};
+    for (unsigned i = 0; i < sizeof sources / sizeof *sources; i++) {
+      port[2] = sources[i].line; port[4] = sources[i].pins;
+      charger_decode(chip, port, &c); CHECK(c.offered == sources[i].offered);
+    }
+    chip[0] = 0; charger_decode(chip, port, &c); CHECK(!c.connected && !c.offered);
+  }
   // 中间很久没有读到：隔开的读数不算连续
   {
     struct battery_tracker t = {0};
