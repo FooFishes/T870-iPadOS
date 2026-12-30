@@ -14,11 +14,8 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
-#include "../Common/Registers.h"
-#include "../Gts7lGpu/GpuStreams.h"
+#include "../Common/SmmuBank.h"
 #include "../Gts7lPcie/PcieDevice.h"
-#include "ArmSmmu4KMmio.h"
-#include "ArmSmmu4KProgram.h"
 #include "WifiInterface.h"
 #include "WifiMemory.h"
 #include "WifiSystem.h"
@@ -29,9 +26,6 @@
 extern "C" void read_random(void *buffer, unsigned bytes);
 extern "C" void _disable_preemption(void);
 extern "C" void _enable_preemption(void);
-// Gts7lPlatform
-extern "C" void gts7l_smmu_lock(void);
-extern "C" void gts7l_smmu_unlock(void);
 // 上游的 ArmCpu
 extern "C" IOReturn armcpu_spi_attach(uint32_t interrupt, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
 extern "C" uint64_t armcpu_spi_count(uint32_t interrupt);
@@ -48,8 +42,8 @@ const File files[] = {
   {"board.bin", gts7l_wifi_board_start, gts7l_wifi_board_end}, {"regdb.bin", gts7l_wifi_regdb_start, gts7l_wifi_regdb_end},
 };
 
-constexpr uint64_t smmuBase = 0x15000000, windowBus = 0xa0000000;
-constexpr uint32_t smmuSize = 0x100000, windowBytes = 96u << 20, tableBytes = 0x40000, messagePage = 4096;
+constexpr uint64_t windowBus = 0xa0000000;
+constexpr uint32_t windowBytes = 96u << 20, tableBytes = 0x40000, messagePage = 4096;
 constexpr uint16_t stream = 0x1c01;                                    // 网卡；根端口（0x1c00）自己不访问内存
 constexpr unsigned firstBank = 8, addressSpaceId = 0x1c;
 constexpr uint32_t messageInterrupt = 32 + 141;                        // PCIe 控制器收到网卡的消息
@@ -58,7 +52,7 @@ IOBufferMemoryDescriptor *windowMemory, *tableMemory;
 struct wifi_window window;
 IOSimpleLock *windowLock;
 unsigned mode;
-uint32_t bankOffset;                                                   // 网卡用的映射表在 SMMU 里的位置
+SmmuBank bank;                                                         // 网卡用的映射表
 
 // ---- 网卡能访问的内存 ----
 
@@ -71,53 +65,28 @@ bool contiguous(IOBufferMemoryDescriptor **memory, uint32_t bytes, IOOptionBits 
   return *physical && length >= bytes;
 }
 
-// 登记一个编号，让它使用 bank 的映射表。整张表由平板的固件看管：有些空项写不进去，一项也不能同时匹配多个编号。写入后读回一致才算数
-bool place(Registers &smmu, const uint32_t *smr, const uint32_t *s2cr, unsigned entries, uint16_t id, unsigned bank) {
+// 登记网卡的编号，让它使用 bank。有些空项写不进去，一项也不能同时匹配多个编号
+bool registerStream() {
   int tried = 0;
-  for (int slot = static_cast<int>(entries) - 1; slot >= 0 && tried < 4; slot--) {
-    if (smr[slot] & (GPU_SMR_VALID | 0x7fff)) continue;
+  for (int entry = static_cast<int>(bank.entries) - 1; entry >= 0 && tried < 4; entry--) {
+    if (bank.smr[entry] & (GPU_SMR_VALID | 0x7fff)) continue;
     tried++;
-    smmu.write(0xc00 + 4 * slot, gpu_s2cr(bank));
-    smmu.write(0x800 + 4 * slot, gpu_smr(id, 0));
-    const uint32_t match = smmu.read(0x800 + 4 * slot), target = smmu.read(0xc00 + 4 * slot);
-    const bool placed = match == gpu_smr(id, 0) && (target & (GPU_S2CR_TYPE | 0xff)) == gpu_s2cr(bank);
-    LOG("SMMU entry %d: stream %x -> bank %u %s, now %08x -> %08x", slot, id, bank, placed ? "accepted" : "refused", match, target);
+    const bool placed = bank.attach(static_cast<unsigned>(entry), gpu_smr(stream, 0));
+    LOG("SMMU entry %d: stream %x -> bank %u %s", entry, stream, bank.number, placed ? "accepted" : "refused");
     if (placed) return true;
-    smmu.write(0x800 + 4 * slot, smr[slot]); smmu.write(0xc00 + 4 * slot, s2cr[slot]);
   }
   return false;
 }
 
 bool openStream(const ArmSmmu4KConfig *config, const ArmSmmu4KResult *tables) {
-  Registers smmu;
-  if (!smmu.adopt(mapPhysical(smmuBase, smmuSize, 0))) return false;
-  const uint32_t id0 = smmu.read(0x20), id1 = smmu.read(0x24), id2 = smmu.read(0x28), entries = min(id0 & 0xff, 128), banks = id1 & 0xff;
-  uint32_t smr[128], s2cr[128];
-  for (unsigned i = 0; i < entries; i++) { smr[i] = smmu.read(0x800 + 4 * i); s2cr[i] = smmu.read(0xc00 + 4 * i); }
-  const unsigned page = id1 >> 31 ? 0x10000 : 0x1000, contexts = page << ((id1 >> 28 & 7) + 1);
-  bool ok = true;
-  for (unsigned i = 0; i < entries; i++) if (gpu_smr_overlaps(smr[i], stream, 0)) ok = false;
-  unsigned bank = firstBank;
-  while (bank < banks && (gpu_bank_in_use(smr, s2cr, entries, bank, -1) || smmu.read(contexts + bank * page) & 1)) bank++;
-  LOG("SMMU id %08x %08x %08x, bank %u of %u, streams %s", id0, id1, id2, bank, banks, ok ? "free" : "taken");
-  ok = ok && bank < banks;
-  bankOffset = contexts + bank * page;
-  if (ok) {
-    static ArmSmmu4KMmio mapping;
-    static ArmSmmu4KIo io;
-    mapping = {reinterpret_cast<volatile unsigned char *>(const_cast<uint32_t *>(smmu.base)), smmuSize};
-    static ArmSmmu4KContextConfig context;
-    context.lower = config; context.lower_tables = tables; context.id0 = id0; context.id2 = id2; context.asid = addressSpaceId;
-    ArmSmmu4KProgramResult program = {};
-    ArmSmmu4KStatus status = ArmSmmu4KBindMmio(&mapping, &io);
-    if (status == ArmSmmu4KSuccess) status = ArmSmmu4KProgramDisabledContext(&io, bank, &context, 10000, &program);
-    LOG("SMMU bank %u: status %d phase %u, sctlr %08x tcr %08x/%08x ttbr %llx mair %08x fault %08x", bank, status, program.phase, program.readback.sctlr,
-        program.readback.tcr, program.readback.tcr2, program.readback.ttbr0, program.readback.mair0, program.fault_status);
-    ok = status == ArmSmmu4KSuccess;
-    ok = ok && place(smmu, smr, s2cr, entries, stream, bank);
-  }
-  smmu.release();
-  return ok;
+  if (!bank.readTable()) return false;
+  for (unsigned i = 0; i < bank.entries; i++)
+    if (gpu_smr_overlaps(bank.smr[i], stream, 0)) { LOG("SMMU stream %x taken", stream); return false; }
+  const bool ready = bank.program(config, tables, firstBank, addressSpaceId);
+  const ArmSmmu4KProgramResult &r = bank.result;
+  LOG("SMMU bank %u: status %d phase %u, sctlr %08x tcr %08x/%08x ttbr %llx mair %08x fault %08x", bank.number, bank.status, r.phase, r.readback.sctlr,
+      r.readback.tcr, r.readback.tcr2, r.readback.ttbr0, r.readback.mair0, r.fault_status);
+  return ready && registerStream();
 }
 
 // 网卡经过 SMMU 访问内存，所以这块内存只需要在内核里连续。开机一段时间后很难再找到 96 MiB 物理上连续的内存
@@ -168,12 +137,10 @@ bool openWindow() {
 }
 
 void logFaults() {
-  Registers smmu;
-  if (!smmu.adopt(mapPhysical(smmuBase, smmuSize))) return;
-  LOG("SMMU bank fault %08x, address %08x%08x, syndrome %08x %08x", smmu.read(bankOffset + 0x58), smmu.read(bankOffset + 0x64), smmu.read(bankOffset + 0x60),
-      smmu.read(bankOffset + 0x68), smmu.read(bankOffset + 0x6c));
+  const Registers &smmu = bank.smmu;
+  if (!bank.offset) return;
+  LOG("SMMU bank fault %08x, address %llx, syndrome %08x %08x", bank.fault(), bank.faultAddress(), bank.faultReason(), smmu.read(bank.offset + 0x6c));
   LOG("SMMU global fault %08x, address %08x%08x, syndrome %08x %08x", smmu.read(0x48), smmu.read(0x44), smmu.read(0x40), smmu.read(0x50), smmu.read(0x54));
-  smmu.release();
 }
 
 // ---- 平台功能 ----
