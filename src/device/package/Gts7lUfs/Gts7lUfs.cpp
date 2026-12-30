@@ -58,6 +58,11 @@ void sha256(const void *bytes, size_t length, uint8_t digest[ROOT_DIGEST]) {
 
 // ---- 控制器 ----
 
+// 数据盘和自带的镜像有没有交给系统。找卷的一方在另一个线程里，靠它区分“还没有”和“不会有了”
+enum DiskState : uint32_t { DISK_NONE, DISK_PENDING, DISK_FAILED, DISK_PUBLISHED };
+static uint32_t dataState = DISK_NONE, imageState = DISK_NONE;
+static void settle(uint32_t *state, enum DiskState value) { __atomic_store_n(state, value, __ATOMIC_RELEASE); }
+
 class Gts7lUfsController : public IOService {
   OSDeclareDefaultStructors(Gts7lUfsController)
   Registers host, smmu;
@@ -111,7 +116,7 @@ class Gts7lUfsController : public IOService {
   bool verifyRange(const struct ufs_capacity &capacity, uint64_t lba, uint32_t blocks);
   bool identify(uint8_t lun, struct ufs_capacity *capacity, struct ufs_identity *identity);
   bool publish(uint8_t lun, const struct ufs_capacity &capacity, const struct ufs_identity &identity, bool dataDisk);
-  void publishImage(const struct ufs_identity &identity);
+  enum DiskState publishImage(const struct ufs_identity &identity);
 
 public:
   bool start(IOService *provider) override;
@@ -799,6 +804,12 @@ bool Gts7lUfsController::start(IOService *provider) {
   PE_parse_boot_argn("gts7l-ufs", &mode, sizeof(mode));
   PE_parse_boot_argn("gts7l-ufs-lun", &wanted, sizeof(wanted));
   if (!mode || !IOService::start(provider)) return false;
+  // 不论从哪里返回，都要有一个结果
+  struct Outcome {
+    enum DiskState data = DISK_FAILED, image = DISK_FAILED;
+    Outcome() { settle(&dataState, DISK_PENDING); settle(&imageState, DISK_PENDING); }
+    ~Outcome() { settle(&dataState, data); settle(&imageState, image); }
+  } outcome;
   bool sm8250 = isCompatible(provider, "qcom,sm8250-ufshc");
   if (!sm8250 && !isCompatible(provider, "jedec,ufs-2.0")) return false;
   gate = IOLockAlloc();
@@ -846,8 +857,9 @@ bool Gts7lUfsController::start(IOService *provider) {
   if (wantedOnline) {
     published = publish(wanted, capacity, identity, false);
     if (published) { retain(); storage = this; }
-    if (published && port.normal.window.blocks) publish(wanted, capacity, identity, true);
-    if (published) publishImage(identity);
+    if (!port.normal.window.blocks) outcome.data = DISK_NONE;
+    else if (published && publish(wanted, capacity, identity, true)) outcome.data = DISK_PUBLISHED;
+    if (published) outcome.image = publishImage(identity);
   }
   LOG("done, %s", published ? "disk available" : isOnline() ? "no disk published" : "controller stopped");
   return true;
@@ -993,20 +1005,24 @@ extern "C" int native_verified_block_volume_device(const char *uuid, dev_t *devi
 }
 
 // ---- 数据卷 ----
-// 供补丁 data-volume.patch 使用：找到数据盘上的 APFS 卷。返回 0 表示找到，ENODEV 表示没有数据盘，ENXIO 表示等不到卷
+// 供补丁 data-volume.patch 使用：找到数据盘上的 APFS 卷。返回 0 表示找到，ENOENT 表示本来就没有这个磁盘，ENODEV 表示没有发布成功，
+// ETIMEDOUT 表示等不到驱动得出结果，ENXIO 表示磁盘有了、等不到唯一可用的卷
 
-// 在符合条件的磁盘上等 UUID 是 volume 的 APFS 卷出现，取得它的设备
-static int volumeDevice(bool (*wanted)(const Gts7lUfsDisk *), const char *volume, dev_t *device, char *path, size_t size) {
+// 在 state 对应的磁盘上等 UUID 是 volume 的 APFS 卷出现，取得它的设备。
+// 期限从第一次查找开始，几次查找共用，所以无论缺了什么，启动最多因此多等 10 秒
+static int volumeDevice(const uint32_t *state, bool (*wanted)(const Gts7lUfsDisk *), const char *volume, dev_t *device, char *path, size_t size) {
+  static uint64_t deadline;
+  if (!deadline) clock_interval_to_deadline(10, kSecondScale, &deadline);
   auto onDisk = [&](IOService *media) {
     for (IOService *p = media; p; p = p->getProvider())
       if (auto *disk = OSDynamicCast(Gts7lUfsDisk, p)) return wanted(disk);
     return false;
   };
-  IOService *whole = onlyMedia([&](IOService *m) { return onDisk(m) && OSDynamicCast(Gts7lUfsDisk, m->getProvider()->getProvider()); });
-  if (!whole) return ENODEV;
-  whole->release();
-  for (unsigned attempt = 0; attempt < 100; attempt++) {
-    IOService *media = onlyMedia([&](IOService *m) {
+  for (;; IOSleep(20)) {
+    const uint32_t now = __atomic_load_n(state, __ATOMIC_ACQUIRE);
+    if (now == DISK_NONE) return ENOENT;
+    if (now == DISK_FAILED) return ENODEV;
+    IOService *media = now == DISK_PENDING ? nullptr : onlyMedia([&](IOService *m) {
       auto *uuid = OSDynamicCast(OSString, m->getProperty("UUID"));
       return uuid && uuid->isEqualTo(volume) && onDisk(m);
     });
@@ -1015,47 +1031,38 @@ static int volumeDevice(bool (*wanted)(const Gts7lUfsDisk *), const char *volume
                   static_cast<size_t>(snprintf(path, size, "/dev/%s", name->getCStringNoCopy())) < size;
     OSSafeReleaseNULL(media);
     if (usable) return 0;
-    IOSleep(100);
+    if (mach_absolute_time() >= deadline) return now == DISK_PENDING ? ETIMEDOUT : ENXIO;
   }
-  return ENXIO;
 }
 
 extern "C" int gts7l_data_device(dev_t *device, char *path, size_t size) {
   // 卷的 UUID 由 src/system/make-data.py 固定
-  return volumeDevice([](const Gts7lUfsDisk *disk) { return disk->isDataDisk(); }, "7E870DA7-A000-4B1D-9C35-54375769F150", device, path, size);
+  return volumeDevice(&dataState, [](const Gts7lUfsDisk *disk) { return disk->isDataDisk(); }, "7E870DA7-A000-4B1D-9C35-54375769F150", device, path, size);
 }
 
 // ---- 自带的镜像 ----
 // iPadOS 把 Safari 等应用的组件放在另一个系统镜像 App Cryptex 里，约 10 MB。它和内核一起编译进来（没有时长度是 0），当作只读磁盘交给系统，
 // 由 data-volume.patch 挂到系统找它的位置。里面的程序仍然要在信任列表里才能运行
 
-extern "C" const uint8_t gts7l_app_image_start[], gts7l_app_image_end[];
+extern "C" const uint8_t gts7l_app_image_start[], gts7l_app_image_end[], gts7l_app_uuid_start[];
+static uint64_t imageSize() { return static_cast<uint64_t>(gts7l_app_image_end - gts7l_app_image_start); }
 
-void Gts7lUfsController::publishImage(const struct ufs_identity &identity) {
-  const uint64_t size = static_cast<uint64_t>(gts7l_app_image_end - gts7l_app_image_start);
-  if (!size) return LOG("no App Cryptex in this kernel");
+enum DiskState Gts7lUfsController::publishImage(const struct ufs_identity &identity) {
+  const uint64_t size = imageSize();
+  if (!size) { LOG("no App Cryptex in this kernel"); return DISK_NONE; }
   auto *disk = OSTypeAlloc(Gts7lUfsDisk);
-  if (!disk || !disk->configureImage(this, identity, gts7l_app_image_start, size) || !disk->attach(this)) {
-    OSSafeReleaseNULL(disk);
-    return LOG("the App Cryptex is NOT published");
-  }
-  if (disk->start(this)) {
-    disk->registerService();
-    LOG("App Cryptex published from memory, %llu bytes", size);
-  } else {
-    disk->detach(this);
-    LOG("the App Cryptex is NOT published");
-  }
-  disk->release();
+  const bool attached = disk && disk->configureImage(this, identity, gts7l_app_image_start, size) && disk->attach(this);
+  const bool started = attached && disk->start(this);
+  if (started) disk->registerService();
+  else if (attached) disk->detach(this);
+  OSSafeReleaseNULL(disk);
+  LOG("App Cryptex, %llu bytes: %s", size, started ? "published from memory" : "NOT published");
+  return started ? DISK_PUBLISHED : DISK_FAILED;
 }
 
-// 返回值与 gts7l_data_device 相同。卷的 UUID 从镜像里读：APFS 的卷超级块以 “APSB” 开头
+// 返回值与 gts7l_data_device 相同。卷的编号在编译时从镜像里取出
 extern "C" int gts7l_app_image_device(dev_t *device, char *path, size_t size) {
-  for (const uint8_t *block = gts7l_app_image_start; block + ROOT_BLOCK <= gts7l_app_image_end; block += ROOT_BLOCK) {
-    if (memcmp(block + 32, "APSB", 4)) continue;
-    char uuid[37];
-    root_uuid_text(block + 240, uuid);
-    return volumeDevice([](const Gts7lUfsDisk *disk) { return disk->isImage(); }, uuid, device, path, size);
-  }
-  return ENODEV;
+  char uuid[37] = "";
+  if (imageSize()) root_uuid_text(gts7l_app_uuid_start, uuid);
+  return volumeDevice(&imageState, [](const Gts7lUfsDisk *disk) { return disk->isImage(); }, uuid, device, path, size);
 }

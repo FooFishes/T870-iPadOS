@@ -4,6 +4,7 @@
   manifest.py sources <设备层目录>                     编译内核用到的源码的摘要，不含测试和说明
   manifest.py record <kernel.macho> <源码的摘要>       在内核旁边的 build.txt 里记下它由什么编译
   manifest.py contents <kernel.macho>                  内核里带有的固件和插件：名字、长度、SHA-256
+  manifest.py extract <kernel.macho> <名字> <输出>     取出其中一份，内核里没有时写出空文件
   manifest.py check <kernel.macho> <设备层目录> <参数>  按启动参数打开的功能核对内核，缺少时列出并返回非 0
   manifest.py packed <payload.json> <kernel.macho>     载荷里的内核就是这一个
   manifest.py seal                                     给标准输入的清单加上最后一行“构建”
@@ -192,6 +193,8 @@ def main(action, *arguments):
     elif action == 'contents':
         for name, data in contents(Path(arguments[0]).read_bytes()).items():
             print(name, len(data), digest(data) if data else '没有')
+    elif action == 'extract':
+        Path(arguments[2]).write_bytes(contents(Path(arguments[0]).read_bytes()).get(arguments[1], b''))
     elif action == 'check':
         if problems := check(*arguments):
             print('\n'.join(problems))
@@ -208,7 +211,7 @@ def main(action, *arguments):
 
 
 if __name__ == '__main__':
-    counts = {'sources': 1, 'record': 2, 'contents': 1, 'check': 3, 'packed': 2, 'seal': 0, 'same': 2}
+    counts = {'sources': 1, 'record': 2, 'contents': 1, 'extract': 3, 'check': 3, 'packed': 2, 'seal': 0, 'same': 2}
     if len(sys.argv) < 2 or counts.get(sys.argv[1]) != len(sys.argv) - 2:
         sys.exit(__doc__)
     sys.stdout.reconfigure(encoding='utf-8')

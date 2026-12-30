@@ -1,40 +1,61 @@
 #!/usr/bin/env python3
 """从 Apple 的 IPSW 取出 App Cryptex：iPadOS 把 Safari 等应用的后台组件放在这个单独的系统镜像里，约 10 MB。
 
-  app-cryptex.py IPSW 输出目录     写出 app-cryptex.dmg（APFS 镜像）和 app-cryptex.trustcache（信任列表）
+  app-cryptex.py IPSW 空目录     写出 image（APFS 镜像）、trust（它的信任列表）和 uuid（卷的编号，16 字节）
 
-已经取出、大小和 CRC 都相同时不重写。内核编译时会把镜像放进内核（build-gts7l-ufs.py），打包时把信任列表加进启动镜像（src/uefi/build.sh）。"""
+由 build.sh 在每次编译内核时调用，每次用一个新目录。三样一起编译进内核（build-gts7l-ufs.py），打包时再从内核里取信任列表
+（src/uefi/build.sh），所以镜像和信任列表总是出自同一个 IPSW。"""
 from pathlib import Path
 import plistlib
 import sys
 import zipfile
-import zlib
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'system'))
+import apfs  # noqa: E402
+
+PARTS = ('Cryptex1,AppOS', 'Cryptex1,AppTrustCache')
+PROGRAM = '/usr/libexec/webbookmarksd'      # 取它来确认镜像里真的是需要的东西
 
 
 def members(ipsw):
     """清单里这个镜像和它的信任列表在 IPSW 中的路径。各机型的条目相同，不同时不猜。"""
-    manifest = plistlib.loads(ipsw.read('BuildManifest.plist'))
-    found = {(entry['Cryptex1,AppOS']['Info']['Path'], entry['Cryptex1,AppTrustCache']['Info']['Path'])
-             for entry in (identity['Manifest'] for identity in manifest['BuildIdentities']) if 'Cryptex1,AppOS' in entry}
-    if len(found) != 1:
-        raise SystemExit(f'IPSW 里的 App Cryptex 有 {len(found)} 种，应当只有 1 种')
+    found = set()
+    for identity in plistlib.loads(ipsw.read('BuildManifest.plist'))['BuildIdentities']:
+        have = [part for part in PARTS if part in identity['Manifest']]
+        if have:
+            found.add(tuple(identity['Manifest'][part]['Info']['Path'] if part in have else None for part in PARTS))
+    if len(found) != 1 or None in next(iter(found)):
+        sys.exit(f'IPSW 的清单里，App Cryptex 和信任列表应当正好是一组：{sorted(map(str, found))}')
     return found.pop()
 
 
-def main():
-    if len(sys.argv) != 3:
-        raise SystemExit(__doc__)
-    out = Path(sys.argv[2])
-    with zipfile.ZipFile(sys.argv[1]) as ipsw:
-        for name, path in zip(members(ipsw), (out / 'app-cryptex.dmg', out / 'app-cryptex.trustcache')):
-            info = ipsw.getinfo(name)
-            if path.is_file() and path.stat().st_size == info.file_size and zlib.crc32(path.read_bytes()) == info.CRC:
-                continue
-            part = path.with_suffix('.part')
-            part.write_bytes(ipsw.read(name))
-            part.replace(path)
-            print(f'{path.name}：{info.file_size} 字节')
+def has(volume, path):
+    inode = 2                               # 根目录
+    for name in path.strip('/').split('/'):
+        inode = dict(volume.children(inode)).get(name)
+        if inode is None:
+            return False
+    return True
+
+
+def extract(source, folder):
+    folder = Path(folder)
+    if any(folder.iterdir()):
+        sys.exit(f'{folder} 不是空目录')
+    with zipfile.ZipFile(source) as ipsw:
+        names = members(ipsw)
+        image, trust = map(ipsw.read, names)       # 长度或 CRC 不对时这里就会出错
+    (folder / 'image').write_bytes(image)
+    volume = apfs.Volume(folder / 'image')
+    if len(image) % apfs.BLOCK or volume.name != 'AppCryptex' or not has(volume, PROGRAM):
+        sys.exit(f'{names[0]} 里不是 App Cryptex')
+    (folder / 'uuid').write_bytes(volume.super[240:256])
+    (folder / 'trust').write_bytes(trust)
+    print(f'App Cryptex：{names[0]} {len(image)} 字节，信任列表 {len(trust)} 字节')
 
 
 if __name__ == '__main__':
-    main()
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    extract(*sys.argv[1:])

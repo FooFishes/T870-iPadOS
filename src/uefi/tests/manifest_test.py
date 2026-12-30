@@ -54,6 +54,12 @@ class Manifest(unittest.TestCase):
         self.assertEqual(lines['wifi.amss'], f'81 {sha256(b"wifi.amss" * 9).hexdigest()}')
         self.assertEqual(lines['dsp.slpi'], '0 没有')
 
+    def test_extract(self):
+        for name, data in (('gpu.sqe', b'gpu.sqe' * 9), ('dsp.slpi', b''), ('app.trust', b'')):
+            self.make(dsp__slpi=b'')
+            self.assertEqual(self.tool('extract', self.kernel, name, self.d / 'part').returncode, 0)
+            self.assertEqual((self.d / 'part').read_bytes(), data, name)
+
     def test_daily_needs_everything(self):
         self.assertEqual(self.problems(DAILY), '')
         for name in fake_kernel.PARTS:

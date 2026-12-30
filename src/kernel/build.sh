@@ -44,9 +44,16 @@ build() {
   for p in "$IPADOS"/src/kernel/patches/*.patch; do
     git apply --reverse --check "$p" 2>/dev/null || git apply "$p"
   done
-  # 没有 IPSW 时照常编译，只是缺 Safari 的后台组件
+  # Safari 等应用的后台组件，每次都从 IPSW 重新取，放在这次编译自己的目录里。没有 IPSW 时照常编译，内核里记着没有
   local ipsw=$IPADOS/third-party/ipsw/iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw
-  [ ! -f "$ipsw" ] || python3 -B "$IPADOS/src/kernel/app-cryptex.py" "$ipsw" "$CORE/out/ipsw/21H461"
+  unset GTS7L_APP_CRYPTEX
+  if [ -f "$ipsw" ]; then
+    CRYPTEX=$(mktemp -d); trap 'rm -rf "$CRYPTEX"' EXIT
+    python3 -B "$IPADOS/src/kernel/app-cryptex.py" "$ipsw" "$CRYPTEX"
+    export GTS7L_APP_CRYPTEX=$CRYPTEX
+  else
+    echo "没有 $ipsw，App Cryptex 不启用"
+  fi
   ./unixnu defconfig gts7lwifi_defconfig
   # UniXNU 用未登录的 GitHub API 取这几个列表，容易超出次数限制；事先用 gh 取好
   mkdir -p "$OUT/tree/.cache/sources"

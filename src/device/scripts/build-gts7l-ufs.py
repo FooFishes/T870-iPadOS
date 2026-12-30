@@ -217,21 +217,17 @@ def kernelcache_and_slide():
     return paths[0], only(set(slides(text)), '预链接偏移')
 
 
-def app_image():
-    """App Cryptex 的镜像和它的信任列表，由 src/kernel/build.sh 从 Apple 的 IPSW 取出。没有时返回 None，系统照常启动，只是缺 Safari 的后台组件。"""
-    paths = [p / '21H461' / 'app-cryptex.dmg' for p in (ROOT / 'out/ipsw', ROOT / '../../../../ipsw')]
-    path = next((p.resolve() for p in paths if p.is_file()), None)
-    if path is None:
-        return None
-    if path.stat().st_size % 4096 or path.read_bytes()[32:36] != b'NXSB':
-        raise SystemExit(f'{path} 不是 APFS 镜像')
-    return path
-
-
 def embed_image():
-    path, source, target = app_image(), OUT / 'app-image.S', OUT / 'app-image.o'
-    source.write_text('\n'.join(['.section __DATA,__const', '.p2align 14', '.globl _gts7l_app_image_start', '_gts7l_app_image_start:',
-                                 *([f'.incbin "{path}"'] if path else []), '.globl _gts7l_app_image_end', '_gts7l_app_image_end:', '.quad 0', '']))
+    """App Cryptex 的镜像、信任列表和卷的编号，由 src/kernel/build.sh 从 Apple 的 IPSW 取出，所在的目录在 GTS7L_APP_CRYPTEX 里。
+
+    没有时三样的长度都是 0，系统照常启动，只是缺 Safari 的后台组件。只有一部分时编译不过。
+    """
+    folder, source, target = os.environ.get('GTS7L_APP_CRYPTEX'), OUT / 'app-image.S', OUT / 'app-image.o'
+    lines = ['.section __DATA,__const']
+    for name, align in (('image', 14), ('trust', 4), ('uuid', 4)):
+        lines += [f'.p2align {align}', f'.globl _gts7l_app_{name}_start', f'_gts7l_app_{name}_start:', *([f'.incbin "{folder}/{name}"'] if folder else []),
+                  f'.globl _gts7l_app_{name}_end', f'_gts7l_app_{name}_end:', '.quad 0']
+    source.write_text('\n'.join(lines) + '\n')
     subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-Wno-incompatible-sysroot', '-c', source, '-o', target], check=True)
     return target
 

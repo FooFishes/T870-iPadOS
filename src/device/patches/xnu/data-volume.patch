@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8048,6 +8048,163 @@
+@@ -8048,6 +8048,178 @@
  }
  #endif
  
@@ -133,7 +133,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +gts7l_mount_cryptex(proc_t p, user_addr_t scratch)
 +{
 +	extern int gts7l_app_image_device(dev_t *, char *, size_t);
-+	static const char *const folders[] = { "/private/var/ngpu/preboot", "/private/var/ngpu/preboot/Cryptexes", "/private/var/ngpu/preboot/Cryptexes/App" };
++	static const char *const folders[] = { "/private/var/ngpu", "/private/var/ngpu/preboot", "/private/var/ngpu/preboot/Cryptexes",
++		"/private/var/ngpu/preboot/Cryptexes/App" }, *const points[] = { "/private/preboot/Cryptexes/App", "/private/preboot" };
 +	char path[64] = "";
 +	dev_t device = NODEV;
 +	int32_t result = 0;
@@ -153,19 +154,33 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		return;
 +	}
 +	gts7l_show(p, scratch, true, "cryptexes", "/private/var/ngpu/preboot", "/private/preboot");
-+	gts7l_mount_volume(p, scratch, device, path, "/private/preboot/Cryptexes/App", MNT_RDONLY | MNT_NODEV);
-+	vnode_t probe = NULLVP;
-+	error = vnode_lookup("/System/Cryptexes/App/usr/libexec/webbookmarksd", 0, &probe, vfs_context_current());
-+	if (!error) {
-+		vnode_put(probe);
++	vnode_t found = NULLVP;
++	if ((error = vnode_lookup(points[0], 0, &found, vfs_context_current())) == 0) {
++		vnode_put(found);
++		error = gts7l_mount_volume(p, scratch, device, path, points[0], MNT_RDONLY | MNT_NODEV);
 +	}
-+	printf("gts7l: App Cryptex: %s (%d)\n", error ? "NOT found where the system looks for it" : "in place", error);
++	/* The link has to lead into this very volume, not to a file of the same name elsewhere. */
++	if (!error && (error = vnode_lookup("/System/Cryptexes/App/usr/libexec/webbookmarksd", 0, &found, vfs_context_current())) == 0) {
++		vnode_t node = vfs_devvp(vnode_mount(found));
++		error = node && vnode_specrdev(node) == device ? 0 : EXDEV;
++		if (node) {
++			vnode_put(node);
++		}
++		vnode_put(found);
++	}
++	printf("gts7l: App Cryptex: %s (%d)\n", error ? "NOT in place, taken back" : "in place", error);
++	for (unsigned i = 0; error && i < sizeof(points) / sizeof(points[0]); i++) {
++		struct unmount_args request = { .path = scratch + 0x20, .flags = 0 };
++		if (copyout(points[i], request.path, strlen(points[i]) + 1) == 0) {
++			printf("gts7l: unmount %s (%d)\n", points[i], unmount(p, &request, &result));      /* EINVAL: was not mounted */
++		}
++	}
 +}
 +
  static int
  load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
  {
-@@ -8191,5 +8348,24 @@
+@@ -8191,5 +8363,24 @@
  	boot_progress_stage("SystemOS mount returned");
  	if (cache_error) panic("offline owner SystemOS mount failed: %d", cache_error);
  #endif

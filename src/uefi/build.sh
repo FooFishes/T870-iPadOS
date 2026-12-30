@@ -105,8 +105,9 @@ pack() {
     option=--owner-trust-cache; own+=("$OUT_DIR/apps.trustcache")
   fi
   if [ -s "$CAMERA_TRUST" ]; then option=--owner-trust-cache own+=("$CAMERA_TRUST"); fi
-  # Apple 自己的 App Cryptex 镜像编译在内核里，见 src/kernel/app-cryptex.py
-  if [ -s "$ipsw/app-cryptex.trustcache" ]; then option=--owner-trust-cache own+=("$ipsw/app-cryptex.trustcache"); fi
+  # App Cryptex 的镜像编译在内核里，它的信任列表也从同一个内核里取，见 src/kernel/app-cryptex.py
+  manifest_tool extract "$BUILD/kernel/kernel.macho" app.trust "$OUT_DIR/app-cryptex.trustcache"
+  if [ -s "$OUT_DIR/app-cryptex.trustcache" ]; then option=--owner-trust-cache own+=("$OUT_DIR/app-cryptex.trustcache"); fi
   python3 scripts/bundle-ipsw-trust.py "$trust" "$ipsw/044-76040-038.dmg.trustcache" "$ipsw/044-76034-038.dmg.trustcache" "${own[@]}" > /dev/null
   ./unixnu build payload "$option" "$trust" --unique-chip-id "$(cat "$SEED")" --uefi "$UEFI" --edk2 "$UEFI/Mu_Basecore" > "$OUT_DIR/payload.txt" 2>&1 || {
     tail -5 "$OUT_DIR/payload.txt"
