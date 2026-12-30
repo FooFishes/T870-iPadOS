@@ -8,8 +8,10 @@
 //
 // 启动参数
 //   gts7l-audio=1        发布麦克风，内容是 439 Hz 的测试音，不接触硬件（QEMU 测试用）
-//   gts7l-audio-out=1    另外发布一个没有声音的扬声器
-//   gts7l-mic=N          真正的麦克风，N 是走到第几步，见 Microphone.h；8 时发布给系统
+//   gts7l-audio-out=1    另外发布一个没有声音的扬声器。没有输出端时 iPadOS 不能正常录音，播放也没有时钟可以跟；
+//                        麦克风起不来时仍然发布它
+//   gts7l-mic=N          真正的麦克风，N 是走到第几步，见 Microphone.h；8 时发布给系统。1 到 7 是自检，用的也是真正的麦克风，
+//                        与测试音无关，做完以后不发布麦克风
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -258,13 +260,16 @@ void run(void *, wait_result_t) {
   PE_parse_boot_argn("gts7l-audio-out", &output, sizeof(output));
   PE_parse_boot_argn("gts7l-mic", &level, sizeof(level));
   const bool live = mic_prepare(level, deliver, nullptr);
-  if (!live && !tone) return;
+  if (!live && !tone && !output) return;
   OSReturn status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOAudio2Family");
   if (status != kOSReturnSuccess) { LOG("IOAudio2Family unavailable (%x)", status); return; }
   IOService *platform = IOService::getPlatform();
-  input = Gts7lAudioDevice::publish(platform, microphone, live);
-  if (input && !live) audio_fill_tone(input->samples(), 8000);
-  LOG("microphone %s%s", input ? "published" : "FAILED", live ? "" : ", test tone");
+  if (live || tone) {
+    input = Gts7lAudioDevice::publish(platform, microphone, live);
+    if (input && !live) audio_fill_tone(input->samples(), 8000);
+    LOG("microphone %s%s", input ? "published" : "FAILED", live ? "" : ", test tone");
+  } else LOG("no microphone, gts7l-mic=%u", level);
+  // 输出端不依赖麦克风
   if (output) LOG("silent speaker %s", Gts7lAudioDevice::publish(platform, speaker, false) ? "published" : "FAILED");
 }
 }  // namespace
