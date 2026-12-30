@@ -1,0 +1,36 @@
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -2896,6 +2896,33 @@
+ 		VATTR_RETURN(vap, va_fsid, vp->v_mount->mnt_vfsstat.f_fsid.val[0]);
+ 	}
+ 
++	/*
++	 * The SystemOS volume lies as a union on the root of the system volume, so "/" reports the number of
++	 * SystemOS while /Applications belongs to the volume below. LaunchServices identifies a volume by its
++	 * mount point and compares both numbers; when they differ it does not find the app of an extension.
++	 * "/" is also the root of the system volume: report that one.
++	 */
++	if ((vp->v_flag & VROOT) && (vp->v_mount->mnt_flag & MNT_UNION)) {
++		vnode_t covered = vp->v_mount->mnt_vnodecovered;
++
++		if (covered != NULLVP && (covered->v_flag & VROOT) && covered->v_mount != NULL) {
++			if (VATTR_IS_SUPPORTED(vap, va_fsid)) {
++				vap->va_fsid = covered->v_mount->mnt_vfsstat.f_fsid.val[0];
++			}
++			if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
++				vap->va_fsid64 = covered->v_mount->mnt_vfsstat.f_fsid;
++			}
++		}
++	}
++
++	/*
++	 * A bindfs mount passes on the name of the folder it shows. realpath() puts the name of each folder into the
++	 * path, and got /staged_system_apps for /Applications. Without a name here, callers use the mount point's.
++	 */
++	if ((vp->v_flag & VROOT) && vp->v_tag == VT_BINDFS) {
++		VATTR_CLEAR_SUPPORTED(vap, va_name);
++	}
++
+ out:
+ 	vap->va_vaflags &= ~VA_USEFSID;
+ 

@@ -9,3 +9,4 @@ lookup-nofollow-any.patch
 normal-uncached-surfaces.patch
 gpu-programs.patch
 memory-limits.patch
+mount-root-identity.patch
