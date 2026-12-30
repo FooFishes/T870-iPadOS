@@ -31,7 +31,8 @@ struct stream {
 };
 
 static const uint32_t formats[] = {'420f', '420v', 'BGRA'};
-#define ATTACHMENT CFSTR("T870CameraMetadata")
+// 我们没有声明 DeferAdditionOfAttachments，所以 CMCapture 不调用 stream_attach，而是从画面上按这个名字取拍摄信息
+#define ATTACHMENT CFSTR("MetadataDictionary")
 
 static struct stream *storage(CMBaseObjectRef object) { return CMBaseObjectGetDerivedStorage(object); }
 
@@ -89,6 +90,12 @@ static void add_collection(struct values *v, CFStringRef key, bool writable, CFT
   if (value) CFRelease(value);
 }
 
+// 声明的画面里一个像素对应传感器上多宽，单位微米。系统用它和焦距计算视角
+static double pixel_size(const struct camera_stream *c) {
+  const double used = c->width * NATIVE_HEIGHT > c->height * NATIVE_WIDTH ? (double)c->height * NATIVE_WIDTH / NATIVE_HEIGHT : c->width;
+  return c->pixel_nm / 1000.0 * used / NATIVE_WIDTH;
+}
+
 static void declare(struct stream *s, const struct camera_stream *camera) {
   struct values *v = &s->values;
   values_add(v, CFSTR("PortType"), CFSTR("String"), CFSTR("ReadOnly"), port_type(camera->position, s->index));
@@ -99,7 +106,7 @@ static void declare(struct stream *s, const struct camera_stream *camera) {
   add_number(v, CFSTR("FormatIndex"), true, number(0));
   add_number(v, CFSTR("MinimumFrameRate"), true, real(NATIVE_RATE));
   add_number(v, CFSTR("MaximumFrameRate"), true, real(NATIVE_RATE));
-  add_number(v, CFSTR("PixelSize"), false, real(camera->pixel_nm / 1000.0));
+  add_number(v, CFSTR("PixelSize"), false, real(pixel_size(camera)));
   add_number(v, CFSTR("FocalLength"), false, real(camera->focal_um / 1000.0));
   add_number(v, CFSTR("LensFNumber"), false, real(camera->f_number_x100 / 100.0));
   CFMutableDictionaryRef size = dictionary();
@@ -244,30 +251,36 @@ static OSStatus stream_copy(CMBaseObjectRef object, CFStringRef key, CFAllocator
 
 // ---- 画面 ----
 
-static CFDictionaryRef describe_frame(const struct camera_stream *c, const struct camera_frame *f, const struct develop_gains *g, uint32_t index) {
+// 系统按这些数字更新界面上的曝光、写照片信息、计算视角。c 是传感器的尺寸，不是转换之后的
+static CFDictionaryRef describe_frame(const struct camera_stream *c, const struct camera_frame *f, const struct develop_gains *g, uint32_t luma, uint32_t index) {
   CFMutableDictionaryRef d = dictionary();
   CFDictionarySetValue(d, CFSTR("PortType"), port_type(c->position, index));
-  const double gain = f->gain / 32.0;
-  put(d, CFSTR("ExposureTime"), real((double)f->exposure * c->line_ns / 1e9));
+  const double gain = f->gain / 32.0, seconds = (double)f->exposure * c->line_ns / 1e9, f_number = c->f_number_x100 / 100.0;
+  if (!luma) luma = 1;
+  put(d, CFSTR("ExposureTime"), real(seconds));
   put(d, CFSTR("AGC"), number((int32_t)(gain * 256)));
   put(d, CFSTR("sensorDGain"), number(256));
   put(d, CFSTR("ispDGain"), number(256));
   put(d, CFSTR("ISOSpeedRating"), number((int32_t)(gain * 50)));
-  put(d, CFSTR("Fnumber"), real(c->f_number_x100 / 100.0));
+  put(d, CFSTR("Fnumber"), real(f_number));
   put(d, CFSTR("FocalLength"), real(c->focal_um / 1000.0));
+  put(d, CFSTR("PracticalFocalLength"), real(c->focal_um / 1000.0));
+  put(d, CFSTR("FocalLenIn35mmFilm"), number((int32_t)(c->focal_um * 36.0 / (pixel_size(c) * NATIVE_WIDTH) + 0.5)));
+  // 入射照度的常用公式 E = 250 N² / (t S)，再按这一帧偏亮还是偏暗修正。只是估计，没有校准过
+  if (seconds > 0 && gain > 0) put(d, CFSTR("LuxLevel"), number((int32_t)(250 * f_number * f_number / (seconds * gain * 50) * luma / EXPOSURE_TARGET + 0.5)));
+  put(d, CFSTR("AEAverage"), number((int32_t)luma));
+  put(d, CFSTR("AETarget"), number(EXPOSURE_TARGET));
   put(d, CFSTR("CurrentFrameRate"), real(NATIVE_RATE));
   put(d, CFSTR("SNR"), real(30));
   put(d, CFSTR("NormalizedSNR"), real(30));
   put(d, CFSTR("AWBRGain"), number((int32_t)g->red * 16));
   put(d, CFSTR("AWBGGain"), number((int32_t)g->green * 16));
   put(d, CFSTR("AWBBGain"), number((int32_t)g->blue * 16));
-  CFDictionarySetValue(d, CFSTR("AEStable"), kCFBooleanTrue);
-  CFDictionarySetValue(d, CFSTR("AWBStable"), kCFBooleanTrue);
-  CFDictionarySetValue(d, CFSTR("AFStable"), kCFBooleanTrue);
+  put(d, CFSTR("AEStable"), number(1));          // 系统用 CFNumberGetValue 读，所以不是布尔值
+  put(d, CFSTR("AWBStable"), number(1));
+  put(d, CFSTR("AFStable"), number(1));
   put(d, CFSTR("RawSensorWidth"), number(NATIVE_WIDTH));
   put(d, CFSTR("RawSensorHeight"), number(NATIVE_HEIGHT));
-  put(d, CFSTR("SensorCropRect"), rectangle(0, 0, NATIVE_WIDTH, NATIVE_HEIGHT));
-  put(d, CFSTR("TotalSensorCropRect"), rectangle(0, 0, NATIVE_WIDTH, NATIVE_HEIGHT));
   return d;
 }
 
@@ -319,7 +332,10 @@ static bool deliver(struct stream *s, int i, const struct camera_stream *c, cons
     CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, 1);
     CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, 1);
     CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, 1);
-    CVBufferSetAttachment(buffer, ATTACHMENT, metadata, 0);
+    CFMutableDictionaryRef own = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, metadata);
+    put(own, CFSTR("TotalSensorCropRect"), rectangle(crop.x, crop.y, crop.width, crop.height));    // 每一路取的范围可以不同
+    CVBufferSetAttachment(buffer, ATTACHMENT, own, 1);
+    CFRelease(own);
     if (!o->sent++) link_log("output %d: first frame, %zux%zu %08x", i, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), CVPixelBufferGetPixelFormatType(buffer));
     handler(buffer, when);
   } else if (!o->failed++) link_log("output %d: no buffer (%d)", i, error);
@@ -349,7 +365,8 @@ static struct brightness measure(const uint8_t *luma, uint32_t width, uint32_t h
 
 static void *run(void *context) {
   struct stream *s = context;
-  struct camera_stream c = link_info()->stream[s->index];
+  const struct camera_stream sensor = link_info()->stream[s->index];
+  struct camera_stream c = sensor;
   pthread_setname_np("T870 camera");
   pthread_set_qos_class_self_np(0x21, 0);      // 与界面同级，否则预览会掉帧
   uint16_t *scratch = malloc(develop_scratch(c.width));
@@ -375,7 +392,7 @@ static void *run(void *context) {
       if (f.row_bytes && f.row_bytes <= link_info()->stream[s->index].row_bytes) d->row_bytes = f.row_bytes;
       develop_nv12(d, raw, e.balance, luma, c.width, chroma, c.width, &stats);
       spent += mach_absolute_time() - began;
-      CFDictionaryRef metadata = describe_frame(&c, &f, &e.balance, s->index);
+      CFDictionaryRef metadata = describe_frame(&sensor, &f, &e.balance, stats.luma, s->index);
       if (exposure_update(&e, &stats)) link_exposure(e.lines, e.gain);
       const CMTime when = CMClockMakeHostTimeFromSystemUnits(f.host_time);
       for (int i = 0; i < STILL; i++) deliver(s, i, &c, &picture, when, metadata);

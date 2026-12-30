@@ -1,6 +1,6 @@
 #include "Exposure.h"
 
-enum { TARGET = 170, TOLERANCE = 20, LATENCY = 3 };   // 线性 10 位的平均亮度，经过显示曲线约为 112；允许的偏差；生效延迟
+enum { TARGET = EXPOSURE_TARGET, TOLERANCE = 20, LATENCY = 3 };   // 目标；允许的偏差；生效延迟
 
 static uint32_t limit(uint64_t v, uint32_t low, uint32_t high) { return v < low ? low : v > high ? high : (uint32_t)v; }
 
