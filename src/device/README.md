@@ -33,12 +33,12 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `gts7l-watchdog=N` | 打开硬件看门狗：整机卡死 N 秒（15 到 30）后复位 |
 | `gts7l-watchdog-stop=N` | 测试用：N 秒后不再给看门狗清零，它应当随后复位 |
 | `gts7l-late=N` | 手写笔、保护壳和麦克风的驱动推迟 N 秒启动。同一轮测试多项功能时用，万一其中一个让整机停住，前面的结果已经留下 |
-| `gts7l-last=1` | 重启前（包括内核崩溃）把最后的日志写进 `ipados-hashes` 分区末尾的 64 块，用 `src/remote/record.py` 在 TWRP 里取回。这些块不属于任何文件系统。下次开机时它会先存成数据分区里的普通文件 `gts7l-last.txt`。平板重启会断电，内存里的日志留不下来 |
-| `gts7l-shutdown=N` | 关机的期限：系统宣布关机后 N 秒还没有结束而且没有进展，就由内核收尾：停止接受读写，做完已经接受的，写回闪存的缓存，然后断电（选的是重启就重启）。仍有进展时最多多等 30 秒。0 只记录时间（默认） |
+| `gts7l-last=1` | 重启前（包括内核崩溃）把最后的日志写进 `ipados-hashes` 分区末尾的 64 块，用 `src/remote/record.py` 在 TWRP 里取回。这些块不属于任何文件系统。下次开机时它会先存成数据分区里的普通文件 `gts7l-last.txt`，存好之后才清掉。还没存成时又重启，两条各占一半，新的不会盖掉旧的。平板重启会断电，内存里的日志留不下来 |
+| `gts7l-shutdown=N` | 关机的期限：系统宣布关机后 N 秒还没有结束而且没有进展，就由内核收尾：停止接受读写，做完已经接受的，写回闪存的缓存，然后断电（选的是重启就重启）。仍有进展时最多多等 30 秒。数据卷没有卸载或闪存没有正常收尾时，下次开机进 TWRP。0 只记录时间（默认） |
 | `gts7l-shutdown-keep=1` | 关机时不卸载只读的系统卷，避免拆开根目录时 panic |
 | `gts7l-shutdown-hold=1` | 测试用：一直打开数据卷里的一个文件，让关机停在卸载，检查期限 |
 | `gts7l-poweroff=N` | 1：开机和关机时记录电源芯片在放开 PS_HOLD 时的动作（4 断电，7 冷重启），只读。2：关机前把它改成断电，重启时不改 |
-| `gts7l-restart-menu=1` | 在 iPadOS 里关机或重启之后，下次开机到系统选择菜单，不进 TWRP。死机和自动重启不受影响。写成 UNIX 秒数时只在那之前有效 |
+| `gts7l-restart-menu=1` | 在 iPadOS 里关机或重启之后，下次开机到系统选择菜单，不进 TWRP。只有数据卷已经卸载、闪存正常收尾时才这样；关机不完整、死机和自动重启仍然进 TWRP。写成 UNIX 秒数时只在那之前有效 |
 | `gts7l-power=1` | 启用时钟、电量、温度和侧面按键；2 不碰硬件，发布一个测试用的电池 |
 | `gts7l-pcie=N` | PCIe 启动到第几步：1 只读状态，2 供电，3 控制器和 PHY，4 建立链路并读出网卡编号，5 读网卡的寄存器；0 关闭（默认） |
 | `gts7l-wifi=N` | 1 启动网卡并提供 `en0`；2 另外每 30 秒扫描一次，日志里只有网络数量和最强信号，没有名称；3 只启动网卡，不提供 `en0`；0 关闭（默认） |
@@ -52,7 +52,7 @@ SM‑T870 的 UniXNU 设备仓库，自己编写。底层依赖是上游 UniXNU 
 | `gts7l-audio=1` | 测试用：向 iPadOS 登记一个麦克风，内容是 439 Hz 的测试音，不碰硬件，模拟器里也能用 |
 | `gts7l-audio-out=1` | 另外登记一个没有声音的扬声器，不管有没有麦克风。没有输出端时 iPadOS 录音不正常，它也给音频系统提供时钟 |
 | `gts7l-dsp-light=N` | 1 启动传感器处理器之前打开光线传感器的 2.9 V 供电（`ldoa10`，安卓里一直开着，默认）；0 不打开，只记录它的状态，这时找不到光线传感器 |
-| `gts7l-health=1` | 每 2 秒把温度、电量和频率记进 `gts7l-health.txt`。写 2 到 60 时仍然每 2 秒记一条，攒着每 N 秒写一次盘；突然断电最多丢最后 N 秒 |
+| `gts7l-health=1` | 每 2 秒把温度、电量和频率记进 `gts7l-health.txt`。写 2 到 60 时仍然每 2 秒记一条，攒着每 N 秒写一次盘；关机时把剩下的也写完，突然断电最多丢最后 N 秒 |
 | `gts7l-trace=N` | 记录进程号不大于 N 的进程的系统调用 |
 | `gts7l-stuck=名称/名称` | 报告这些程序里停住超过 10、30、90、270 秒的线程和调用栈，用 `src/system/stuck.py` 换成函数名 |
 | `gts7l-paths=程序名:文字` | 记录这个程序对路径含这段文字的文件做的调用、结果和调用栈，调用栈同样用 `stuck.py` 解读 |
@@ -110,6 +110,6 @@ GMU 运行过之后再重启，ramoops 里的内核日志会丢失（原因未�
 
 Bootloader 上报的三段内存中，后两段首尾相接：`0xc0000000`–`0x280000000`，共 7 GiB。安全监控、TIMA、RKP、协处理器固件和 framebuffer 都在第一段（`0xbbb00000` 以下），所以 XNU 只用后两段，不需要在内核里处理第一段的大量保留区。
 
-这 7 GiB 都是内核的窗口。`0x100000000` 起、长 `0x0ad00000` 的 sec_debug 转储区在中间，不能使用：引导时由 DarwinBoot 列进 `/chosen/darwinboot-memory-excluded`（`board.toml` 的 `owned_memory_excluded_ranges`），补丁 `patches/xnu/memory-holes.patch` 让内核不映射、不分配这些页。DarwinBoot 自动计算窗口时只看 4 GiB 以上的内存，所以要用 `window-auto=0` 和 `owned_memory_floor` 指定。
+这 7 GiB 都是内核的窗口。`0x100000000` 起、长 `0x0ad00000` 的 sec_debug 转储区在中间，不能使用：引导时由 DarwinBoot 列进 `/chosen/darwinboot-memory-excluded`（`board.toml` 的 `owned_memory_excluded_ranges`），补丁 `patches/xnu/memory-holes.patch` 让内核不映射、不分配这些页。这张表少了任何一项，内核都会拒绝启动：表里各段之和必须等于 DarwinBoot 另外给出的保留总量，并且要盖住 `board.toml` 里 `gts7l-memory-reserved` 登记的区间。用 `patches/tests/run.sh` 在电脑上检查。DarwinBoot 自动计算窗口时只看 4 GiB 以上的内存，所以要用 `window-auto=0` 和 `owned_memory_floor` 指定。
 
 最初只给 896 MiB。iPadOS 能启动，但空闲内存只剩约 6 MiB，系统文件的内存页反复被丢弃又读回，非常慢。

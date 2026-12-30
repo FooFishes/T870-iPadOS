@@ -78,12 +78,14 @@ void forgetRecovery() {
   IOLog("Gts7lPower: spare %02x left alone%s\n", value, mark == PON_MARK_UNKNOWN ? " (cannot read)" : "");
 }
 
-// 等读按键的线程放开通道。它一次只用不到 2 毫秒；到期也继续，不能因为它停住就关不了机
-void takeChannel() {
+// 等读按键的线程放开通道。它一次只用不到 2 毫秒。到期仍没有放开就不能再用这个通道：两边同时用会写错寄存器
+bool takeChannel() {
   unsigned waited = 0;
   lease_close(&channel);
-  for (; !lease_idle(&channel) && waited < 100; waited++) IODelay(1000);
-  IOLog("Gts7lPower: the button thread %s after %u ms\n", lease_idle(&channel) ? "let go" : "did NOT let go", waited);
+  for (; !lease_idle(&channel) && waited < 300; waited++) IODelay(1000);
+  const bool mine = lease_idle(&channel);
+  IOLog("Gts7lPower: the button thread %s after %u ms\n", mine ? "let go" : "did NOT let go, nothing is changed and the tablet restarts into recovery", waited);
+  return mine;
 }
 
 // 返回重启或断电的方式是否已经是用户要的
@@ -114,16 +116,17 @@ bool pmicEnter() { return lease_enter(&channel); }
 void pmicLeave() { lease_leave(&channel); }
 
 // 关机（halt）或重启之前由 Gts7lPlatform 调用，panic 时不调用。user 表示重启是用户选的，定时的自动重启传 false，下次仍进 recovery。
+// complete 表示数据卷已经卸载、闪存也正常收尾，否则不清标记，让人先有机会查看。
 // 是谁发起的由调用者说明：用户的重启到了期限会由内核线程收尾，这里看不出来。同一时刻只能有一个调用者，PS_HOLD 有一小段时间是关着的
-extern "C" void gts7l_power_off(bool halt, bool user) {
+extern "C" void gts7l_power_off(bool halt, bool user, bool complete) {
   if (!pmic || (!halt && !user)) return;
-  takeChannel();
+  if (!takeChannel()) return;
   const bool cut = halt && level >= 2;
   bool settled = true;
   if (cut && ready) settled = cutPower();
   else if (halt) show("power off");
   if (ready && menu) {
-    if (settled) forgetRecovery();
-    else IOLog("Gts7lPower: next start goes to recovery\n");
+    if (settled && complete) forgetRecovery();
+    else IOLog("Gts7lPower: next start goes to recovery%s\n", complete ? "" : ", the shutdown was not complete");
   }
 }

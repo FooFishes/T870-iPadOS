@@ -17,6 +17,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <pexpert/pexpert.h>
+#include "../Gts7lPlatform/KernelFile.h"
 #include "../Gts7lTouch/I2cBus.h"
 #include "PowerLogic.h"
 #include "PowerOff.h"
@@ -24,11 +25,6 @@
 extern "C" {
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
-#include <sys/fcntl.h>
-#include <sys/ubc.h>
-#include <sys/uio.h>
-#include <sys/vnode.h>
-#include <sys/vnode_if.h>
 }
 
 #define LOG(format, ...) IOLog("Gts7lPower: " format "\n", ##__VA_ARGS__)
@@ -82,9 +78,11 @@ uint32_t uptime() {
 // 只记录第 1、2、4、8…次，日志不会被刷屏
 bool worthLogging(uint32_t count) { return (count & (count - 1)) == 0; }
 
-void launch(thread_continue_t function, void *parameter = nullptr) {
+bool launch(thread_continue_t function, void *parameter = nullptr) {
   thread_t thread;
-  if (kernel_thread_start(function, parameter, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+  if (kernel_thread_start(function, parameter, &thread) != KERN_SUCCESS) return false;
+  thread_deallocate(thread);
+  return true;
 }
 
 // ---- 温度 ----
@@ -151,34 +149,17 @@ Gts7lBattery *publishBattery(const struct battery_state &state, bool connected, 
 
 struct lease health;          // 写文件的权利，关机时收回
 unsigned batch;               // 攒够几条写一次，0 表示不记录
+bool lastCall;                // 要关机了，不够一批也写
+enum LastBatch : uint8_t { pending, complete, missing } lastBatch;
 
-// 每条记录 128 字节，接着上一条写，写完落盘。
-// 每次写完都要关闭文件：vnode_open 得到的引用不放开，关机时卸载数据卷会一直等它（vnode_drain 没有期限）
+// 每条记录 128 字节，接着上一条写，写完落盘
 class HealthFile {
   static constexpr int lineBytes = 128;
   struct health_sample taken[HEALTH_SAMPLES] = {};
   char text[HEALTH_SAMPLES * lineBytes + 1] = {};
   off_t at = 0;
 
-  bool append(int length) {
-    vfs_context_t context = vfs_context_kernel();
-    vnode_t file = nullptr;
-    if (vnode_open("/private/var/gts7l-health.txt", O_CREAT | FWRITE, 0644, VNODE_LOOKUP_NOFOLLOW, &file, context)) return false;
-    if (!at) { // vnode_open 不处理 O_TRUNC，不清空会留下上一次的内容
-      struct vnode_attr attributes;
-      VATTR_INIT(&attributes);
-      VATTR_SET(&attributes, va_data_size, 0);
-      vnode_setattr(file, &attributes, context);
-    }
-    int left = 0;
-    const bool written = vn_rdwr(UIO_WRITE, file, text, length, at, UIO_SYSSPACE, IO_NODELOCKED | IO_SYNC, vfs_context_ucred(context), &left, vfs_context_proc(context)) == 0 && !left;
-    if (written) {
-      at += length;
-      VNOP_IOCTL(file, F_FULLFSYNC, nullptr, 0, context);
-    }
-    vnode_close(file, FWRITE, context);
-    return written;
-  }
+  uint32_t failures = 0;
 
 public:
   // 写出现在攒着的。数据卷还没有挂载等原因写不成时返回 false，记录留着下次写
@@ -197,7 +178,12 @@ public:
       line[lineBytes - 1] = '\n';
     }
     if (!count) return true;
-    if (!append(static_cast<int>(count) * lineBytes)) return false;
+    const int error = gts7l_file_write("/private/var/gts7l-health.txt", text, count * lineBytes, at);
+    if (error) {                           // 下次从同一个位置重写，不会重复。打不开（负数）多半是数据卷还没有挂载
+      if (error > 0 && worthLogging(++failures)) LOG("cannot write the health records (%d), %u times", error, failures);
+      return false;
+    }
+    at += count * lineBytes;
     locked([&] { health_written(&samples, from, count); });
     return true;
   }
@@ -205,14 +191,22 @@ public:
 
 void writeHealth(void *, wait_result_t) {
   static HealthFile file;
+  uint64_t retry = 0;                      // 上一次没有写成，到这时再试
   for (;;) {
-    bool enough = false;
-    locked([&] { if (!(enough = samples.next - samples.first >= batch)) assert_wait(&samples, THREAD_UNINT); });
+    bool enough = false, last = false;
+    locked([&] {
+      last = lastCall;
+      enough = last || (samples.next - samples.first >= batch && mach_absolute_time() >= retry);
+      if (enough) return;
+      if (samples.next - samples.first >= batch) assert_wait_deadline(&samples, THREAD_UNINT, retry);
+      else assert_wait(&samples, THREAD_UNINT);
+    });
     if (!enough) { thread_block(THREAD_CONTINUE_NULL); continue; }
     if (!lease_enter(&health)) return;     // 已经开始关机
     const bool written = file.write();
     lease_leave(&health);
-    if (!written) IOSleep(2000);
+    if (last) { __atomic_store_n(&lastBatch, written ? complete : missing, __ATOMIC_SEQ_CST); return; }
+    if (!written) clock_interval_to_deadline(2, kSecondScale, &retry);
   }
 }
 
@@ -220,7 +214,7 @@ void startHealth() {
   uint32_t seconds = 0;
   if (!PE_parse_boot_argn("gts7l-health", &seconds, sizeof(seconds)) || !seconds) return;
   batch = max(1u, min(seconds, 60u) / 2);
-  launch(writeHealth);
+  if (!launch(writeHealth)) batch = 0;
 }
 
 // 每 2 秒调用一次，只抄进内存，不等磁盘
@@ -365,15 +359,20 @@ void run(void *parameter, wait_result_t) {
 }
 }  // namespace
 
-// 关机时由 Gts7lPlatform 调用，可以重复调用，不能在中断里调用。从此不再开始写状态记录，等正在进行的一次写完、关闭文件。
+// 关机时由 Gts7lPlatform 调用，可以重复调用，不能在中断里调用。先把不够一批的也写完，从此不再开始写状态记录，文件已经关闭。
 // 返回是否在这么多毫秒内写完；没有写完时文件还开着，数据卷不能卸载
 extern "C" bool gts7l_health_stop(unsigned milliseconds) {
   uint64_t deadline;
   clock_interval_to_deadline(milliseconds, kMillisecondScale, &deadline);
+  if (batch) {
+    locked([&] { lastCall = true; });
+    thread_wakeup(&samples);
+    while (__atomic_load_n(&lastBatch, __ATOMIC_SEQ_CST) == pending && mach_absolute_time() < deadline) IOSleep(5);
+  }
   lease_close(&health);
   while (!lease_idle(&health) && mach_absolute_time() < deadline) IOSleep(5);
   const bool idle = lease_idle(&health);
-  if (batch) LOG("health records %s", idle ? "stopped" : "still being written");
+  if (batch) LOG("health records %s", lastBatch == complete ? "complete" : idle ? "stopped, the last ones are missing" : "still being written");
   return idle;
 }
 
