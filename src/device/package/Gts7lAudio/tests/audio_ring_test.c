@@ -362,6 +362,44 @@ static void test_flow(void)
   for (int second = 0; second < 1000; second++) assert(audio_flows(&flow, total += second % 5 ? 48000 : 4800));
 }
 
+// 能继续录，但是录得不好：说得出每秒实际来了多少、补了多少静音，停下时有总数
+static void test_quality(void)
+{
+  static const struct { uint32_t frames, every, rate, silence; } cases[] = {
+    {480, 480, 48000, 0}, {360, 480, 36000, 250}, {476, 480, 47600, 8}, {456, 480, 45600, 50}, {1, 480, 100, 998}, {240, 480, 24000, 500}};
+  static struct recording r;
+  static int16_t one[PERIOD * AUDIO_CHANNELS];
+  struct audio_feed *f = &r.feed[0];
+  for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    struct audio_quality q = {0};
+    audio_feed_start(f, r.ring[0]);
+    unsigned news = 0;
+    uint64_t now = 0;
+    for (; now < 60 * 48000; now += PERIOD) {
+      if (now >= 4800) audio_feed_write(f, r.ring[0], now, 0, one, cases[i].frames);
+      audio_feed_idle(f, r.ring[0], now, 0);
+      news += audio_quality_check(&q, f, now);
+    }
+    const struct audio_share recent = audio_quality_recent(&q), total = audio_quality_total(&q, f, now - PERIOD);
+    printf("每 10 毫秒来 %u 帧：最近 10 秒每秒 %u 帧，千分之 %u 是静音；一共每秒 %u 帧，千分之 %u\n", cases[i].frames, recent.rate, recent.silence, total.rate, total.silence);
+    assert(abs((int)recent.rate - (int)cases[i].rate) <= 60 && abs((int)recent.silence - (int)cases[i].silence) <= 4);
+    assert(abs((int)total.rate - (int)cases[i].rate) <= 60 && abs((int)total.silence - (int)cases[i].silence) <= 4);
+    assert(q.poor == (cases[i].silence > 20) && news == q.poor && q.worst + 4 >= cases[i].silence);
+  }
+  // 中间断了 1 秒：变坏一次，10 秒以后恢复。总数里还看得出来
+  struct audio_quality q = {0};
+  audio_feed_start(f, r.ring[0]);
+  assert(!audio_quality_check(&q, f, 1000) && audio_quality_total(&q, f, 1000).silence == 1000);      // 一直没有声音
+  uint64_t now = 0, bad = 0, good = 0;
+  for (; now < 60 * 48000; now += PERIOD) {
+    if (now < 20 * 48000 || now >= 21 * 48000) audio_feed_write(f, r.ring[0], now, 0, one, PERIOD);
+    audio_feed_idle(f, r.ring[0], now, 0);
+    if (audio_quality_check(&q, f, now)) *(q.poor ? &bad : &good) = now / 48000;
+  }
+  const uint32_t silence = audio_quality_total(&q, f, now).silence;
+  assert(q.changes == 2 && bad >= 20 && bad <= 22 && good >= 30 && good <= 33 && q.worst >= 95 && q.worst <= 110 && silence >= 15 && silence <= 20);
+}
+
 static void test_level(void)
 {
   // 左边：直流 300 加上振幅 40 的正弦；右边：没有声音
@@ -433,6 +471,7 @@ int main(void)
   test_flow();
   test_level();
   test_feed();
+  test_quality();
   test_stalls();
   test_slow_timer();
   test_no_harm();

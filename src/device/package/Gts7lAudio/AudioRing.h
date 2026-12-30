@@ -74,6 +74,23 @@ void audio_feed_write(struct audio_feed *feed, int16_t *ring, uint64_t now, uint
 struct audio_flow { uint32_t before, missing; };
 bool audio_flows(struct audio_flow *flow, uint32_t delivered);
 
+// 录得好不好。和能不能继续录是两回事：每秒只来四分之三也会继续录，但是有四分之一是静音，要说得出来。
+// 从第一段声音开始，每秒记一次，看最近 10 秒里实际每秒收到多少帧（应当是 48000）、环里有多大一部分没有声音，
+// 不管是断流、短包，还是来晚了放不进去。超过百分之二就是不达标，回到千分之五以内才算恢复
+#define AUDIO_QUALITY_SECONDS 10u
+struct audio_point { uint64_t now, received, placed; };
+struct audio_share { uint32_t rate, silence; };   // 每秒多少帧；千分之几没有声音
+struct audio_quality {
+  struct audio_point first, points[AUDIO_QUALITY_SECONDS + 1];
+  uint32_t count, worst;            // 记过几次；最近 10 秒里没有声音的部分，最多时是千分之几
+  uint32_t changes;                 // 好坏变过几次
+  bool poor;
+};
+// 随时可以调用，满一秒才记。返回 true 表示好坏刚刚变了
+bool audio_quality_check(struct audio_quality *quality, const struct audio_feed *feed, uint64_t now);
+struct audio_share audio_quality_recent(const struct audio_quality *quality);       // 最近 10 秒
+struct audio_share audio_quality_total(const struct audio_quality *quality, const struct audio_feed *feed, uint64_t now);
+
 // 绝对值的最大值
 uint32_t audio_peak(const int16_t *samples, uint32_t count);
 

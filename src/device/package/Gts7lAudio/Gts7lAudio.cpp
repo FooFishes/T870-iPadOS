@@ -95,6 +95,7 @@ private:
   void stamp();
   void arm();
   void fill();
+  void logQuality(const char *what);
   static void tick(thread_call_param_t self, thread_call_param_t) { static_cast<Gts7lAudioDevice *>(self)->stamp(); }
   static void fillTick(thread_call_param_t self, thread_call_param_t) { static_cast<Gts7lAudioDevice *>(self)->fill(); }
 
@@ -109,6 +110,7 @@ private:
   thread_call_t filler;
   bool feeding;
   struct audio_feed position; // 下一段声音写到哪里
+  struct audio_quality quality;
 };
 OSDefineMetaClassAndStructors(Gts7lAudioDevice, IOAudio2Device)
 
@@ -192,20 +194,38 @@ void Gts7lAudioDevice::stamp() {
   wrap = audio_wraps(&clock, mach_absolute_time());
   status->sampleTime = wrap * AUDIO_RING_FRAMES;
   status->hostTime = audio_wrap_time(&clock, wrap);
-  if ((wrap & (wrap - 1)) == 0) LOG("%s round %llu, client at %llu", kind->uid, wrap, kind == &microphone ? status->clientInput : status->clientOutput);
+  if ((wrap & (wrap - 1)) == 0) {
+    LOG("%s round %llu, client at %llu", kind->uid, wrap, kind == &microphone ? status->clientInput : status->clientOutput);
+    if (live) logQuality("so far");
+  }
   arm();
+}
+
+// 能继续录不等于录得好：最近 10 秒里实际来了多少声音，补了多少静音
+void Gts7lAudioDevice::logQuality(const char *what) {
+  IOLockLock(lock);
+  const struct audio_share recent = audio_quality_recent(&quality);
+  const uint32_t seconds = min(quality.count, AUDIO_QUALITY_SECONDS + 1), changes = quality.changes;
+  IOLockUnlock(lock);
+  if (seconds > 1) LOG("%s: quality %s: %u frames per second in the last %u s, %u.%u%% of it silence, changed %u times", kind->uid, what, recent.rate, seconds - 1, recent.silence / 10,
+                       recent.silence % 10, changes);
 }
 
 // 麦克风断流时系统照样按时钟往前读，所以由定时器把前面的位置清零，不能等下一段声音到了才补
 void Gts7lAudioDevice::fill() {
+  const char *news = nullptr;
   IOLockLock(lock);
   if (feeding) {
     uint64_t next;
-    audio_feed_idle(&position, samples(), audio_frames(&clock, mach_absolute_time()), client());
+    const uint64_t now = audio_frames(&clock, mach_absolute_time());
+    audio_feed_idle(&position, samples(), now, client());
     clock_interval_to_deadline(fillMilliseconds, kMillisecondScale, &next);
     thread_call_enter_delayed(filler, next);
+    // 时好时坏时不逐次写，次数每翻一倍写一次
+    if (audio_quality_check(&quality, &position, now) && !(quality.changes & (quality.changes - 1))) news = quality.poor ? "is POOR" : "is good again";
   }
   IOLockUnlock(lock);
+  if (news) logQuality(news);
 }
 
 IOReturn Gts7lAudioDevice::startIOEngine() {
@@ -217,6 +237,7 @@ IOReturn Gts7lAudioDevice::startIOEngine() {
   clock_interval_to_absolutetime_interval(1, kSecondScale, &clock.ticks);
   clock.start = mach_absolute_time();
   if (live) audio_feed_start(&position, samples());
+  quality = {};
   feeding = live;
   IOLockUnlock(lock);
   wrap = 0;
@@ -243,12 +264,16 @@ IOReturn Gts7lAudioDevice::stopIOEngine() {
   feeding = false;
   const uint64_t frames = audio_frames(&clock, mach_absolute_time());
   const struct audio_feed f = position;
+  const struct audio_share total = audio_quality_total(&quality, &position, frames);
+  const uint32_t worst = quality.worst;
   IOLockUnlock(lock);
   thread_call_cancel(filler);
   LOG("%s stopped after %llu frames, %u jumps", kind->uid, frames, f.jumps);
   // 没有断流时后三项都是 0。behind 是停下时声音落后时钟多少帧，录得越久变得越多说明两边的时钟不一致
   if (live) LOG("%s: %llu frames recorded, %llu silent, %llu late, %llu surplus, %lld behind the clock", kind->uid, f.placed, f.silent, f.late, f.surplus,
                 f.running ? static_cast<int64_t>(frames - f.next) : 0);
+  if (live) LOG("%s: quality in all: %u frames per second since the first sound, %u.%u%% of it silence, at worst %u.%u%% of 10 s", kind->uid, total.rate, total.silence / 10,
+                total.silence % 10, worst / 10, worst % 10);
   // 正常时间隔十几毫秒，后两项都是 0。exposed 不是 0 说明清零来得太晚，系统可能读到了一圈以前的声音
   if (live) LOG("%s: clearing at most %llu ms apart, %llu frames hushed, %llu exposed, system last read up to %llu", kind->uid, f.slowest / (AUDIO_RATE / 1000), f.hushed, f.exposed, f.read);
   return IOAudio2Device::stopIOEngine();

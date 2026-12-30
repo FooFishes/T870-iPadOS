@@ -150,6 +150,46 @@ bool audio_flows(struct audio_flow *flow, uint32_t delivered)
   return arrived && flow->missing < AUDIO_RATE;
 }
 
+static struct audio_point point(const struct audio_feed *feed, uint64_t now)
+{
+  return (struct audio_point){now, feed->placed + feed->late + feed->surplus, feed->placed};
+}
+static struct audio_share share(const struct audio_point *from, const struct audio_point *to)
+{
+  uint64_t time = to->now - from->now, placed = to->placed - from->placed;
+  if (!time) return (struct audio_share){0, 0};
+  return (struct audio_share){(uint32_t)((to->received - from->received) * AUDIO_RATE / time), placed < time ? (uint32_t)((time - placed) * 1000 / time) : 0};
+}
+
+struct audio_share audio_quality_recent(const struct audio_quality *quality)
+{
+  const uint32_t slots = AUDIO_QUALITY_SECONDS + 1, last = quality->count - 1;
+  if (quality->count < 2) return (struct audio_share){0, 0};
+  return share(&quality->points[(last < slots ? 0 : last + 1) % slots], &quality->points[last % slots]);
+}
+
+struct audio_share audio_quality_total(const struct audio_quality *quality, const struct audio_feed *feed, uint64_t now)
+{
+  const struct audio_point end = point(feed, now);
+  return quality->count ? share(&quality->first, &end) : (struct audio_share){0, 1000};
+}
+
+bool audio_quality_check(struct audio_quality *quality, const struct audio_feed *feed, uint64_t now)
+{
+  const uint32_t slots = AUDIO_QUALITY_SECONDS + 1;
+  if (!feed->running || (quality->count && now - quality->points[(quality->count - 1) % slots].now < AUDIO_RATE)) return false;
+  const struct audio_point here = point(feed, now);
+  if (!quality->count) quality->first = here;
+  quality->points[quality->count++ % slots] = here;
+  if (quality->count < 4) return false;                 // 时间太短，早晚一段就差百分之几
+  uint32_t silence = audio_quality_recent(quality).silence;
+  if (silence > quality->worst) quality->worst = silence;
+  bool poor = quality->poor ? silence > 5 : silence > 20, changed = poor != quality->poor;
+  quality->poor = poor;
+  quality->changes += changed;
+  return changed;
+}
+
 uint32_t audio_peak(const int16_t *samples, uint32_t count)
 {
   uint32_t peak = 0;
