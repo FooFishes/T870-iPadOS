@@ -77,11 +77,8 @@ static void set_queue(uint32_t low, uint32_t high, uint32_t run) {
 }
 
 // 控制器以后可能还会写这里的缓冲区，而这段内存马上要交给系统，所以把控制器整个停掉。
-// 写进去不等于已经停下：使能位读回 0 才说明控制器做完了复位（UFSHCI 规范）。一直不是 0 时，这段内存不能交给别人。
-// 安卓会重新初始化控制器；iPadOS 依靠引导器留下的链路，这次就不能启动了
-static void halt(void) {
-  dead = true;
-  LOG("storage: no usable answer, is %x hcs %x, stopping the controller", host(UFS_REG_IS), host(UFS_REG_HCS));
+// 写进去不等于已经停下：使能位读回 0 才说明控制器做完了复位（UFSHCI 规范）。一直不是 0 时，这段内存不能交给别人
+static void disable(void) {
   set_host(UFS_REG_UTRLRSR, 0);
   set_host(UFS_REG_HCE, 0);
   const uint32_t start = milliseconds();
@@ -92,6 +89,35 @@ static void halt(void) {
   delay_us(10000);
   LOG("storage: hce %x doorbell %x, %s", host(UFS_REG_HCE), host(UFS_REG_UTRLDBR), unconfirmed ? "NOT stopped" : "stopped");
 }
+
+// 安卓会重新初始化控制器；iPadOS 依靠引导器留下的链路，这次就不能启动了
+static void halt(void) {
+  dead = true;
+  LOG("storage: no usable answer, is %x hcs %x, stopping the controller", host(UFS_REG_IS), host(UFS_REG_HCS));
+  disable();
+}
+
+#ifndef QEMU_TEST
+// 复位整个控制器，它发起的内存访问也随之停止。寄存器和步骤来自 Linux v6.12：
+//   gcc-sm8250.c  GCC_UFS_PHY_BCR 在 GCC（sm8250.dtsi：0x00100000）的 0x77000，第 0 位
+//   reset.c       写 1 进入复位，写 0 放开，每次写完读回一次
+//   ufs-qcom.c    ufs_qcom_host_reset：进入复位后等 200 微秒，放开后等 1000 微秒，这期间不访问控制器
+// Linux 停用控制器没有得到确认时，也是记一条日志就这样复位（ufshcd.c 的 ufshcd_hba_stop 和 ufshcd_hba_execute_hce）。
+// 平板的设备树里 ufshc@1d84000 的 core_reset 同样指向 GCC 的 33 号，即 GCC_UFS_PHY_BCR
+static void reset(void) {
+  const uint32_t others = read32(GCC_UFS) & ~1u;
+  write32(GCC_UFS, others | 1);
+  (void)read32(GCC_UFS);
+  delay_us(200);
+  write32(GCC_UFS, others);
+  const uint32_t control = read32(GCC_UFS);
+  delay_us(1000);
+  // 版本号读得出来，才说明使能位的 0 是真的读到的
+  const uint32_t version = host(UFS_REG_VER);
+  unconfirmed = (control & 1) || !version || version == UINT32_MAX || (host(UFS_REG_HCE) & 1);
+  LOG("storage: reset %x, version %x hce %x, %s", control, version, host(UFS_REG_HCE), unconfirmed ? "NOT stopped" : "stopped");
+}
+#endif
 
 static enum ufs_status run(const struct ufs_command *c) {
   enum ufs_status status = UFS_HOST_ERROR;
@@ -189,6 +215,14 @@ static void end(void) {
 
 bool storage_stopped(void) { return dead; }
 bool storage_unconfirmed(void) { return unconfirmed; }
+
+bool storage_force_stop(void) {
+  if (unconfirmed) disable();
+#ifndef QEMU_TEST   // QEMU 里没有 GCC
+  if (unconfirmed) reset();
+#endif
+  return !unconfirmed;
+}
 
 enum choice storage_load(void) {
   if (!adopt()) return CHOICE_NONE;

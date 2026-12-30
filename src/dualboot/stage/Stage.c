@@ -80,7 +80,7 @@ static uint64_t start_ipados(void) {
 }
 
 // 存储控制器没有确认停下时，哪个系统都不自动启动，先重启：芯片复位以后它一定停了。
-// 重启没有生效时，倒计时只用来再试一次；这时才列出安卓，要按键才启动，它会重新初始化控制器
+// 重启没有生效时，倒计时只用来再试一次；这时才列出安卓，要按键选它，而且控制器确认停下以后才启动
 static bool restart_failed;
 
 // 用 UEFI 启动时的同一段代码写“下次进 recovery”的标记，再重启。没有写成就不重启；
@@ -98,7 +98,7 @@ static void start_recovery(void) {
 
 // 一行最多 30 个字符
 static const char *note(enum choice failed) {
-  if (restart_failed) return "Restart failed, trying again";
+  if (restart_failed) return failed == CHOICE_ANDROID ? "Still busy: Android blocked" : "Restart failed, trying again";
   if (storage_unconfirmed()) return "Storage busy: must restart";
   if (failed == CHOICE_RECOVERY) return "Recovery restart failed";
   if (storage_stopped()) return "Storage stopped: no iPadOS";
@@ -174,8 +174,9 @@ uint64_t StageMain(const uint64_t *saved) {
     if (choice == CHOICE_ANDROID || (choice == CHOICE_IPADOS && prepare_ipados(saved[0]))) {
       // 准备好了才保存，免得把不能启动的一项记成默认。保存时控制器也可能停掉，那样 iPadOS 就不能启动了
       if (confirmed && gImage.remember >= 2 && last != CHOICE_NONE && choice != last && storage_save(choice)) last = choice;
-      const bool barred = storage_unconfirmed() && !restart_failed;
-      const uint64_t target = barred ? 0 : choice == CHOICE_ANDROID ? start_android() : storage_stopped() ? 0 : start_ipados();
+      // 用户选了安卓，不等于旧的请求不会再写内存，所以先让控制器停下
+      const bool safe = !storage_unconfirmed() || (restart_failed && choice == CHOICE_ANDROID && storage_force_stop());
+      const uint64_t target = !safe ? 0 : choice == CHOICE_ANDROID ? start_android() : storage_stopped() ? 0 : start_ipados();
       if (target) { LOG("jump to %lx", (unsigned long)target); return target; }
     }
     failed = choice;

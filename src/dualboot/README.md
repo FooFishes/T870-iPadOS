@@ -73,7 +73,10 @@ python3 src/dualboot/verify.py dual.img t870/backup/partitions/boot.img boot.img
 如果控制器没有确认停下，它可能还会写内存，所以哪个系统都不会自动启动：
 
 1. 菜单里只有 Recovery，倒计时结束就重启。“下次进 recovery”的标记写不成也照样重启，那样会回到菜单，控制器已经复位。
-2. 重启没有生效时每隔约 7 秒再试一次，一直试下去。这时才列出安卓，要按键选它才启动。也可以按住电源键和音量下强制重启。
+2. 重启没有生效时每隔约 7 秒再试一次，一直试下去。也可以按住电源键和音量下强制重启。
+3. 这时才列出安卓，要按键选它。启动前再停用一次控制器；还不停就用时钟控制器（GCC）里的复位位复位它，和 Linux 的 `ufs-qcom.c` 做法相同。
+   仍然没有确认停下就不启动安卓，显示 `Still busy: Android blocked`，回到第 2 步。
+
 重新写入 iPadOS 系统（`src/partition` 的写入脚本）不会碰到这一块，重新分区后要再建立一次。
 
 从安卓切换到 iPadOS：重启，在菜单里选；或先运行 `record.sh ipados`（要 root）再重启。
@@ -90,7 +93,7 @@ python3 src/uefi/qemu/run.py dual-qemu.img out --slot 37 ...        # iPadOS 分
 python3 src/dualboot/qemu/run.py dual-qemu.img <安卓备份> out keys  # 安卓分支，场景见脚本开头
 ```
 
-QEMU 没有模拟缓存、三星的 hypervisor 和真正的电源芯片，这几样只能在真机上确认。
+QEMU 没有模拟缓存、三星的 hypervisor、真正的电源芯片和 GCC，这几样只能在真机上确认。复位 UFS 控制器的代码不编译进 QEMU 测试版。
 
 ## 日志
 

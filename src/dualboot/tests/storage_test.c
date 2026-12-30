@@ -1,5 +1,6 @@
 // Storage.c 的电脑端测试，由 run.sh 编译运行：模拟 UFS 控制器的寄存器和一张带分区表的磁盘。
-// 看三件事：正常时读写正确；没有把握时一次也不写；控制器不答复时停掉它，并且让菜单知道
+// 看三件事：正常时读写正确；没有把握时一次也不写；控制器不答复时停掉它，并且让菜单知道。
+// 编译两次：有 QEMU_TEST 时没有 GCC 和 SMMU，访问它们就算失败；没有时另外模拟这两样
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,12 +19,16 @@ static uint8_t disk[BLOCKS][4096];
 static uint32_t now, registers[0x100], doorbell;
 static int commands, writes, hang_at;     // hang_at：第几条命令起不再答复
 static int stop_after = 0;                // 写了停用以后，第几次读使能位才是 0；-1 表示一直不停
-static bool disabled;
+static int disables;                      // 写了几次停用
+static enum { NOTHING, SECOND_DISABLE, RESET, RESET_DEAD } helps;   // 一直不停时，什么能让它停下。RESET_DEAD：复位以后寄存器全读成 0
+static uint64_t waited, changed;          // 一共等了多少微秒；上一次写复位位的时候
+static uint32_t gcc = 0x30;               // 复位寄存器，别的位要保持原样
+static int resets;
 static enum { SILENT, FATAL_ERROR, NO_RESULT } way;   // 到了 hang_at 怎样出错：不答复；结果正常，同时报告致命错误；清掉请求位，却没有写回结果
 
 const struct image *test_image;
 uint32_t milliseconds(void) { return now++; }
-void delay_us(uint32_t us) { now += us / 1000; }
+void delay_us(uint32_t us) { now += us / 1000; waited += us; }
 void log_print(const char *format, ...) { (void)format; }
 
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
@@ -60,18 +65,37 @@ static void execute(void) {
   doorbell = 0;
 }
 
+#define GCC_UFS 0x00177000
+#ifdef QEMU_TEST
+enum { HAS_RESET = 0 };
+#else
+enum { HAS_RESET = 1 };
+#endif
 uint32_t read32(uintptr_t a) {
+  if (a == GCC_UFS && HAS_RESET) return gcc;
+  if ((a == GCC_UFS + 0x04 || a == GCC_UFS + 0x10 || a == GCC_UFS + 0x18) && HAS_RESET) return 0x80000001;   // 电源和时钟都开着
+  if (a >= 0x15000000 && a < 0x15100000 && HAS_RESET) return a == 0x15000000;                               // SMMU 整个不参与
   const uint32_t offset = (uint32_t)(a - UFS_HOST);
+  CHECK(offset < sizeof registers && !(gcc & 1) && (!resets || waited - changed >= 1000));   // 复位期间和刚放开时不能访问控制器
+  if (resets && helps == RESET_DEAD) return 0;
   if (offset == UFS_REG_UTRLDBR) return doorbell;
-  if (offset == UFS_REG_HCE && disabled) return stop_after > 0 ? (uint32_t)stop_after-- : stop_after < 0;
+  if (offset == UFS_REG_HCE && disables) return stop_after > 0 ? (uint32_t)stop_after-- : stop_after < 0;
   return offset < sizeof registers ? registers[offset / 4] : 0;
 }
 void write32(uintptr_t a, uint32_t value) {
+  if (a == GCC_UFS && HAS_RESET) {
+    CHECK((value & ~1u) == 0x30 && (value ^ gcc) == 1);        // 只改复位位，先进入，再放开
+    CHECK(value & 1 ? disables == 2 : waited - changed >= 200);   // 停用过第二次以后才复位
+    if (!(value & 1)) { resets++; if (helps != NOTHING) stop_after = 0; }
+    gcc = value;
+    changed = waited;
+    return;
+  }
   const uint32_t offset = (uint32_t)(a - UFS_HOST);
   CHECK(offset < sizeof registers);
   if (offset == UFS_REG_IS) { registers[offset / 4] &= ~value; return; }
   if (offset == UFS_REG_UTRLDBR) { doorbell = value; execute(); return; }
-  if (offset == UFS_REG_HCE && !value) disabled = true;
+  if (offset == UFS_REG_HCE && !value && ++disables == 2 && helps == SECOND_DISABLE) stop_after = 3;
   registers[offset / 4] = value;
 }
 
@@ -107,6 +131,7 @@ static void put_header(void) {
 enum scene {
   NORMAL, NO_RECORD, EXTRA_CONTENT, SAVE_HANGS, LOAD_HANGS_1, LOAD_HANGS_2, LOAD_HANGS_3, LOAD_HANGS_4,   // 依次是读容量、分区表头、分区表、记录
   NEVER_STOPS, SAVE_NEVER_STOPS, STOPS_LATE, FATAL, UNFINISHED, UNFINISHED_NEVER_STOPS, SAVE_UNFINISHED,
+  STOPS_SECOND_TIME, NOTHING_HELPS, RESET_KILLS_BUS,
   JUST_ENOUGH, TOO_SMALL, WRONG_TYPE, TWICE, TWICE_OUTSIDE, OVERLAP, NO_OS, WRONG_SYSTEM_TYPE, SCENES
 };
 
@@ -135,8 +160,9 @@ static int scene(enum scene n) {
   if (n == EXTRA_CONTENT) disk[LAST][512] = 1;               // 头部对，后面有别的内容
   const bool late = n == SAVE_HANGS || n == SAVE_NEVER_STOPS || n == SAVE_UNFINISHED;   // 读取正常，保存途中才出问题
   if (n >= LOAD_HANGS_1 && n <= LOAD_HANGS_4) hang_at = n - LOAD_HANGS_1 + 1;
-  if (n >= NEVER_STOPS && n <= SAVE_UNFINISHED && !late) hang_at = 2;
-  stop_after = n == NEVER_STOPS || n == SAVE_NEVER_STOPS || n == UNFINISHED_NEVER_STOPS ? -1 : n == STOPS_LATE ? 20 : 0;
+  if (n >= NEVER_STOPS && n <= RESET_KILLS_BUS && !late) hang_at = 2;
+  stop_after = n == NEVER_STOPS || n == SAVE_NEVER_STOPS || n == UNFINISHED_NEVER_STOPS || (n >= STOPS_SECOND_TIME && n <= RESET_KILLS_BUS) ? -1 : n == STOPS_LATE ? 20 : 0;
+  helps = n == STOPS_SECOND_TIME ? SECOND_DISABLE : n == NOTHING_HELPS ? NOTHING : n == RESET_KILLS_BUS ? RESET_DEAD : RESET;
   way = n == FATAL ? FATAL_ERROR : n >= UNFINISHED && n <= SAVE_UNFINISHED ? NO_RESULT : SILENT;
   memcpy(before, disk, sizeof disk);
   const enum choice stored = storage_load();
@@ -144,21 +170,32 @@ static int scene(enum scene n) {
     CHECK(stored == CHOICE_ANDROID && !storage_stopped() && !storage_unconfirmed());
     CHECK(storage_save(CHOICE_IPADOS) && writes == 1 && record_read(disk[LAST], LAST) == CHOICE_IPADOS);
     CHECK(!memcmp(before, disk, LAST * 4096) && !memcmp(before + (LAST + 1) * 4096, disk[LAST + 1], (BLOCKS - LAST - 1) * 4096));
-    CHECK(registers[UFS_REG_UTRLBA / 4] == 0x12345000 && registers[UFS_REG_UTRLRSR / 4] == 1 && registers[UFS_REG_IE / 4] == 0x33 && !disabled);
+    CHECK(registers[UFS_REG_UTRLBA / 4] == 0x12345000 && registers[UFS_REG_UTRLRSR / 4] == 1 && registers[UFS_REG_IE / 4] == 0x33 && !disables);
+    CHECK(storage_force_stop() && !disables && !resets);       // 没有出过错，不碰它
     return 0;
   }
   const bool early = hang_at != 0;
-  CHECK(stored == (late ? CHOICE_ANDROID : CHOICE_NONE) && storage_stopped() == early && disabled == early);
+  CHECK(stored == (late ? CHOICE_ANDROID : CHOICE_NONE) && storage_stopped() == early && disables == early);
   if (late) hang_at = commands + 2;                          // 写命令发出去以后
   CHECK(!storage_save(CHOICE_IPADOS) && storage_stopped() == (early || late));
   CHECK(!writes && !memcmp(before, disk, sizeof disk));
-  CHECK(storage_unconfirmed() == (stop_after < 0));
+  const bool stuck = stop_after < 0;
+  CHECK(storage_unconfirmed() == stuck && !resets);            // 复位只在 storage_force_stop 里做
   if (early || late) {                                       // 在这种状态下，iPadOS 的驱动也会拒绝接管
     s = snapshot();
     CHECK(ufs_check_host(&s) != UFS_ADOPT_OK);
     const int sent = commands;
     CHECK(storage_load() == CHOICE_NONE && !storage_save(CHOICE_ANDROID) && commands == sent);   // 停掉以后不再碰它
   } else CHECK(registers[UFS_REG_UTRLBA / 4] == 0x12345000 && registers[UFS_REG_UTRLRSR / 4] == 1 && registers[UFS_REG_IE / 4] == 0x33);
+  const int before_force = disables;
+  const bool good = storage_force_stop();
+  CHECK(good == !storage_unconfirmed() && storage_stopped() == (early || late));
+  if (!stuck) CHECK(good && disables == before_force && !resets);   // 已经确认过，不再碰它
+  else {
+    CHECK(good == (helps == SECOND_DISABLE || (HAS_RESET && helps == RESET)) && disables == 2);
+    CHECK(resets == (HAS_RESET && helps != SECOND_DISABLE) && gcc == 0x30);
+    CHECK(!writes && !memcmp(before, disk, sizeof disk));
+  }
   return 0;
 }
 
@@ -166,6 +203,6 @@ int main(int count, char **arguments) {
   if (count < 2) return printf("%d\n", SCENES) < 0;
   const int number = atoi(arguments[1]);
   scene((enum scene)number);
-  printf("Storage.c 场景 %d：%d 项检查，%d 项失败\n", number, checks, failures);
+  printf("Storage.c%s 场景 %d：%d 项检查，%d 项失败\n", HAS_RESET ? "" : "（QEMU）", number, checks, failures);
   return failures != 0;
 }
