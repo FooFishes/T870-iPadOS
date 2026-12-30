@@ -367,7 +367,7 @@ void run(void *, wait_result_t) {
   if (!prepare() || !startChip()) { LOG("not started"); return; }
   if (mode < 2) return;
 
-  lock = IOLockAlloc();
+  if (!(lock = IOLockAlloc())) { LOG("no memory for the interface"); return; }
   struct kern_ctl_reg registration = {};
   strlcpy(registration.ctl_name, "com.apple.uart.sk.bluetooth", sizeof(registration.ctl_name));
   registration.ctl_flags = CTL_FLAG_REG_SOCK_STREAM;

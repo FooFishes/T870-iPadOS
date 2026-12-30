@@ -5,6 +5,7 @@
 
 Scheduler scheduler;
 std::vector<std::string> lines;
+bool noMemory;
 uint8_t shared[8192];
 int gIODTPlane;
 void *const kernel_task = nullptr;
@@ -310,11 +311,18 @@ void dead() {
   CHECK(chip.starts == 4 && errors(clients.back()) == 1 && put(2, command(BT_RESET)) == EIO);
 }
 
+void memory() {
+  noMemory = true;
+  gts7l_bluetooth_start();
+  after(5000);
+  CHECK(logged("no memory") == 1 && !control.ctl_connect);
+}
+
 int main(int, char **arguments) {
   static const struct { const char *name; void (*run)(); } all[] = {
     {"normal", normal}, {"timeout", [] { unsent(false, true); }}, {"bus", [] { unsent(true, true); }}, {"abort", [] { unsent(false, false); }},
     {"busy", [] { unstoppable(false); }}, {"dma", [] { unstoppable(true); }}, {"again", again}, {"reconnect", reconnect}, {"abandoned", abandoned},
-    {"full", full}, {"deaf", deaf}, {"dead", dead},
+    {"full", full}, {"deaf", deaf}, {"dead", dead}, {"memory", memory},
   };
   for (const auto &one : all) {
     if (arguments[1] && strcmp(arguments[1], one.name)) continue;

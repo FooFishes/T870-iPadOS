@@ -79,7 +79,8 @@ template <class... A> void IOLog(const char *format, A... a) {
 inline size_t min(size_t a, size_t b) { return a < b ? a : b; }
 
 struct IOLock { bool held; };
-inline IOLock *IOLockAlloc() { return new IOLock(); }
+extern bool noMemory;
+inline IOLock *IOLockAlloc() { return noMemory ? nullptr : new IOLock(); }
 inline void IOLockLock(IOLock *l) { CHECK(!l->held); l->held = true; scheduler.locks++; }
 inline void IOLockUnlock(IOLock *l) { CHECK(l->held); l->held = false; scheduler.locks--; }
 
