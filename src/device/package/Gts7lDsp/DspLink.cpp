@@ -183,10 +183,11 @@ void discard(struct message *m) {
 }  // namespace
 
 bool Lane::start(const char *title) {
-  if (lock) return true;
-  if (!(lock = IOLockAlloc())) return false;
-  __atomic_store_n(&name, title, __ATOMIC_RELEASE);        // 有了名字，别的线程就会来看这条队
-  return startThread(run, this);
+  if (__atomic_load_n(&name, __ATOMIC_RELAXED)) return true;
+  if (!lock && !(lock = IOLockAlloc())) return false;
+  if (!startThread(run, this)) return false;               // 锁留着，下次再试
+  __atomic_store_n(&name, title, __ATOMIC_RELEASE);        // 有了名字才算启动，别的线程也才会来看这条队
+  return true;
 }
 void Lane::put(enum message_kind kind, unsigned source, Deliver deliver, void *to, const void *head, size_t headBytes, const void *data, size_t bytes) {
   Item *item = newItem(kind, source, head, headBytes, data, bytes);
