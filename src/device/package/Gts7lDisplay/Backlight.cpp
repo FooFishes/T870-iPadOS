@@ -26,6 +26,7 @@ constexpr unsigned windowBytes = 0x400;
 constexpr unsigned stepMs = 16;                // 渐变时每一步的间隔
 constexpr unsigned failureLimit = 5;           // 连续失败这么多次就不再发送
 constexpr uint64_t longestFade = 5000000;      // 微秒
+constexpr unsigned quietMs = 500;              // 这么久没有新的变化，就认为亮度已经稳定
 
 Registers windows[2];
 dsi_io links[2];
@@ -113,10 +114,13 @@ class Gts7lBacklight : public IOService {
   bool simulated, changed, dark, inNits;       // dark：已经熄屏
   uint32_t current, from, target;              // current 为 0 表示还不知道
   uint64_t begun, period, requests, sent;
+  int64_t asked;                               // 系统最后一次请求的数值，只用于日志
+  struct { bool open; uint32_t from; uint64_t begun, last, sent, slowest; } phase;   // 一段连续的变化，微秒
   unsigned failures;
 
   static void run(void *self, wait_result_t) { static_cast<Gts7lBacklight *>(self)->work(); }
   void work();
+  void waitForChange();
   void publishLevel(uint32_t level);
   void publishNits();
   bool worthLogging() const { return requests <= 24 || !(requests & (requests - 1)); }
@@ -193,16 +197,36 @@ bool Gts7lBacklight::startWith(IOService *provider, bool withoutPanel, bool useN
   return true;
 }
 
+// 系统的渐变是每秒 60 次的小步，逐条记录太多。每段变化结束后写一行：停在哪里，用了多久，发了多少条命令
+void Gts7lBacklight::waitForChange() {
+  while (!changed) {
+    if (!phase.open) { IOLockSleep(lock, &changed, THREAD_UNINT); continue; }
+    uint64_t deadline;
+    clock_interval_to_deadline(quietMs, kMillisecondScale, &deadline);
+    if (IOLockSleepDeadline(lock, &changed, deadline, THREAD_UNINT) != THREAD_TIMED_OUT || changed) continue;
+    phase.open = false;
+    LOG("settled: asked %lld%s, level %u, was %u, took %llu ms, %llu commands, slowest %llu us, %llu requests so far", inNits ? asked >> 16 : asked,
+        inNits ? " nits" : "", current, phase.from, (phase.last - phase.begun) / 1000, phase.sent, phase.slowest, requests);
+  }
+}
+
 // 发送由单独的线程完成，系统的调用不用等面板
 void Gts7lBacklight::work() {
   IOLockLock(lock);
   for (;;) {
-    while (!changed) IOLockSleep(lock, &changed, THREAD_UNINT);
+    waitForChange();
     uint32_t goal = dark ? static_cast<uint32_t>(BACKLIGHT_OFF) : target, level = current && !dark ? backlight_fade(from, goal, microseconds() - begun, period) : goal;
     if (level == goal) changed = false;
     bool different = level != current && failures < failureLimit;
+    const uint64_t before = microseconds();
+    if (different && !phase.open) phase = {true, current, before, before, 0, 0};
     IOLockUnlock(lock);
     dsi_result result = different && !simulated ? sendLevel(level, sent < 4) : DSI_OK;
+    if (different) {
+      phase.last = microseconds();
+      phase.sent++;
+      phase.slowest = max(phase.slowest, phase.last - before);
+    }
     if (different && !simulated) failures = result == DSI_OK ? 0 : failures + 1;
     if (failures == failureLimit) { LOG("the panel does not accept commands, giving up"); failures++; }
     if (different && result == DSI_OK) sent++;
@@ -240,6 +264,7 @@ IOReturn Gts7lBacklight::setProperties(OSObject *properties) {
     uint64_t length = fade ? (static_cast<uint64_t>(fade->unsigned32BitValue()) * 1000000) >> 16 : 0;
     if (show) LOG("request %llu: brightness %lld%s, fade %llu ms, now %u, %llu sent", requests, inNits ? value >> 16 : value, inNits ? " nits" : "", length / 1000, current, sent);
     from = current;
+    asked = value;
     target = inNits ? backlight_level_for_nits(value) : backlight_level(value);
     if (target > BACKLIGHT_MIN) dark = false;   // 系统已经要亮屏，不等第一帧画面
     begun = microseconds();
