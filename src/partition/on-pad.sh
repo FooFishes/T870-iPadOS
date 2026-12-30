@@ -118,7 +118,11 @@ sound() {
 }
 
 [ "$(blockdev --getsize64 "$disk")" = "$DISK_BYTES" ] || stop "磁盘大小不对"
-[ "$(blockdev --getsize64 "$user")" = "$USER_BYTES" ] || stop "userdata 大小不对"
+if [ "$(blockdev --getsize64 "$user")" != "$USER_BYTES" ]; then
+  # 重启以后内核用的就是新的大小，这时没有什么可做的，也不能再用原来的大小去核对
+  [ "$(state primary) $(state backup)" != "new new" ] || stop "这套分区表已经生效，不用再运行。文件系统这次没有检查"
+  stop "userdata 大小不对"
+fi
 # 分区要在这个磁盘上，而且从方案里的位置开始（内核以 512 字节为单位）
 parent=$(readlink -f "$kernel")
 parent=${parent%/*}

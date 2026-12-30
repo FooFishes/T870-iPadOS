@@ -6,6 +6,8 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 work=$(mktemp -d /var/tmp/partition.XXXXXX) loop=
 clean() { mountpoint -q "$work/data" && umount -R "$work/data"; [ -z "$loop" ] || losetup -d "$loop"; rm -rf "$work"; }
 trap clean EXIT
+# 刚写完时系统可能还在看这些分区，稍等再试
+reread() { for _ in $(seq 20); do blockdev --rereadpt "$loop" 2> /dev/null && { sleep 1; return; }; sleep 0.5; done; fail "不能重新读分区表"; }
 fail() { echo "失败：$*"; exit 1; }
 
 last=$(python3 -c 'import struct,sys; print(struct.unpack_from("<Q", open(sys.argv[1],"rb").read(), 4096+32)[0])' "$1")
@@ -13,7 +15,7 @@ truncate -s $(((last + 1) * 4096)) "$work/disk"
 loop=$(losetup -f --show -P -b 4096 "$work/disk")
 dd if="$1" of="$loop" bs=4096 conv=notrunc,fsync status=none
 dd if="$2" of="$loop" bs=4096 seek=$((last - 4)) conv=notrunc,fsync status=none
-blockdev --rereadpt "$loop"; sleep 1
+reread
 user=${loop}p35
 # 其他分区开头写入标记，最后确认没有被改动
 for n in $(seq 34); do echo "partition $n" | dd of="${loop}p$n" bs=4096 conv=sync,fsync status=none; done
@@ -52,9 +54,12 @@ step table > /dev/null && fail "挂载时允许改分区表"
 umount "$work/data"
 # 只写了备份就断开的样子，再运行一次要能接着写完
 dd if=backup.after of="$loop" bs=4096 seek=$((last - 4)) conv=notrunc,fsync status=none
-step table | grep "上次没有写完" || fail "没有认出写到一半的分区表"
-step table | grep "这次没有写入" || fail "写完以后没有认出来"
-blockdev --rereadpt "$loop"; sleep 1
+table=$(step table) || fail "没有接着写完：$table"
+[[ $table = *上次没有写完* ]] || fail "没有认出写到一半的分区表：$table"
+# 模拟磁盘在写完以后自己重新读了分区表，相当于已经重启
+table=$(step table) && fail "已经生效以后还能再做一次：$table"
+[[ $table = *已经生效* ]] || fail "写完以后没有认出来：$table"
+reread
 sgdisk -v "$loop" | grep -q 'No problems found' || fail "sgdisk 认为分区表有问题"
 fsck.f2fs --dry-run "$user" > fsck.txt 2>&1 || { tail -20 fsck.txt; fail "fsck 报告问题"; }
 [ "$(marks)" = "$before" ] || fail "其他分区被改动"

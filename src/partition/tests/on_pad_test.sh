@@ -146,6 +146,8 @@ test_interrupted() { # 上次写到一半
   prepare; eval "$written"; blocks 596; try table 1 "两份都已经写好，文件系统大一块"; says "^分区表：.*没有写入"; says "^文件系统：没有通过"
   prepare; eval "$written"; FSCK=1 try table 1 "两份都已经写好，fsck 报告错误"; says "^文件系统：没有通过"
   prepare; eval "$written"; mount_at x /data 8:3 rw; try table 1 "两份都已经写好，userdata 又挂载了"; says "^文件系统：没有通过"
+  prepare; eval "$written"; truncate -s $(($(stat -c %s dev/sda3) - 4096)) dev/sda3; try table 1 "已经生效，userdata 是新的大小"; says "已经生效"; says "文件系统这次没有检查"
+  prepare; truncate -s $(($(stat -c %s dev/sda3) - 4096)) dev/sda3; stops "userdata 不是制定方案时的大小"; says "大小不对"
   prepare; put backup other/backup.after 5; stops "备份是另一套方案的"
   prepare; put primary plan/primary.after 6; stops "主表是新的，备份却是原来的"
   prepare; printf x | dd of=dev/sda bs=4096 seek=4 conv=notrunc status=none; stops "主表有别的改动"
