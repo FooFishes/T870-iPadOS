@@ -6,11 +6,12 @@
 enum {
   SSID = 1, AUTH_TYPE = 2, CHANNEL = 4, POWERSAVE = 5, TXPOWER = 7, RATE = 8, BSSID = 9, SCAN = 10, SCAN_RESULT = 11, CARD_CAPS = 12, STATE = 13,
   PHY_MODE = 14, OP_MODE = 15, RSSI = 16, NOISE = 17, POWER = 19, ASSOCIATE = 20, ASSOCIATE_RESULT = 21, DISASSOCIATE = 22, SUPPORTED_CHANNELS = 27,
-  DRIVER_VERSION = 43, HARDWARE_VERSION = 44, COUNTRY = 51, SCANCACHE_CLEAR = 90, CURRENT_NETWORK = 103, CHANNELS_INFO = 207, HW_SUPPORTED_CHANNELS = 254, ABORT_SCAN = 382,
+  DRIVER_VERSION = 43, HARDWARE_VERSION = 44, COUNTRY = 51, SCANCACHE_CLEAR = 90, CURRENT_NETWORK = 103, RSSI_BOUNDS = 106, CHANNELS_INFO = 207, HW_SUPPORTED_CHANNELS = 254, ABORT_SCAN = 382,
 };
 enum { E_IO = 5, E_BUSY = 16, E_INVALID = 22, E_DOWN = 50, E_NOT_CONNECTED = 57, E_UNSUPPORTED = 102 };
 enum { FLAG_20MHZ = 2, FLAG_2GHZ = 8, FLAG_5GHZ = 0x10, FLAG_ACTIVE = 0x80 };
 enum { AUTH_OPEN = 1, WPA_PSK = 2, WPA2_PSK = 8, STATION = 1, MODES = 0x1be };   // 自动以外的 a、b、g、n、ac、ax
+enum { JOIN_PRIVATE_ADDRESS = 1 << 3 };                               // struct join 的 flags
 enum { KEY_PASSPHRASE = 10, IE_BYTES = 1024, MOST_CHANNELS = 400 };
 
 struct channel { uint32_t version, number, flags; };
@@ -49,10 +50,10 @@ struct join {
   uint32_t key_version, key_length, key_type, key_index;
   uint8_t key[0xcc - 0x48];
   uint16_t ie_length;
-  uint8_t ie[0x1d4 - 0xce];
-  uint32_t pmk_length;
-  uint8_t pmk[32];
-  uint8_t rest[0x358 - 0x1f8];
+  uint8_t ie[0x1d0 - 0xce];
+  uint32_t flags, pmk_length;
+  uint8_t pmk[32], unused3[4], address[6];                            // address：系统为这个网络生成并记住的私有地址
+  uint8_t rest[0x358 - 0x202];
 };
 struct channels_info {
   uint32_t version, unused[2];
@@ -67,7 +68,7 @@ AT(network, rates, 0x24); AT(network, ssid, 0x61); AT(network, age, 0x84); AT(ne
 AT(scan, scan_type, 0x34); AT(scan, channels, 0x48); AT(scan, flags, 0x1308); AT(scan, ssids, 0x1318); _Static_assert(sizeof(struct scan) == 5520, "");
 AT(channels_info, count, 0xc); AT(channels_info, number, 0x32e); AT(channels_info, radar, 0x64e); AT(channels_info, wide80, 0xafe); AT(channels_info, bitmap, 0x12d0); AT(channels_info, band6, 0x1aa0);
 _Static_assert(sizeof(struct channels_info) == 10016, "");
-AT(join, ssid, 0x10); AT(join, bssid, 0x30); AT(join, key, 0x48); AT(join, ie, 0xce); AT(join, pmk, 0x1d8); _Static_assert(sizeof(struct join) == 856, "");
+AT(join, ssid, 0x10); AT(join, bssid, 0x30); AT(join, key, 0x48); AT(join, ie, 0xce); AT(join, flags, 0x1d0); AT(join, pmk, 0x1d8); AT(join, address, 0x1fc); _Static_assert(sizeof(struct join) == 856, "");
 
 // 请求可能来自不同的线程。这些值各自独立，读到旧值也没有害处
 static int next_network;                                              // 系统一项一项地取扫描结果，这是下一项
@@ -177,6 +178,11 @@ int wifi_system_get(struct wifi_request *request) {
     return up ? answer(request, &signal, sizeof(signal)) : E_NOT_CONNECTED;
   }
   case RATE: return up ? value(request, status.tx_rate_100kbps / 10) : E_NOT_CONNECTED;
+  // 最弱、最强和自动加入的门槛。缺少时系统的门槛是 7 dBm，已知的网络永远不会自动加入
+  case RSSI_BOUNDS: {
+    static const int32_t bounds[4] = {1, -90, -30, -80};
+    return answer(request, bounds, sizeof(bounds));
+  }
   case STATE: {
     static const uint32_t states[] = {[NW_STA_OFF] = 0, [NW_STA_IDLE] = 0, [NW_STA_SCANNING] = 1, [NW_STA_AUTH] = 2, [NW_STA_ASSOC] = 3, [NW_STA_KEYS] = 3, [NW_STA_UP] = 4};
     const uint32_t now[2] = {1, status.state <= NW_STA_UP ? states[status.state] : 0};
@@ -246,6 +252,7 @@ static int join(const struct join *wanted) {
     } else return E_INVALID;
   } else if (wanted->upper || wanted->lower != AUTH_OPEN || wanted->key_length) return E_UNSUPPORTED;
   wifi_system_lost(0);                                                // 换网络时先离开原来的
+  wifi_system_address(wanted->flags & JOIN_PRIVATE_ADDRESS && (wanted->address[0] & 3) == 2 ? wanted->address : NULL);
   const int result = nw_wifi_connect(wanted->ssid, wanted->ssid_length, NULL, length ? password : NULL, length);
   for (volatile char *at = password; at < password + sizeof(password); at++) *at = 0;
   return result ? E_BUSY : 0;

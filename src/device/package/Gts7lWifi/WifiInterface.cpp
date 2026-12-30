@@ -43,7 +43,7 @@ struct Request { char name[16]; uint32_t type, value, length, unused; user_addr_
 static_assert(sizeof(Request) == 40);
 
 ifnet_t card;
-uint8_t hardwareAddress[addressBytes];
+uint8_t hardwareAddress[addressBytes], currentAddress[addressBytes];
 bool linked;
 
 // ---- 数据 ----
@@ -263,6 +263,15 @@ extern "C" void wifi_system_event(uint32_t code, const void *data, size_t length
   kev_post_msg(&event);
 }
 
+extern "C" void wifi_system_address(const uint8_t *address) {
+  if (!address) address = hardwareAddress;
+  wifi_card_address(address);
+  if (card && memcmp(currentAddress, address, addressBytes)) {
+    memcpy(currentAddress, address, addressBytes);
+    LOG("%s address: %d", address == hardwareAddress ? "own" : "private", ifnet_set_lladdr(card, address, addressBytes));
+  }
+}
+
 extern "C" void wifi_system_link(int up) {
   if (!card || linked == !!up) return;
   linked = up;
@@ -277,6 +286,7 @@ void wifi::handlers(struct nw_wifi_events *events) {
 
 void wifi::publish(const uint8_t *address) {
   memcpy(hardwareAddress, address, addressBytes);
+  memcpy(currentAddress, address, addressBytes);
   thread_t thread;
   if (kernel_thread_start(publishServices, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }

@@ -106,6 +106,27 @@ static int start_station(void) {
   return result;
 }
 
+// ---- 网卡地址 ----
+
+// 地址只能在接口关闭时更换。组件每次加入网络前都会关闭再打开接口，所以在打开之前更换。
+// 设置和更换在不同的线程上，6 个字节合成一个数一次写完
+static u64 wanted_address;
+void wifi_card_address(const u8 *address) { __atomic_store_n(&wanted_address, ether_addr_to_u64(address), __ATOMIC_RELEASE); }
+static int before_open(struct notifier_block *self, unsigned long event, void *data) {
+  struct net_device *dev = netdev_notifier_info_to_dev(data);
+  const u64 wanted = __atomic_load_n(&wanted_address, __ATOMIC_ACQUIRE);
+  (void)self;
+  if (event != NETDEV_PRE_UP || !wanted || ether_addr_to_u64(dev->dev_addr) == wanted) return NOTIFY_DONE;
+  struct sockaddr address = {.sa_family = dev->type};
+  u64_to_ether_addr(wanted, (u8 *)address.sa_data);
+  const int result = dev->netdev_ops->ndo_set_mac_address(dev, &address);
+  if (result) lx_log(4, "the address was not changed: %d", result);
+  return NOTIFY_DONE;
+}
+static struct notifier_block open_notifier = {.notifier_call = before_open};
+static int watch_card(void) { return register_netdevice_notifier(&open_notifier); }
+static void unwatch_card(void) { unregister_netdevice_notifier(&open_notifier); }
+
 // ---- 启动和运行 ----
 
 static int start_transport(void) { return mhi_init_hook(); }
@@ -114,6 +135,7 @@ static const struct { const char *name; int (*start)(void); void (*stop)(void); 
   {"interface", nw_mainline_init, NULL},
   {"cfg80211", lx_init_cfg80211_init, lx_exit_cfg80211_exit},
   {"station", start_station, NULL},
+  {"address", watch_card, unwatch_card},
   {"mac80211", lx_init_ieee80211_init, lx_exit_ieee80211_exit},
   {"MHI", start_transport, NULL},
   {"QRTR", nw_qrtr_mhi_register, nw_qrtr_mhi_unregister},

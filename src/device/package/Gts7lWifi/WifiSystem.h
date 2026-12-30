@@ -28,6 +28,7 @@ void wifi_system_lost(int reason);
 // 由使用者提供
 void wifi_system_event(uint32_t code, const void *data, size_t length);
 void wifi_system_link(int up);                                         // 网络接口应当报告的连接状态
+void wifi_system_address(const uint8_t *address);                      // 下次连接使用的网卡地址，NULL 表示原来的
 int wifi_system_channel(int index, struct wifi_channel *channel);      // 0 表示有这一项
 int wifi_system_country(uint8_t code[2]);                              // 0 表示知道所在国家
 #ifdef __cplusplus

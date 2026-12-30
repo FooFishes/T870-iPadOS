@@ -34,6 +34,8 @@ int wifi_system_channel(int index, struct wifi_channel *channel) {
 static const char *country = NULL;
 int wifi_system_country(uint8_t code[2]) { if (!country) return -1; memcpy(code, country, 2); return 0; }
 void wifi_system_link(int up) { link_up = up; }
+static uint8_t address[6];
+void wifi_system_address(const uint8_t *wanted) { if (wanted) memcpy(address, wanted, 6); else memset(address, 0, 6); }
 void wifi_system_event(uint32_t code, const void *data, size_t length) {
   events[event_count].code = code; events[event_count].length = length;
   if (length) memcpy(events[event_count].data, data, length);
@@ -108,6 +110,14 @@ static void joining(void) {
   join[0x1d4] = 32; for (int i = 0; i < 32; i++) join[0x1d8 + i] = (uint8_t)(i * 9 + 1);
   CHECK(ask(1, 20, join, 856) == 0 && password_length == 64 && !memcmp(password, "010a131c", 8) && !memcmp(password + 62, "18", 2));
   CHECK(joins == 2 && event_count == 0);
+  static const uint8_t own[6] = {0x82, 1, 2, 3, 4, 5};
+  CHECK(!memcmp(address, "\0\0\0\0\0", 6));                       // 没有标记时用网卡自己的地址
+  memcpy(join + 0x1fc, own, 6); CHECK(ask(1, 20, join, 856) == 0 && !memcmp(address, "\0\0\0\0\0", 6));
+  join[0x1d0] = 8; CHECK(ask(1, 20, join, 856) == 0 && !memcmp(address, own, 6));
+  join[0x1fc] = 0x81; CHECK(ask(1, 20, join, 856) == 0 && !memcmp(address, "\0\0\0\0\0", 6));   // 组播地址不能用
+  join[0x1fc] = 0x80; CHECK(ask(1, 20, join, 856) == 0 && !memcmp(address, "\0\0\0\0\0", 6));
+  joins = 2;
+  CHECK(ask(0, 106, NULL, 16) == 0 && word(box, 0) == 1 && (int32_t)word(box, 12) == -80 && ask(0, 106, NULL, 15) == 22);
   status.state = NW_STA_UP; status.signal_dbm = -47; status.freq_mhz = 5180; status.tx_rate_100kbps = 8667; memcpy(status.bssid, air[0].bssid, 6);
   wifi_system_joined(NW_RES_OK);
   CHECK(link_up && event_count == 4 && events[0].code == 2 && events[1].code == 3 && events[2].code == 9 && !events[2].length);
