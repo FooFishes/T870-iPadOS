@@ -1,4 +1,5 @@
 #include "CameraService.h"
+#include "Turns.h"
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
@@ -15,11 +16,11 @@ IOBufferMemoryDescriptor *buffers[CAMERA_BUFFERS];
 camera_frame latest;                 // sequence 为 0 表示还没有
 uint32_t taken, dropped;             // 插件已经取走的编号；没有被取走就被新画面替换的数量
 int held = -1;                       // 插件正在读的缓冲区
-bool streaming;
+turns turn;                          // 谁在使用，见 Turns.h。状态改变时唤醒在 turn 上睡眠的线程
+bool failed;                         // 画面的来源已经放弃
 volatile bool wasLive;               // 用过真正的镜头，见 gts7l_camera_was_live
-OSObject *owner;                     // 正在使用相机的客户端
 uint32_t lines;                      // 插件写进日志的行数，防止它把日志写满
-constexpr uint32_t lineLimit = 2000;
+constexpr uint32_t lineLimit = 2000, ordinaryLines = 1700;        // 剩下的留给要紧的行
 
 uint32_t largestBuffer() {
   uint32_t most = 0;
@@ -27,54 +28,86 @@ uint32_t largestBuffer() {
   return most;
 }
 
-IOReturn start(OSObject *client, uint32_t stream) {
+// 启动和停止都要几十毫秒，做的时候放开锁，所以先在 turn 里登记，别人看到之后会等
+void changed() {
+  IOLockWakeup(frameLock, &turn, false);
+  IOLockWakeup(frameLock, &latest, false);
+}
+
+// closed 由调用者的连接持有，关闭之后不再接受启动，否则没有人来停止
+IOReturn start(OSObject *client, const bool *closed, uint32_t stream, uint64_t *number) {
   if (stream >= info.streams) return kIOReturnBadArgument;
   IOLockLock(frameLock);
-  IOReturn result = kIOReturnExclusiveAccess;
-  if (!streaming) {
-    result = camera_allocate(buffers, largestBuffer()) ? kIOReturnSuccess : kIOReturnNoMemory;
-    if (!result) { latest = {}; taken = dropped = 0; held = -1; streaming = true; owner = client; }
+  turn_answer answer = TURN_NO;
+  while (!*closed && (answer = turn_start(&turn, client)) == TURN_WAIT)
+    if (IOLockSleep(frameLock, &turn, THREAD_ABORTSAFE) != THREAD_AWAKENED) break;
+  if (answer != TURN_GO) {
+    const bool gone = *closed;
+    IOLockUnlock(frameLock);
+    return gone ? kIOReturnNotOpen : answer == TURN_WAIT ? kIOReturnAborted : kIOReturnExclusiveAccess;
   }
+  *number = turn.number;
+  latest = {};
+  taken = dropped = 0;
+  held = -1;
+  failed = false;
+  IOReturn result = camera_allocate(buffers, largestBuffer()) ? kIOReturnSuccess : kIOReturnNoMemory;
   IOLockUnlock(frameLock);
-  if (result) return result;
-  if (source == &sensorCamera) wasLive = true;
-  result = source->start(stream, buffers);
-  LOG("camera %u started: %x", stream, result);
-  if (result) { IOLockLock(frameLock); streaming = false; owner = nullptr; IOLockUnlock(frameLock); }
+  if (!result) {
+    if (source == &sensorCamera) wasLive = true;
+    result = source->start(stream, buffers);
+  }
+  LOG("camera %u started: %x, number %llu", stream, result, *number);
+  IOLockLock(frameLock);
+  turn_started(&turn, !result);
+  changed();
+  IOLockUnlock(frameLock);
   return result;
 }
 
-void stop(OSObject *client) {
+// 返回时，这次采集已经完全停下
+IOReturn stop(OSObject *client, uint32_t number) {
   IOLockLock(frameLock);
-  const bool mine = streaming && owner == client;
-  if (mine) streaming = false;
-  IOLockWakeup(frameLock, &latest, false);
+  turn_answer answer;
+  while ((answer = turn_stop(&turn, client, number)) == TURN_WAIT) IOLockSleep(frameLock, &turn, THREAD_UNINT);
+  if (answer == TURN_GO) IOLockWakeup(frameLock, &latest, false);          // 正在等画面的线程马上返回
   IOLockUnlock(frameLock);
-  if (!mine) return;
+  if (answer != TURN_GO) return kIOReturnSuccess;
   source->stop();
   IOLockLock(frameLock);
-  LOG("camera stopped after %u frames, %u dropped", latest.sequence, dropped);
-  owner = nullptr;
+  LOG("camera stopped after %u frames, %u dropped, number %u", latest.sequence, dropped, turn.number);
+  held = -1;
+  turn_stopped(&turn);
+  changed();
   IOLockUnlock(frameLock);
+  return kIOReturnSuccess;
 }
 
-IOReturn waitFrame(camera_frame *out) {
+IOReturn waitFrame(OSObject *client, uint32_t number, camera_frame *out) {
   uint64_t deadline;
   clock_interval_to_deadline(1, kSecondScale, &deadline);
   IOLockLock(frameLock);
-  held = -1;
-  while (streaming && latest.sequence == taken)
+  // 睡眠时可能已经换成别的采集，所以每次醒来都重新核对，不是自己的就不碰下面的状态
+  if (turn_running(&turn, client, number)) held = -1;
+  while (turn_running(&turn, client, number) && latest.sequence == taken && !failed)
     if (IOLockSleepDeadline(frameLock, &latest, deadline, THREAD_ABORTSAFE) != THREAD_AWAKENED) break;
-  const bool fresh = streaming && latest.sequence != taken;
+  const bool on = turn_running(&turn, client, number), fresh = on && latest.sequence != taken, over = failed;
   if (fresh) {
     taken = latest.sequence;
     held = static_cast<int>(latest.buffer);
     *out = latest;
     out->dropped = dropped;
   }
-  const bool on = streaming;
   IOLockUnlock(frameLock);
-  return fresh ? kIOReturnSuccess : on ? kIOReturnTimeout : kIOReturnNotOpen;
+  return fresh ? kIOReturnSuccess : !on ? kIOReturnNotOpen : over ? kIOReturnNotResponding : kIOReturnTimeout;
+}
+
+IOReturn setExposure(OSObject *client, uint32_t number, uint32_t exposureLines, uint32_t gain) {
+  IOLockLock(frameLock);
+  const bool on = turn_running(&turn, client, number);
+  if (on) source->exposure(exposureLines, gain);                           // 只记下数值，不访问硬件
+  IOLockUnlock(frameLock);
+  return on ? kIOReturnSuccess : kIOReturnNotOpen;
 }
 }  // namespace
 
@@ -105,23 +138,41 @@ void camera_frame_done(uint32_t buffer, uint64_t hostTime, uint32_t exposure, ui
   IOLockUnlock(frameLock);
 }
 
+void camera_source_failed() {
+  IOLockLock(frameLock);
+  failed = true;
+  IOLockWakeup(frameLock, &latest, false);
+  IOLockUnlock(frameLock);
+}
+
 class Gts7lCameraClient : public IOUserClient {
   OSDeclareDefaultStructors(Gts7lCameraClient)
+  bool closed = false;                                   // 由 frameLock 保护
 public:
-  IOReturn clientClose() override { ::stop(this); terminate(); return kIOReturnSuccess; }
+  IOReturn clientClose() override {
+    IOLockLock(frameLock);
+    closed = true;
+    changed();                                           // 还在排队等启动的线程不用再等
+    IOLockUnlock(frameLock);
+    ::stop(this, 0);
+    terminate();
+    return kIOReturnSuccess;
+  }
   IOReturn clientDied() override { return clientClose(); }
   IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *, OSObject *, void *) override {
     switch (selector) {
     case CAMERA_LOG: {
       if (!a->structureInput || !a->structureInputSize || a->structureInputSize >= CAMERA_LOG_BYTES) return kIOReturnBadArgument;
       char text[CAMERA_LOG_BYTES];
-      const uint32_t size = a->structureInputSize, n = OSIncrementAtomic(&lines);
-      if (n >= lineLimit) return kIOReturnSuccess;
+      const uint32_t size = a->structureInputSize;
+      const bool important = a->scalarInputCount && a->scalarInput[0];
+      if (lines >= (important ? lineLimit : ordinaryLines)) return kIOReturnSuccess;
+      const uint32_t n = static_cast<uint32_t>(OSIncrementAtomic(&lines));
       memcpy(text, a->structureInput, size);
       text[size] = 0;
       for (uint32_t i = 0; i < size; i++) if (text[i] < 32 || text[i] > 126) text[i] = '?';
       IOLog("camera plug-in: %.235s\n", text);           // 内核日志一行最多 256 字节，超出时连换行也会丢，后面的内容就接在同一行上
-      if (n == lineLimit - 1) LOG("the plug-in wrote %u lines, no more", lineLimit);
+      if (n == ordinaryLines - 1) LOG("the plug-in wrote %u lines, only important ones from here", ordinaryLines);
       return kIOReturnSuccess;
     }
     case CAMERA_INFO:
@@ -129,24 +180,26 @@ public:
       memcpy(a->structureOutput, &info, sizeof(info));
       return kIOReturnSuccess;
     case CAMERA_START:
-      return a->scalarInputCount == 1 ? ::start(this, static_cast<uint32_t>(a->scalarInput[0])) : kIOReturnBadArgument;
+      if (a->scalarInputCount != 1 || a->scalarOutputCount != 1 || a->scalarInput[0] >= CAMERA_STREAMS) return kIOReturnBadArgument;
+      return ::start(this, &closed, static_cast<uint32_t>(a->scalarInput[0]), a->scalarOutput);
     case CAMERA_STOP:
-      ::stop(this);
-      return kIOReturnSuccess;
+      return numbered(a, 1) ? ::stop(this, static_cast<uint32_t>(a->scalarInput[0])) : kIOReturnBadArgument;
     case CAMERA_WAIT: {
-      if (owner != this) return kIOReturnNotOpen;
-      if (!a->structureOutput || a->structureOutputSize != sizeof(camera_frame)) return kIOReturnBadArgument;
+      if (!numbered(a, 1) || !a->structureOutput || a->structureOutputSize != sizeof(camera_frame)) return kIOReturnBadArgument;
       camera_frame frame = {};
-      const IOReturn result = waitFrame(&frame);
+      const IOReturn result = waitFrame(this, static_cast<uint32_t>(a->scalarInput[0]), &frame);
       memcpy(a->structureOutput, &frame, sizeof(frame));
       return result;
     }
     case CAMERA_EXPOSURE:
-      if (owner != this || a->scalarInputCount != 2 || a->scalarInput[0] > 0xffff || a->scalarInput[1] > 0xffff) return kIOReturnBadArgument;
-      source->exposure(static_cast<uint32_t>(a->scalarInput[0]), static_cast<uint32_t>(a->scalarInput[1]));
-      return kIOReturnSuccess;
+      if (!numbered(a, 3) || a->scalarInput[1] > 0xffff || a->scalarInput[2] > 0xffff) return kIOReturnBadArgument;
+      return setExposure(this, static_cast<uint32_t>(a->scalarInput[0]), static_cast<uint32_t>(a->scalarInput[1]), static_cast<uint32_t>(a->scalarInput[2]));
     }
     return kIOReturnUnsupported;
+  }
+  // 第一个数是采集的编号，不能是 0（在 Turns.h 里表示任意一次）
+  static bool numbered(const IOExternalMethodArguments *a, uint32_t count) {
+    return a->scalarInputCount == count && a->scalarInput[0] && a->scalarInput[0] <= UINT32_MAX;
   }
   IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override {
     if (type >= CAMERA_BUFFERS) return kIOReturnBadArgument;
@@ -217,14 +270,17 @@ static void nameChip() {
 
 bool camera_publish(const CameraSource *wanted) {
   if (source) return false;
+  info.abi = CAMERA_ABI;
+  wanted->describe(&info);
+  // 没有镜头时不能登记：系统会以为有相机，应用打开后却什么也得不到
+  if (!info.streams) { LOG("%s: no usable camera, nothing published", wanted->name); return false; }
   frameLock = IOLockAlloc();
   auto *service = OSTypeAlloc(AppleH13CamIn);
   if (!frameLock || !service || !service->init()) return false;
   source = wanted;
-  info.abi = CAMERA_ABI;
-  source->describe(&info);
   PE_parse_boot_argn("gts7l-camera-video", &info.video, sizeof(info.video));
-  if (info.streams) describeHardware();
+  PE_parse_boot_argn("gts7l-camera-log", &info.log, sizeof(info.log));
+  describeHardware();
   if (info.video) nameChip();
   // 沙盒只允许 mediaserverd 打开苹果的相机服务，这个名字的服务在它的名单之外（IOUserClient.cpp 的 native_sandbox_grant）
   // 测试程序（check/Check.c）也要打开它，用来写日志

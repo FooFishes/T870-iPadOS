@@ -3,12 +3,16 @@
 #include "Apple.h"
 #include "../CameraAbi.h"
 
-bool link_open(void);                          // 只做一次，之后直接返回结果
+bool link_open(void);                          // 成功之后直接返回。服务还没有准备好时返回假，下次再试
 const struct camera_info *link_info(void);
 // 写进内核日志。相同的行只在第 1、2、4、8…… 次写，后面注明次数：应用不停重试时，否则几秒就会用完内核允许的行数。返回这次是否写了
 bool link_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
-int link_start(uint32_t stream);
-void link_stop(void);
-int link_wait(struct camera_frame *frame);
-void link_exposure(uint32_t lines, uint32_t gain);
+// 同上，但内核日志快满时仍然写得进去。只用于失败的原因和每次使用的结论
+bool link_error(const char *format, ...) __attribute__((format(printf, 1, 2)));
+// number 是这次采集的编号，见 CameraAbi.h。带着过期的编号来停止，什么也不会发生
+int link_start(uint32_t stream, uint32_t *number);
+void link_stop(uint32_t number);
+enum { LINK_NOTHING_YET = (int)0xe00002d6 };   // kIOReturnTimeout。其他错误都表示不会再有画面
+int link_wait(uint32_t number, struct camera_frame *frame);
+void link_exposure(uint32_t number, uint32_t lines, uint32_t gain);
 const uint8_t *link_buffer(uint32_t index);

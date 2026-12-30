@@ -5,16 +5,18 @@
 #pragma once
 #include <stdint.h>
 
-enum { CAMERA_ABI = 3, CAMERA_BUFFERS = 4, CAMERA_STREAMS = 3, CAMERA_LOG_BYTES = 480 };
+enum { CAMERA_ABI = 4, CAMERA_BUFFERS = 4, CAMERA_STREAMS = 3, CAMERA_LOG_BYTES = 480 };
 
 // IOConnectCallMethod 的编号
+// CAMERA_START 给出这次采集的编号，之后的调用都带上它：两个镜头共用一个连接，只看是谁打开的，迟到的停止会停掉下一次采集
 enum camera_call {
-  CAMERA_LOG,        // 入：一行文字。写进内核日志，因为 mediaserverd 自己的日志在没有调试线时看不到
+  CAMERA_LOG,        // 入：一行文字；可以另加一个数 1，表示这一行很要紧，行数用完时仍有余地。写进内核日志，因为 mediaserverd 自己的日志在没有调试线时看不到
   CAMERA_INFO,       // 出：struct camera_info
-  CAMERA_START,      // 入：第几个镜头
-  CAMERA_STOP,
-  CAMERA_WAIT,       // 出：struct camera_frame。等下一帧，最多 1 秒。返回的缓冲区在下一次调用之前不会被改写
-  CAMERA_EXPOSURE,   // 入：曝光行数、模拟增益（以 32 为 1 倍）
+  CAMERA_START,      // 入：第几个镜头。出：编号。前一次还没有停完时等它停完
+  CAMERA_STOP,       // 入：编号。返回时硬件已经停下。编号已经过期时什么也不做
+  CAMERA_WAIT,       // 入：编号。出：struct camera_frame。等下一帧，最多 1 秒。返回的缓冲区在下一次调用之前不会被改写。
+                     // kIOReturnTimeout：暂时没有；其他错误表示不会再有了，例如接收端重启几次都不成功（kIOReturnNotResponding）
+  CAMERA_EXPOSURE,   // 入：编号、曝光行数、模拟增益（以 32 为 1 倍）
 };
 
 enum camera_position { CAMERA_BACK = 1, CAMERA_FRONT = 2 };
@@ -36,6 +38,7 @@ struct camera_stream {
 struct camera_info {
   uint32_t abi, streams;
   uint32_t video;                     // 启动参数 gts7l-camera-video，见 plugin/Encoder.c
+  uint32_t log;                       // 启动参数 gts7l-camera-log，见 plugin/Watch.c
   struct camera_stream stream[CAMERA_STREAMS];
 };
 

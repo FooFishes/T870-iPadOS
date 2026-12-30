@@ -29,7 +29,17 @@ static void device_finalize(CMBaseObjectRef object) {
   pthread_mutex_destroy(&d->lock);
   link_log("device released");
 }
-static OSStatus device_invalidate(CMBaseObjectRef object) { (void)object; return 0; }
+// 系统放弃这个设备（例如收到断流的通知）时，不一定先停止每个镜头
+static OSStatus device_invalidate(CMBaseObjectRef object) {
+  struct device *d = storage(object);
+  pthread_mutex_lock(&d->lock);
+  CFTypeRef streams = CFDictionaryGetValue(d->values.current, CFSTR("StreamArray"));
+  if (streams) CFRetain(streams);
+  pthread_mutex_unlock(&d->lock);
+  for (CFIndex i = 0; streams && i < CFArrayGetCount(streams); i++) stream_stop((CMBaseObjectRef)CFArrayGetValueAtIndex(streams, i));
+  if (streams) CFRelease(streams);
+  return 0;
+}
 static CFStringRef device_describe(CMBaseObjectRef object) { (void)object; return CFRetain(CFSTR("T870 camera")); }
 // 只有一个使用者，不需要争用
 static OSStatus control(CMBaseObjectRef object, CFArrayRef streams, CFTypeRef options) { (void)object; (void)streams; (void)options; return 0; }
@@ -51,7 +61,7 @@ __attribute__((visibility("default"))) OSStatus H13ISPCaptureDeviceCreate(CFAllo
 
   CMBaseObjectRef object = NULL;
   OSStatus status = CMDerivedObjectCreate(allocator, &table, FigCaptureDeviceGetClassID(), &object);
-  if (status) { link_log("device object failed (%d)", (int)status); return status; }
+  if (status) { link_error("device object failed (%d)", (int)status); return status; }
   struct device *d = storage(object);
   pthread_mutex_init(&d->lock, NULL);
   values_init(&d->values, "device");
@@ -59,14 +69,21 @@ __attribute__((visibility("default"))) OSStatus H13ISPCaptureDeviceCreate(CFAllo
   for (uint32_t i = 0; i < info->streams; i++) {
     CMBaseObjectRef stream = NULL;
     const OSStatus made = stream_create(i, &stream);
-    if (made) { link_log("stream %u failed (%d)", i, (int)made); status = made; continue; }
+    if (made) { link_error("stream %u failed (%d)", i, (int)made); status = made; continue; }
     CFArrayAppendValue(streams, stream);
     CFRelease(stream);
   }
+  const CFIndex count = CFArrayGetCount(streams);
   values_add(&d->values, CFSTR("StreamArray"), CFSTR("Collection"), CFSTR("ReadOnly"), streams);
   values_add(&d->values, CFSTR("Clock"), CFSTR("Clock"), CFSTR("ReadOnly"), CMClockGetHostTimeClock());
   CFRelease(streams);
+  if (!count) {                                // 没有镜头的设备对系统没有用处，应用只会一直等。下次打开时会重新创建
+    CFRelease(object);
+    status = status ? status : kCMBaseObjectError_ValueNotAvailable;
+    link_error("device NOT created, no camera of %u works (%d)", info->streams, (int)status);
+    return status;
+  }
   *out = object;
-  link_log("device created");
+  link_log("device created, %ld of %u cameras", (long)count, info->streams);
   return 0;
 }

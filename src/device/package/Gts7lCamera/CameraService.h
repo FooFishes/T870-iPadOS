@@ -15,11 +15,12 @@ struct CameraSource {
   void (*exposure)(uint32_t lines, uint32_t gain);
 };
 
-bool camera_publish(const CameraSource *source);
+bool camera_publish(const CameraSource *source);     // 一个镜头也没有时不登记，返回假
 
 // 画面来源用下面两个函数轮换缓冲区。next 给出可以写的那个，busy 是除此之外还不能动的（硬件已经排队的），没有时填 -1
 int camera_next_buffer(int busy);
 void camera_frame_done(uint32_t buffer, uint64_t hostTime, uint32_t exposure, uint32_t gain, uint32_t rowBytes);
+void camera_source_failed();                         // 不会再有画面了。使用者会收到错误，然后来停止
 // 分配 CAMERA_BUFFERS 个缓冲区。已经有的不动
 bool camera_allocate(IOBufferMemoryDescriptor *buffers[CAMERA_BUFFERS], uint32_t bytes);
 

@@ -6,3 +6,4 @@
 enum { NATIVE_WIDTH = 1920, NATIVE_HEIGHT = 1440, NATIVE_RATE = 30 };
 
 OSStatus stream_create(uint32_t index, CMBaseObjectRef *out);
+OSStatus stream_stop(CMBaseObjectRef stream);          // 没有在采集时什么也不做

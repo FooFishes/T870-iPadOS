@@ -167,8 +167,16 @@ int pthread_mutex_init(pthread_mutex_t *, const void *);
 int pthread_mutex_lock(pthread_mutex_t *);
 int pthread_mutex_unlock(pthread_mutex_t *);
 int pthread_mutex_destroy(pthread_mutex_t *);
+typedef struct { long signature; char opaque[40]; } pthread_cond_t;
+int pthread_cond_init(pthread_cond_t *, const void *);
+int pthread_cond_wait(pthread_cond_t *, pthread_mutex_t *);
+int pthread_cond_broadcast(pthread_cond_t *);
+int pthread_cond_destroy(pthread_cond_t *);
 int pthread_create(pthread_t *, const void *, void *(*)(void *), void *);
 int pthread_join(pthread_t, void **);
+int pthread_detach(pthread_t);
+pthread_t pthread_self(void);
+int pthread_equal(pthread_t, pthread_t);
 int pthread_setname_np(const char *);
 int pthread_set_qos_class_self_np(unsigned, int);
 void *malloc(size_t);
@@ -186,8 +194,9 @@ uint64_t mach_absolute_time(void);
 struct timebase { uint32_t numer, denom; };
 int mach_timebase_info(struct timebase *);
 // 平板的计时器是 19.2 MHz，苹果的设备是 24 MHz，所以每次都问系统
-static inline uint64_t microseconds(uint64_t ticks) {
+static inline uint64_t nanoseconds(uint64_t ticks) {
   struct timebase t = {1, 1};
   mach_timebase_info(&t);
-  return ticks * t.numer / t.denom / 1000;
+  return ticks * t.numer / t.denom;
 }
+static inline uint64_t microseconds(uint64_t ticks) { return nanoseconds(ticks) / 1000; }

@@ -4,7 +4,7 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t connection;
 static struct camera_info info;
 static uint64_t buffers[CAMERA_BUFFERS];
-static bool tried, ready;
+static bool ready;
 
 static bool open_service(void) {
   const io_object_t service = IOServiceGetMatchingService(0, IOServiceMatching("AppleH13CamIn"));
@@ -23,9 +23,11 @@ static bool open_service(void) {
 
 bool link_open(void) {
   pthread_mutex_lock(&lock);
-  if (!tried) { tried = true; ready = open_service(); }
+  // 失败不能记住：mediaserverd 可能比内核里的服务先准备好，记住了就要等到它重新启动
+  if (!ready) ready = open_service();
+  const bool open = ready;
   pthread_mutex_unlock(&lock);
-  return ready;
+  return open;
 }
 
 const struct camera_info *link_info(void) { return &info; }
@@ -46,33 +48,52 @@ static uint32_t repeats(const char *text) {
   return count;
 }
 
-bool link_log(const char *format, ...) {
+static bool write_line(const char *format, __builtin_va_list list, uint64_t important) {
   char text[CAMERA_LOG_BYTES];
-  __builtin_va_list list;
-  __builtin_va_start(list, format);
   int length = vsnprintf(text, sizeof(text) - 16, format, list);
-  __builtin_va_end(list);
   if (length <= 0 || !link_open()) return false;
   if (length > (int)sizeof(text) - 17) length = sizeof(text) - 17;
   const uint32_t count = repeats(text);
   if (count & (count - 1)) return false;
   if (count > 1) length += snprintf(text + length, 16, " (x%u)", count);
-  IOConnectCallMethod(connection, CAMERA_LOG, NULL, 0, text, (size_t)length, NULL, NULL, NULL, NULL);
+  IOConnectCallMethod(connection, CAMERA_LOG, &important, 1, text, (size_t)length, NULL, NULL, NULL, NULL);
   return true;
 }
+bool link_log(const char *format, ...) {
+  __builtin_va_list list;
+  __builtin_va_start(list, format);
+  const bool written = write_line(format, list, 0);
+  __builtin_va_end(list);
+  return written;
+}
+bool link_error(const char *format, ...) {
+  __builtin_va_list list;
+  __builtin_va_start(list, format);
+  const bool written = write_line(format, list, 1);
+  __builtin_va_end(list);
+  return written;
+}
 
-int link_start(uint32_t stream) {
+int link_start(uint32_t stream, uint32_t *number) {
   const uint64_t which = stream;
-  return IOConnectCallMethod(connection, CAMERA_START, &which, 1, NULL, 0, NULL, NULL, NULL, NULL);
+  uint64_t given = 0;
+  uint32_t count = 1;
+  const int error = IOConnectCallMethod(connection, CAMERA_START, &which, 1, NULL, 0, &given, &count, NULL, NULL);
+  *number = (uint32_t)given;
+  return error;
 }
-void link_stop(void) { IOConnectCallMethod(connection, CAMERA_STOP, NULL, 0, NULL, 0, NULL, NULL, NULL, NULL); }
-int link_wait(struct camera_frame *frame) {
+void link_stop(uint32_t number) {
+  const uint64_t value = number;
+  IOConnectCallMethod(connection, CAMERA_STOP, &value, 1, NULL, 0, NULL, NULL, NULL, NULL);
+}
+int link_wait(uint32_t number, struct camera_frame *frame) {
+  const uint64_t value = number;
   size_t size = sizeof(*frame);
-  return IOConnectCallMethod(connection, CAMERA_WAIT, NULL, 0, NULL, 0, NULL, NULL, frame, &size);
+  return IOConnectCallMethod(connection, CAMERA_WAIT, &value, 1, NULL, 0, NULL, NULL, frame, &size);
 }
-void link_exposure(uint32_t lines, uint32_t gain) {
-  const uint64_t values[2] = {lines, gain};
-  IOConnectCallMethod(connection, CAMERA_EXPOSURE, values, 2, NULL, 0, NULL, NULL, NULL, NULL);
+void link_exposure(uint32_t number, uint32_t lines, uint32_t gain) {
+  const uint64_t values[3] = {number, lines, gain};
+  IOConnectCallMethod(connection, CAMERA_EXPOSURE, values, 3, NULL, 0, NULL, NULL, NULL, NULL);
 }
 
 // 内核在 CAMERA_START 之后才有缓冲区，第一次用到时再映射
@@ -80,7 +101,7 @@ const uint8_t *link_buffer(uint32_t index) {
   if (index >= CAMERA_BUFFERS) return NULL;
   uint64_t size = 0;
   if (!buffers[index] && IOConnectMapMemory64(connection, index, mach_task_self_, &buffers[index], &size, 1)) {
-    link_log("map buffer %u failed", index);
+    link_error("map buffer %u failed", index);
     buffers[index] = 0;
   }
   return (const uint8_t *)buffers[index];

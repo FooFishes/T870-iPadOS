@@ -1,7 +1,10 @@
 #include "Stream.h"
 #include "Develop.h"
+#include "../Turns.h"
 #include "Exposure.h"
+#include "Flow.h"
 #include "Link.h"
+#include "Notify.h"
 #include "Values.h"
 
 // 系统从一个镜头可以要几路画面：两路连续的，一路照片。照片只在系统要的时候才给
@@ -20,14 +23,33 @@ struct output {
   uint32_t sent, failed;
 };
 
+// 一次采集，从启动到停止。每次都是新的一份，所以迟到的停止和自己结束的线程都不会碰到下一次的东西
+struct capture {
+  CMBaseObjectRef object;
+  struct stream *stream;
+  pthread_t thread;
+  uint32_t number;                    // 内核给的编号
+  bool running, ended;                // running：没有人要求停止；ended：线程已经做完了它的事
+  bool orphan;                        // 在自己的线程上被要求停止，没有人能等它，由它自己释放
+  struct camera_stream sensor;
+  struct develop develop;
+  struct exposure exposure;
+  uint32_t width, height;             // 转换之后的画面
+  uint16_t *scratch;
+  uint8_t *luma, *chroma;
+};
+
 struct stream {
-  pthread_mutex_t lock;
+  pthread_mutex_t lock;               // 保护属性、输出和照片的请求
   struct values values;
   uint32_t index;
   struct output outputs[OUTPUTS];
-  pthread_t thread;
-  bool running, started;
-  uint32_t photos;                    // 系统已经要、还没有交出去的照片数
+  struct photos photos;
+  pthread_mutex_t gate;               // 保护下面几项。状态改变时通知 changed，见 ../Turns.h
+  pthread_cond_t changed;
+  struct turns turns;
+  struct capture *capture;
+  pthread_t worker;                   // 采集线程，状态是 TURN_FREE 时没有意义
 };
 
 static const uint32_t formats[] = {'420f', '420v', 'BGRA'};
@@ -217,7 +239,10 @@ static OSStatus stream_set(CMBaseObjectRef object, CFStringRef key, CFTypeRef va
     }
   } else {
     // 按下快门：系统写这一项，然后等 StillImage 输出给出一帧。值里是降噪之类的选项，这里都没有
-    if (key && CFEqual(key, CFSTR("StillImageCaptureNow"))) __atomic_add_fetch(&s->photos, 1, __ATOMIC_RELEASE);
+    if (key && CFEqual(key, CFSTR("StillImageCaptureNow")) && !photo_wanted(&s->photos, nanoseconds(mach_absolute_time()))) {
+      link_error("photo wanted while the camera is off");
+      notify(object, NOTICE_PHOTO_FAILED);
+    }
     const bool configurations = key && CFEqual(key, CFSTR("VideoOutputConfigurations"));
     for (int i = 0; configurations && map && i < OUTPUTS; i++) {
       char text[420];
@@ -252,7 +277,7 @@ static OSStatus stream_copy(CMBaseObjectRef object, CFStringRef key, CFAllocator
 // ---- 画面 ----
 
 // 系统按这些数字更新界面上的曝光、写照片信息、计算视角。c 是传感器的尺寸，不是转换之后的
-static CFDictionaryRef describe_frame(const struct camera_stream *c, const struct camera_frame *f, const struct exposure *e, uint32_t luma, uint32_t index) {
+static CFDictionaryRef describe_frame(const struct camera_stream *c, const struct camera_frame *f, const struct exposure *e, uint32_t luma, uint32_t index, uint64_t period) {
   const struct develop_gains *g = &e->balance;
   CFMutableDictionaryRef d = dictionary();
   CFDictionarySetValue(d, CFSTR("PortType"), port_type(c->position, index));
@@ -271,14 +296,14 @@ static CFDictionaryRef describe_frame(const struct camera_stream *c, const struc
   if (seconds > 0 && gain > 0) put(d, CFSTR("LuxLevel"), number((int32_t)(250 * f_number * f_number / (seconds * gain * 50) * luma / EXPOSURE_TARGET + 0.5)));
   put(d, CFSTR("AEAverage"), number((int32_t)luma));
   put(d, CFSTR("AETarget"), number(EXPOSURE_TARGET));
-  put(d, CFSTR("CurrentFrameRate"), real(f->exposure > c->exposure_max ? 1 / seconds : NATIVE_RATE));
+  put(d, CFSTR("CurrentFrameRate"), real(period ? 1e9 / (double)period : NATIVE_RATE));      // 实际收到画面的间隔
   put(d, CFSTR("SNR"), real(30));
   put(d, CFSTR("NormalizedSNR"), real(30));
   put(d, CFSTR("AWBRGain"), number((int32_t)g->red * 16));
   put(d, CFSTR("AWBGGain"), number((int32_t)g->green * 16));
   put(d, CFSTR("AWBBGain"), number((int32_t)g->blue * 16));
-  put(d, CFSTR("AEStable"), number(1));          // 系统用 CFNumberGetValue 读，所以不是布尔值
-  put(d, CFSTR("AWBStable"), number(1));
+  put(d, CFSTR("AEStable"), number(e->settled != 0));      // 系统用 CFNumberGetValue 读，所以不是布尔值
+  put(d, CFSTR("AWBStable"), number(e->balanced != 0));
   put(d, CFSTR("AFStable"), number(1));
   put(d, CFSTR("RawSensorWidth"), number(NATIVE_WIDTH));
   put(d, CFSTR("RawSensorHeight"), number(NATIVE_HEIGHT));
@@ -339,7 +364,7 @@ static bool deliver(struct stream *s, int i, const struct camera_stream *c, cons
     CFRelease(own);
     if (!o->sent++) link_log("output %d: first frame, %zux%zu %08x", i, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), CVPixelBufferGetPixelFormatType(buffer));
     handler(buffer, when);
-  } else if (!o->failed++) link_log("output %d: no buffer (%d)", i, error);
+  } else if (!o->failed++) link_error("output %d: no buffer (%d)", i, error);
   if (buffer) CFRelease(buffer);
   CFRelease(pool);
   CFRelease(keep);
@@ -364,92 +389,215 @@ static struct brightness measure(const uint8_t *luma, uint32_t width, uint32_t h
   return b;
 }
 
+// 帧率可以是 29.97 这样的小数，取最近的整数
+static uint32_t rate_of(const struct values *v, CFStringRef key) {
+  CFTypeRef value = CFDictionaryGetValue(v->current, key);
+  double rate = NATIVE_RATE;
+  if (value && CFGetTypeID(value) == CFNumberGetTypeID()) CFNumberGetValue(value, kCFNumberDoubleType, &rate);
+  return rate < 1 ? 1 : rate > 1000 ? 1000 : (uint32_t)(rate + 0.5);
+}
+
+static void release(struct capture *c) {
+  free(c->chroma);
+  free(c->luma);
+  free(c->scratch);
+  free(c);
+}
+
+// 在启动之前就把内存准备好，不够时启动直接失败，不会出现「已经启动却没有画面」
+static struct capture *prepare(CMBaseObjectRef object, struct stream *s) {
+  struct capture *c = calloc(1, sizeof(*c));
+  if (!c) return NULL;
+  c->object = object;
+  c->stream = s;
+  c->sensor = link_info()->stream[s->index];
+  c->scratch = malloc(develop_scratch(c->sensor.width));
+  develop_setup(&c->develop, &c->sensor, c->scratch);
+  exposure_setup(&c->exposure, &c->sensor);
+  c->width = c->sensor.width >> c->develop.shrink;             // 大的画面转换时减半，只为减半之后的大小申请内存
+  c->height = c->sensor.height >> c->develop.shrink;
+  c->luma = malloc((size_t)c->width * c->height);
+  c->chroma = malloc((size_t)c->width * c->height / 2);
+  if (c->scratch && c->luma && c->chroma) return c;
+  release(c);
+  return NULL;
+}
+
+// 有照片在等时调用，picture 为空表示这次没有画面。每次请求最后一定有一个结果，见 Flow.h
+static void serve_photo(struct capture *c, const struct camera_stream *shown, const struct picture *picture, CMTime when, CFDictionaryRef metadata) {
+  struct stream *s = c->stream;
+  const bool given = picture && deliver(s, STILL, shown, picture, when, metadata);
+  if (c->orphan) return;                       // 交付时被要求停止，请求已经在 collect 里了结
+  pthread_mutex_lock(&s->lock);
+  const enum photo_step step = photo_tried(&s->photos, nanoseconds(mach_absolute_time()), given);
+  pthread_mutex_unlock(&s->lock);
+  if (step == PHOTO_DONE) link_log("photo delivered");
+  else if (step == PHOTO_FAILED) { link_error("photo FAILED: no output for %u ms", PHOTO_PATIENCE_MS); notify(c->object, NOTICE_PHOTO_FAILED); }
+  else link_log("photo waits, the output is not ready");
+}
+
+// 采集结束时还没有结果的照片，逐个报告失败
+static void close_photos(struct capture *c) {
+  struct stream *s = c->stream;
+  pthread_mutex_lock(&s->lock);
+  const uint32_t left = photos_close(&s->photos);
+  pthread_mutex_unlock(&s->lock);
+  if (left) link_error("%u photos FAILED: the camera stopped", left);
+  for (uint32_t i = 0; i < left; i++) notify(c->object, NOTICE_PHOTO_FAILED);
+}
+
+static void show_frame(struct capture *c, uint32_t frames, const struct camera_frame *f, uint64_t spent, const struct develop_stats *stats, uint64_t period) {
+  const struct brightness b = measure(c->luma, c->width, c->height);
+  const struct exposure *e = &c->exposure;
+  const struct output *o = c->stream->outputs;
+  link_log("frame %u (sequence %u, %u dropped): picture mean %u, %u to %u, %llu us to develop, luma %u, bright %u, exposure %u lines gain %u x %u, balance %u %u, "
+           "every %llu us, sent %u %u %u, failed %u", frames, f->sequence, f->dropped, b.mean, b.least, b.most, microseconds(spent) / frames, stats->luma, stats->bright,
+           e->lines, e->gain, e->digital, e->balance.red, e->balance.blue, period / 1000, o[0].sent, o[1].sent, o[2].sent, o[0].failed + o[1].failed + o[2].failed);
+}
+
 static void *run(void *context) {
-  struct stream *s = context;
-  const struct camera_stream sensor = link_info()->stream[s->index];
-  struct camera_stream c = sensor;
+  struct capture *c = context;
+  struct stream *s = c->stream;
+  struct camera_stream shown = c->sensor;                      // 转换之后的画面
+  shown.width = c->width;
+  shown.height = c->height;
+  const struct picture picture = {c->luma, c->chroma, c->width, c->height, c->width, c->width};
+  const uint32_t every = link_info()->log ? 30 : 300;          // 平时每 10 秒记一行
+  struct exposure *e = &c->exposure;
+  struct meter meter = {0};
+  struct pace pace = {0};
+  uint64_t spent = 0, last = nanoseconds(mach_absolute_time());
+  uint32_t frames = 0;
+  int error = 0;
   pthread_setname_np("T870 camera");
   pthread_set_qos_class_self_np(0x21, 0);      // 与界面同级，否则预览会掉帧
-  uint16_t *scratch = malloc(develop_scratch(c.width));
-  uint8_t *luma = malloc((size_t)c.width * c.height), *chroma = malloc((size_t)c.width * c.height / 2);
-  struct develop *d = malloc(sizeof(*d));
-  struct exposure e;
-  exposure_setup(&e, &c);
-  if (scratch && luma && chroma && d) {
-    develop_setup(d, &c, scratch);
-    c.width >>= d->shrink;                     // 从这里起是转换之后的画面
-    c.height >>= d->shrink;
-    const struct picture picture = {luma, chroma, c.width, c.height, c.width, c.width};
-    uint64_t spent = 0;
-    uint32_t frames = 0, empty = 0;
-    link_exposure(e.lines, e.gain);
-    while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE)) {
-      struct camera_frame f = {0};
-      const int error = link_wait(&f);
-      const uint8_t *raw = error ? NULL : link_buffer(f.buffer);
-      if (!raw) { if (++empty <= 5) link_log("no frame (%x)", error); if (empty > 600) break; continue; }
-      struct develop_stats stats = {0};
-      const uint64_t began = mach_absolute_time();
-      if (f.row_bytes && f.row_bytes <= link_info()->stream[s->index].row_bytes) d->row_bytes = f.row_bytes;
-      develop_nv12(d, raw, exposure_gains(&e), luma, c.width, chroma, c.width, &stats);
-      spent += mach_absolute_time() - began;
-      CFDictionaryRef metadata = describe_frame(&sensor, &f, &e, stats.luma, s->index);
-      pthread_mutex_lock(&s->lock);
-      exposure_slowest(&e, (uint32_t)integer(s->values.current, CFSTR("MinimumFrameRate"), NATIVE_RATE));
-      pthread_mutex_unlock(&s->lock);
-      if (exposure_update(&e, &stats)) link_exposure(e.lines, e.gain);
-      const CMTime when = CMClockMakeHostTimeFromSystemUnits(f.host_time);
-      for (int i = 0; i < STILL; i++) deliver(s, i, &c, &picture, when, metadata);
-      if (__atomic_load_n(&s->photos, __ATOMIC_ACQUIRE)) {
-        const bool given = deliver(s, STILL, &c, &picture, when, metadata);
-        __atomic_sub_fetch(&s->photos, 1, __ATOMIC_RELEASE);
-        link_log("photo %s", given ? "delivered" : "NOT delivered, the output is not ready");
-      }
-      CFRelease(metadata);
-      if (++frames == 1 || !(frames % 30)) {
-        const struct brightness b = measure(luma, c.width, c.height);
-        link_log("frame %u (sequence %u, %u dropped): picture mean %u, %u to %u, %llu us to develop, luma %u, bright %u, exposure %u lines gain %u x %u, balance %u %u, "
-                 "sent %u %u %u, failed %u", frames, f.sequence, f.dropped, b.mean, b.least, b.most,
-                 microseconds(spent) / frames, stats.luma, stats.bright, e.lines, e.gain, e.digital, e.balance.red, e.balance.blue,
-                 s->outputs[0].sent, s->outputs[1].sent, s->outputs[2].sent, s->outputs[0].failed);
-      }
-    }
-  } else link_log("not enough memory for a picture");
-  free(d); free(chroma); free(luma); free(scratch);
+  link_exposure(c->number, e->lines, e->gain);
+  while (__atomic_load_n(&c->running, __ATOMIC_ACQUIRE)) {
+    struct camera_frame f = {0};
+    error = link_wait(c->number, &f);
+    const uint8_t *raw = error ? NULL : link_buffer(f.buffer);
+    if (error && error != LINK_NOTHING_YET && !__atomic_load_n(&c->running, __ATOMIC_ACQUIRE)) break;      // 正常的停止
+    if (feed_over(&last, nanoseconds(mach_absolute_time()), raw ? FEED_FRAME : error && error != LINK_NOTHING_YET ? FEED_BROKEN : FEED_NOTHING)) break;
+    pthread_mutex_lock(&s->lock);
+    const bool photo = s->photos.waiting;
+    const uint32_t least = rate_of(&s->values, CFSTR("MinimumFrameRate")), most = rate_of(&s->values, CFSTR("MaximumFrameRate"));
+    pthread_mutex_unlock(&s->lock);
+    if (!raw) { link_log("no frame (%x)", error); if (photo) serve_photo(c, &shown, NULL, (CMTime){0}, NULL); continue; }
+    const uint64_t at = nanoseconds(f.host_time);
+    meter_add(&meter, at, f.sequence);
+    const bool video = pace_take(&pace, at, most);             // 系统要的帧率更低时，多出来的画面不转换。照片不受影响
+    if (!video && !photo) continue;
+    struct develop_stats stats = {0};
+    const uint64_t began = mach_absolute_time();
+    if (f.row_bytes && f.row_bytes <= c->sensor.row_bytes) c->develop.row_bytes = f.row_bytes;
+    develop_nv12(&c->develop, raw, exposure_gains(e), c->luma, c->width, c->chroma, c->width, &stats);
+    spent += mach_absolute_time() - began;
+    if (!__atomic_load_n(&c->running, __ATOMIC_ACQUIRE)) break;            // 停止之后缓冲区可能已经交给下一次采集，这一张可能不完整
+    CFDictionaryRef metadata = describe_frame(&c->sensor, &f, e, stats.luma, s->index, meter.period);
+    exposure_slowest(e, least);
+    if (exposure_update(e, &stats)) link_exposure(c->number, e->lines, e->gain);
+    const CMTime when = CMClockMakeHostTimeFromSystemUnits(f.host_time);
+    for (int i = 0; video && i < STILL && __atomic_load_n(&c->running, __ATOMIC_ACQUIRE); i++) deliver(s, i, &shown, &picture, when, metadata);
+    if (photo && !c->orphan) serve_photo(c, &shown, &picture, when, metadata);
+    CFRelease(metadata);
+    if (++frames == 1 || frames == 30 || !(frames % every)) show_frame(c, frames, &f, spent, &stats, meter.period);
+  }
+
+  const bool alone = __atomic_load_n(&c->running, __ATOMIC_ACQUIRE);       // 没有人要求停止
+  if (!c->orphan) close_photos(c);             // 否则 collect 已经做过，现在的请求可能属于下一次采集
+  if (alone) {
+    // 硬件先停下来，再告诉系统。线程由下一次启动或停止来收回，见 collect
+    link_stop(c->number);
+    link_error("stream %u LOST after %u frames (%x)", s->index, frames, error);
+    notify(c->object, NOTICE_NO_FRAMES);
+  }
+  __atomic_store_n(&c->ended, true, __ATOMIC_RELEASE);
+  if (c->orphan) {
+    CMBaseObjectRef object = c->object;
+    release(c);
+    CFRelease(object);
+  }
   return NULL;
+}
+
+// 停下正在进行的采集并收回它的一切。调用时持有 gate，状态是 TURN_RUNNING；等待期间放开 gate，返回时状态是 TURN_FREE
+static void collect(struct stream *s) {
+  struct capture *c = s->capture;
+  turn_stop(&s->turns, s, 0);
+  s->capture = NULL;
+  pthread_mutex_unlock(&s->gate);
+  __atomic_store_n(&c->running, false, __ATOMIC_RELEASE);
+  link_stop(c->number);                        // 使 link_wait 立即返回
+  if (pthread_equal(pthread_self(), c->thread)) {
+    // 系统在处理画面时就来停止，也就是在采集线程自己身上。等自己结束会永远等下去，所以让它回去之后自己收尾
+    link_log("stream %u stopped by its own thread", s->index);
+    CFRetain(c->object);
+    close_photos(c);
+    c->orphan = true;
+    pthread_detach(c->thread);
+  } else {
+    pthread_join(c->thread, NULL);
+    release(c);
+  }
+  pthread_mutex_lock(&s->gate);
+  turn_stopped(&s->turns);
+  pthread_cond_broadcast(&s->changed);
+}
+
+// 等别人启动或停止完，调用时持有 gate。别人正在等本线程结束时返回假：再等下去，两边会永远互相等待
+static bool wait_turn(struct stream *s) {
+  if (s->turns.phase == TURN_STOPPING && pthread_equal(pthread_self(), s->worker)) return false;
+  pthread_cond_wait(&s->changed, &s->gate);
+  return true;
 }
 
 static OSStatus stream_start(CMBaseObjectRef object) {
   struct stream *s = storage(object);
-  pthread_mutex_lock(&s->lock);
-  int error = 0;
-  if (!s->started) {
-    error = link_start(s->index);
-    if (!error) {
-      __atomic_store_n(&s->running, true, __ATOMIC_RELEASE);
-      __atomic_store_n(&s->photos, 0, __ATOMIC_RELEASE);
-      error = pthread_create(&s->thread, NULL, run, s);
-      s->started = !error;
-      if (error) link_stop();
+  enum turn_answer answer;
+  pthread_mutex_lock(&s->gate);
+  for (;;) {
+    // 上一次采集自己结束了（断流）：先收回，否则看起来还在运行
+    if (s->turns.phase == TURN_RUNNING && __atomic_load_n(&s->capture->ended, __ATOMIC_ACQUIRE)) { collect(s); continue; }
+    if ((answer = turn_start(&s->turns, s)) != TURN_WAIT || !wait_turn(s)) break;
+  }
+  pthread_mutex_unlock(&s->gate);
+  if (answer == TURN_WAIT) { link_error("stream %u does NOT start, it is being stopped", s->index); return kCMBaseObjectError_ValueNotAvailable; }
+  if (answer != TURN_GO) return 0;             // 已经在运行
+
+  struct capture *c = prepare(object, s);
+  int error = c ? link_start(s->index, &c->number) : kCMBaseObjectError_AllocationFailed;
+  if (!error) {
+    c->running = true;
+    pthread_mutex_lock(&s->lock);
+    photos_open(&s->photos);
+    pthread_mutex_unlock(&s->lock);
+    if ((error = pthread_create(&c->thread, NULL, run, c))) {
+      pthread_mutex_lock(&s->lock);
+      photos_close(&s->photos);
+      pthread_mutex_unlock(&s->lock);
+      link_stop(c->number);
     }
   }
-  pthread_mutex_unlock(&s->lock);
-  link_log("stream %u start: %x", s->index, error);
-  return error ? kCMBaseObjectError_ValueNotAvailable : 0;
+  if (error) link_error("stream %u does NOT start (%x)", s->index, error);
+  else link_log("stream %u started, %ux%u", s->index, c->width, c->height);
+  if (error && c) { release(c); c = NULL; }
+  pthread_mutex_lock(&s->gate);
+  s->capture = c;
+  if (c) s->worker = c->thread;
+  turn_started(&s->turns, !error);
+  pthread_cond_broadcast(&s->changed);
+  pthread_mutex_unlock(&s->gate);
+  return !error ? 0 : error == kCMBaseObjectError_AllocationFailed ? error : kCMBaseObjectError_ValueNotAvailable;
 }
 
-static OSStatus stream_stop(CMBaseObjectRef object) {
+OSStatus stream_stop(CMBaseObjectRef object) {
   struct stream *s = storage(object);
-  pthread_mutex_lock(&s->lock);
-  const bool started = s->started;
-  s->started = false;
-  pthread_mutex_unlock(&s->lock);
-  if (started) {
-    __atomic_store_n(&s->running, false, __ATOMIC_RELEASE);
-    link_stop();                 // 使 link_wait 立即返回
-    pthread_join(s->thread, NULL);
-    link_log("stream %u stopped", s->index);
+  pthread_mutex_lock(&s->gate);
+  while (s->turns.phase != TURN_FREE) {
+    if (s->turns.phase == TURN_RUNNING) { collect(s); link_log("stream %u stopped", s->index); break; }
+    if (!wait_turn(s)) break;
   }
+  pthread_mutex_unlock(&s->gate);
   return 0;
 }
 
@@ -475,6 +623,8 @@ static void stream_finalize(CMBaseObjectRef object) {
   for (int i = 0; i < OUTPUTS; i++) { replace((CFTypeRef *)&s->outputs[i].pool, NULL); replace(&s->outputs[i].handlers, NULL); }
   values_free(&s->values);
   pthread_mutex_destroy(&s->lock);
+  pthread_mutex_destroy(&s->gate);
+  pthread_cond_destroy(&s->changed);
 }
 static CFStringRef stream_describe(CMBaseObjectRef object) { (void)object; return CFRetain(CFSTR("T870 camera stream")); }
 
@@ -488,6 +638,8 @@ OSStatus stream_create(uint32_t index, CMBaseObjectRef *out) {
   if (status) return status;
   struct stream *s = storage(*out);          // 系统已经清零
   pthread_mutex_init(&s->lock, NULL);
+  pthread_mutex_init(&s->gate, NULL);
+  pthread_cond_init(&s->changed, NULL);
   s->index = index;
   values_init(&s->values, index ? "stream 1" : "stream 0");
   declare(s, &link_info()->stream[index]);
