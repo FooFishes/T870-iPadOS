@@ -472,9 +472,10 @@ bool gpu_service_publish_metal() {
   bool ok = accelerator && properties;
   // 原版沙盒规则里没有这个驱动，由名单决定谁能打开 GPU（内核补丁 zzw-native-adreno-sandbox-grant.patch 和 gpu-programs.patch，
   // 名称比较前 16 个字符）。原版系统允许所有程序使用 GPU，这里也一样；mediaserverd 用到插件不支持的格式，会反复崩溃，暂时排除。
-  // 启动参数 gts7l-gpu-clients 可以换成别的名单
+  // 启动参数 gts7l-gpu-clients 可以换成别的名单，all 表示不排除任何程序
   static char clients[256] = "-mediaserverd,*";
   PE_parse_boot_argn("gts7l-gpu-clients", clients, sizeof clients);
+  if (!strcmp(clients, "all")) strlcpy(clients, "*", sizeof clients);   // 打包工具不接受参数里的星号
   const char *const values[][2] = {{"MetalPluginName", "NativeAdrenoMetal"}, {"MetalPluginClassName", "NativeAdrenoMetalDevice"},
                                    {"NativeSandboxGrantProcess", clients}};
   for (auto &v : values) {
