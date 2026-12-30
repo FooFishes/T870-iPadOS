@@ -140,6 +140,22 @@ static void strokes(void) {
   CHECK(!s.near && !s.tip && s.x == to[0] && s.y == to[1]);
 }
 
+static void summaries(void) {
+  const uint16_t from[] = {14000, 100}, to[] = {100, 22000};
+  struct pen_summary sum = {0};
+  struct pen_sample s = {0};
+  for (int i = 0; pen_stroke(&s, i, 40, from, to); i++) pen_summarise(&sum, &s);
+  CHECK(sum.strokes == 1 && sum.drawing == 40 && sum.points == 40 && sum.hovering == 2 * STROKE_HOVER && !sum.clicks && !sum.down);
+  CHECK(sum.pressure > 3000 && sum.left < sum.right && sum.top < sum.bottom && sum.right <= PEN_WIDTH && sum.bottom <= PEN_HEIGHT);
+  // 第二笔的压力和范围重新计算；倾角取最大的一次；一直按着侧键只算一次
+  const struct pen_sample second[] = {
+    {.near = true, .button = true}, {.near = true, .button = true, .tip = true, .x = 50, .y = 60, .pressure = 9, .tilt_x = -10, .tilt_y = 3},
+    {.near = true, .tip = true, .x = 40, .y = 70, .pressure = 7, .tilt_x = -128, .tilt_y = -128}, {.near = true, .button = true}, {.near = false}};
+  for (unsigned i = 0; i < sizeof(second) / sizeof(*second); i++) pen_summarise(&sum, &second[i]);
+  CHECK(sum.strokes == 2 && sum.points == 2 && sum.drawing == 42 && sum.clicks == 2 && sum.pressure == 9);
+  CHECK(sum.left == 40 && sum.right == 50 && sum.top == 60 && sum.bottom == 70 && sum.tilt_x == -128 && sum.tilt_y == -128);
+}
+
 static void cover(void) {
   struct cover_tracker t = {0};
   CHECK(!cover_update(&t, false, 0) && !cover_update(&t, true, 100) && !cover_update(&t, true, 139));
@@ -149,7 +165,7 @@ static void cover(void) {
 }
 
 int main(void) {
-  info(); packets(); tracking(); reports(); directions(); strokes(); cover();
+  info(); packets(); tracking(); reports(); directions(); strokes(); summaries(); cover();
   printf("%d checks, %d failures\n", checks, failures);
   return failures != 0;
 }

@@ -130,7 +130,7 @@ Gts7lHidPanel *screen, *buttons;
 struct touch_tracker tracker;
 struct palm_filter palms;
 struct double_tap taps;
-uint64_t reports;
+uint64_t reports, palmsIgnored;
 
 // 只记录第 1、2、4、8…次，日志不会被刷屏
 bool worthLogging(uint64_t count) { return (count & (count - 1)) == 0; }
@@ -198,7 +198,9 @@ void deliver(const struct nvt_contact *contacts, int count) {
   if (count > 0) gts7l_performance_touch();
   uint8_t report[TOUCH_REPORT_SIZE];
   struct nvt_contact fingers[NVT_CONTACTS];
+  const unsigned before = palms.rejected;
   count = palm_reject(&palms, contacts, count, gts7l_pen_near(), fingers);
+  if ((palms.rejected & ~before) && (++palmsIgnored <= 20 || worthLogging(palmsIgnored))) LOG("touch ignored as a palm, %llu so far", palmsIgnored);
   if (touch_cancel(&tracker, palms.rejected, report)) screen->send(report, sizeof(report));
   if (!touch_encode(&tracker, fingers, count, report)) return;
   screen->send(report, sizeof(report));

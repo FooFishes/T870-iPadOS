@@ -60,6 +60,16 @@ struct pen_direction pen_direction(int tilt_x, int tilt_y);
 int32_t pen_grams(uint16_t pressure);           // 16.16 定点数，单位克
 int32_t pen_height(uint8_t distance);           // 16.16 定点数，单位毫米
 
+// 写进日志的摘要，用来核对用户的操作。只记大小，不记位置，否则能从日志里看出写了什么
+struct pen_summary {
+  unsigned hovering, drawing, strokes, clicks;     // 从靠近到离开：悬停和接触的数据个数，落笔和按侧键的次数
+  unsigned points;                                 // 以下属于当前这一笔，落笔时重新开始
+  uint16_t pressure, left, right, top, bottom;     // 最大压力，经过的范围
+  int8_t tilt_x, tilt_y;                           // 倾斜最大时的倾角
+  bool down, pressed;
+};
+void pen_summarise(struct pen_summary *s, const struct pen_sample *now);
+
 // 演示用的一笔：先悬停，再从一点画到另一点，压力由轻到重再变轻，最后离开。step 从 0 起，返回 false 表示已经画完
 enum { STROKE_HOVER = 12 };
 bool pen_stroke(struct pen_sample *sample, int step, int steps, const uint16_t from[2], const uint16_t to[2]);

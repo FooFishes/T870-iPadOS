@@ -40,9 +40,10 @@ constexpr gts7l_hid_kind penKind = {"Tab S7 Pen", pen_descriptor, &pen_descripto
   coverKind = {"Tab S7 Cover", cover_descriptor, &cover_descriptor_size, COVER_REPORT_SIZE};
 IOService *pen, *cover;
 volatile bool penNear, coverClosed;
-uint64_t samples;
+uint64_t samples, changes, strokesLogged, visitsLogged;
 
 bool worthLogging(uint64_t count) { return (count & (count - 1)) == 0; }
+bool fewOrWorth(uint64_t count) { return count <= 40 || worthLogging(count); }   // 写字时每分钟有上百笔，不能都记
 
 uint64_t milliseconds() {
   uint64_t now;
@@ -113,8 +114,8 @@ void extend(IOService *driver, void *event, IOOptionBits options) {
     data->orientation = polar;
     data->zenith = direction.zenith;
     data->azimuth = direction.azimuth;
-    // 落笔、抬笔、靠近、离开都记下，移动只记一部分
-    if (worthLogging(++samples) || (data->mask & 3))
+    // 开头的落笔、抬笔、靠近、离开都记下，其余只记一部分
+    if (worthLogging(++samples) || ((data->mask & 3) && fewOrWorth(++changes)))
       LOG("event %llu: %s, mask %x, buttons %x, %d g, tilt %lld/%lld mrad", samples, data->options & inRange ? "near" : "away", data->mask, data->buttons,
           data->pressure >> 16, (data->zenith * 1000LL) >> 16, (data->azimuth * 1000LL) >> 16);
   }
@@ -124,12 +125,30 @@ void extend(IOService *driver, void *event, IOOptionBits options) {
   if (pressed) tap(driver, static_cast<EventObject *>(event), options);
 }
 
+// 每一笔、每次从靠近到离开各写一行
+void summarise(const struct pen_sample &sample) {
+  static struct pen_summary s;
+  auto pixels = [](int units) { return units * 1600 / PEN_WIDTH; };
+  auto degrees = [](int32_t radians) { return static_cast<int>(radians * 180LL / 205887); };
+  pen_summarise(&s, &sample);
+  if (s.points && !s.down) {
+    const struct pen_direction most = pen_direction(s.tilt_x, s.tilt_y);
+    if (fewOrWorth(++strokesLogged))
+      LOG("stroke %llu: %u points, %d x %d pixels, up to %d g, tilt up to %d degrees towards %d", strokesLogged, s.points, pixels(s.right - s.left), pixels(s.bottom - s.top),
+          pen_grams(s.pressure) >> 16, degrees(most.zenith), degrees(most.azimuth));
+    s.points = 0;
+  }
+  if (sample.near || !(s.hovering + s.drawing)) return;
+  if (fewOrWorth(++visitsLogged)) LOG("visit %llu: %u points above the screen, %u on it, %u strokes, side button %u times", visitsLogged, s.hovering, s.drawing, s.strokes, s.clicks);
+  s = {};
+}
+
 void deliver(const struct pen_sample &sample) {
   static_assert(offsetof(EventObject, types) == 0x40 && offsetof(EventObject, children) == 0x18);
   uint8_t report[PEN_REPORT_SIZE];
-  if (sample.near != penNear) LOG("pen %s", sample.near ? "near" : "gone");
   const bool leaving = penNear && !sample.near;
   penNear = sample.near;
+  summarise(sample);
   if (!pen) return;
   const uint8_t height = current.distance;
   current = sample;

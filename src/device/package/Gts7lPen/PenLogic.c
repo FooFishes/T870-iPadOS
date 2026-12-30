@@ -61,6 +61,32 @@ bool pen_update(struct pen_tracker *t, const uint8_t data[PEN_PACKET_SIZE], uint
   return true;
 }
 
+static int lean(int x, int y) { return x * x + y * y; }
+
+void pen_summarise(struct pen_summary *s, const struct pen_sample *now) {
+  s->clicks += now->button && !s->pressed;
+  s->pressed = now->button;
+  if (now->near && !now->tip) s->hovering++;
+  if (now->tip) {
+    if (!s->down) {
+      s->strokes++;
+      s->points = s->pressure = 0;
+      s->left = s->right = now->x;
+      s->top = s->bottom = now->y;
+      s->tilt_x = s->tilt_y = 0;
+    }
+    s->drawing++;
+    s->points++;
+    if (now->pressure > s->pressure) s->pressure = now->pressure;
+    if (now->x < s->left) s->left = now->x;
+    if (now->x > s->right) s->right = now->x;
+    if (now->y < s->top) s->top = now->y;
+    if (now->y > s->bottom) s->bottom = now->y;
+    if (lean(now->tilt_x, now->tilt_y) > lean(s->tilt_x, s->tilt_y)) { s->tilt_x = now->tilt_x; s->tilt_y = now->tilt_y; }
+  }
+  s->down = now->tip;
+}
+
 enum { SILENCE = 200 };
 
 bool pen_expire(struct pen_tracker *t, uint64_t now) {
