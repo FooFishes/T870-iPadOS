@@ -1,0 +1,64 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1532,6 +1532,46 @@
+ 	__builtin_unreachable();
+ }
+ 
++/*
++ * objc_msgSend reads a method cache entry, {function ^ class, selector}, with one LDP and relies on that
++ * being a single 16-byte access. Apple's cores guarantee it (LSE2, Armv8.4); Armv8.2 cores do not. A thread
++ * can therefore see the selector of an entry that is being filled together with the old, empty function.
++ * It then branches to 0 ^ class: the class object itself, which is never executable.
++ * The entry is complete by the time the fault arrives here, so finish the call with the right function.
++ * An entry is filled only once, so this is the only wrong combination that can be taken for a hit.
++ */
++static bool
++finish_split_method_lookup(arm_saved_state_t *state, vm_offset_t fault_addr)
++{
++	static uint32_t repaired;
++	struct {
++		uint64_t function, selector;
++	} entry;
++
++	if (!is_saved_state64(state)) {
++		return false;
++	}
++	const uint64_t object_class = get_saved_state_reg(state, 16);
++	const uint64_t selector = get_saved_state_reg(state, 1);
++
++	if (get_saved_state_pc(state) != fault_addr || object_class != fault_addr ||
++	    get_saved_state_reg(state, 17) != fault_addr || selector == 0 || get_saved_state_reg(state, 9) != selector) {
++		return false;
++	}
++	/* x13 has already been moved to the preceding entry */
++	if (copyin(get_saved_state_reg(state, 13) + sizeof(entry), &entry, sizeof(entry)) != 0 ||
++	    entry.selector != selector || entry.function == 0) {
++		return false;
++	}
++	set_saved_state_pc(state, entry.function ^ object_class);
++
++	const uint32_t count = os_atomic_inc(&repaired, relaxed);
++	if ((count & (count - 1)) == 0) {
++		printf("objc_msgSend: finished a half-read method cache entry, %u so far, now in %s\n", count, proc_best_name(current_proc()));
++	}
++	return true;
++}
++
+ static void
+ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr,
+     fault_status_t fault_code, vm_prot_t fault_type, expected_fault_handler_t expected_fault_handler)
+@@ -1555,6 +1595,13 @@
+ 		thread_reset_pcs_done_faulting(thread);
+ 	}
+ 
++	if (is_vm_fault(fault_code) && (fault_type & VM_PROT_EXECUTE) && finish_split_method_lookup(state, fault_addr)) {
++		if (thread->t_rr_state.trr_fault_state != TRR_FAULT_NONE) {
++			thread_reset_pcs_done_faulting(thread);
++		}
++		return;
++	}
++
+ 	if (is_vm_fault(fault_code)) {
+ 		vm_map_t        map = thread->map;
+ 		vm_offset_t     vm_fault_addr = fault_addr;
