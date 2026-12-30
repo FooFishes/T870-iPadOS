@@ -1,0 +1,27 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -5560,6 +5560,15 @@
+ // A render descriptor with the storage its linked-function arrays point into (it outlives every call that reads the descriptor).
+ struct NBRenderDescriptor : NmbRenderPipelineDescriptor {std::vector<NmbFunction *> linked[4];};
+ static bool linkedHandles(NSArray<id<MTLFunction>> *functions,std::vector<NmbFunction *> &out);
++// The colour format a render pipeline is built for. The runtime makes no texture of Apple's extended-range formats (550 to 555:
++// RGB10A8_2P_XR10, BGRA10_XR, BGR10_XR and their sRGB twins), so no pass can draw into one, but iPadOS 17's QuartzCore still builds its
++// low-power pipelines for them at start and the render server exits when one is refused. A pipeline that blends or reads such a target
++// is refused by the translator, because Metal keeps the target as half floats during a pass. It is built for that representation here;
++// the encoder compares a pipeline's formats with its pass's, so it cannot draw into a target of another format.
++static uint64_t pipelineColorFormat(MTLPixelFormat format) {
++ const uint64_t raw=(uint64_t)format;
++ return raw>=550 && raw<=555?(uint64_t)MTLPixelFormatRGBA16Float:raw;
++}
+ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NBRenderDescriptor *p,NSError **error) {
+  if(![(id)d.vertexFunction isKindOfClass:[NBFunction class]] || (d.fragmentFunction && ![(id)d.fragmentFunction isKindOfClass:[NBFunction class]])) {
+   if(error)*error=nbError(@"foreign function");return false;
+@@ -5587,7 +5596,7 @@
+  p->fragment_private_linked=p->linked[3].data();p->fragment_private_linked_count=p->linked[3].size();
+  for(unsigned i=0;i<8;i++) {
+   MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];
+-  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
++  p->colors[i]={pipelineColorFormat(a.pixelFormat),(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
+       (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};
+  }
+  p->depth_format=d.depthAttachmentPixelFormat;p->stencil_format=d.stencilAttachmentPixelFormat;p->samples=singleSample()?1:d.rasterSampleCount;
