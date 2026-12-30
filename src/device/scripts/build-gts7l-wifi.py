@@ -31,6 +31,13 @@ ATH11K = ('ce', 'core', 'dbring', 'dp', 'dp_rx', 'dp_tx', 'fw', 'hal', 'hal_rx',
 RENAMED = ('sock_release', 'aes_encrypt')
 # 换成 WifiModule.c 的，以及只给 WCN7850 用的
 REPLACED = {'src/nw_wifi.c', 'src/nw_debug.c', 'src/nw_mhi.c'}
+# 对 ath11k 源码的改动：文件名、原文、换成的内容
+CHANGES = {
+    # 管理帧由一个后台任务发送。适配层只有一个线程，mac80211 断开网络时持有锁，这期间不运行其他后台任务，
+    # 断开的通知发不出去，等待发送完成的 3 次各 5 秒全部超时。先让这个任务运行，再等待
+    'mac.c': ('\tif (drop)\n\t\treturn;\n\n\tath11k_mac_flush_tx_complete(ar);',
+              '\tif (drop)\n\t\treturn;\n\n\tflush_work(&ar->wmi_mgmt_tx_work);\n\tath11k_mac_flush_tx_complete(ar);'),
+}
 FOLDERS = {'mac80211': 'out/mac80211', 'cfg80211': 'out/cfg80211', 'crypto': 'out/crypto', 'generated': 'out', 'mhi': 'out/mhi-src', 'qmi': 'out/os-src'}
 
 
@@ -55,7 +62,7 @@ def firmware(name):
 
 
 def driver_tree():
-    """ath11k 的源码目录：原文件的链接，加上空的跟踪点。"""
+    """ath11k 的源码目录：原文件的链接，加上空的跟踪点和 CHANGES 里的改动。"""
     linux = COMPONENT / 'deps/linux/drivers/net/wireless/ath'
     tree = OUT / 'driver/ath11k'
     tree.mkdir(parents=True, exist_ok=True)
@@ -63,7 +70,14 @@ def driver_tree():
     for path in [*sorted((linux / 'ath11k').glob('*.[ch]')), linux / 'spectral_common.h']:
         link = tree / path.name if path.parent.name == 'ath11k' else tree.parent / path.name
         names |= set(re.findall(r'trace_ath11k_\w+', path.read_text()))
-        if path.name != 'trace.h' and not link.exists():
+        if path.parent.name == 'ath11k' and path.name in CHANGES:
+            before, after = CHANGES[path.name]
+            source = path.read_text()
+            if source.count(before) != 1:
+                raise SystemExit(f'{path.name} 和预期不同，不能修改')
+            link.unlink(missing_ok=True)
+            link.write_text(source.replace(before, after))
+        elif path.name != 'trace.h' and not link.exists():
             link.symlink_to(path)
     lines = ['#pragma once', *(f'#define {name}(...) {"0" if name.endswith("_enabled") else "((void)0)"}' for name in sorted(names))]
     text = '\n'.join(lines) + '\n'
