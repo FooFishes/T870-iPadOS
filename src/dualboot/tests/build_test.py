@@ -2,7 +2,9 @@
 """build.py 的测试，由 run.sh 运行。两个 boot 镜像和字体都是现做的，选择程序真的编译一次。用法：build_test.py [另一份 build.py]"""
 import errno
 import gzip
+import hashlib
 import importlib.util
+import io
 import os
 import random
 import struct
@@ -11,6 +13,7 @@ import sys
 import tempfile
 import unittest
 import zlib
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -30,7 +33,7 @@ def boot(kernel, ramdisk, dtb, partition):
     head = bytearray(4096)
     head[:8] = b'ANDROID!'
     struct.pack_into('<9I', head, 8, len(kernel), 0, len(ramdisk), 0, 0, 0, 0, 4096, 2)
-    struct.pack_into('<I', head, 1648, len(dtb))
+    struct.pack_into('<II', head, 1644, 1660, len(dtb))
     out = bytes(head) + page(kernel) + page(ramdisk) + page(dtb)
     if partition:
         footer = b'AVBf' + bytes(16) + struct.pack('>QQ', VBMETA, 4096) + bytes(28)
@@ -233,6 +236,32 @@ class Build(unittest.TestCase):
         with mock.patch.object(os, 'open', side_effect=PermissionError):
             build.publish([(self.d / 'dual.img', b'two')])
         self.assertEqual((self.d / 'dual.img').read_bytes(), b'two')
+
+    def test_verify_knows_the_elf(self):
+        """verify.py 接受这次构建的镜像；ELF 是另一次构建的，或者不完整时，都能看出来。"""
+        elf, other = self.d / 'stage.elf', self.d / 'other.elf'
+        self.assertEqual(self.run_tool('other.img', '--elf', other, '--qemu').returncode, 0)
+        self.assertEqual(self.run_tool('dual.img', '--elf', elf, '--remember', '2').returncode, 0)
+        verify = load(TOOL.with_name('verify.py'))
+        verify.ANDROID_SHA256 = hashlib.sha256((self.d / 'android.img').read_bytes()).hexdigest()
+
+        def result(*options):
+            verify.FAILED.clear()
+            with mock.patch.object(sys, 'argv', ['verify.py', *map(str, [self.d / 'dual.img', self.d / 'android.img', self.d / 'ipados.img', *options])]):
+                with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as end:
+                    verify.main()
+            return end.exception.code, list(verify.FAILED)
+
+        self.assertEqual(result(), (0, []))
+        self.assertEqual(result('--elf', elf), (0, []))
+        wrong = ('不要刷写', ['ELF 与镜像里的选择程序是同一次构建的'])
+        self.assertEqual(result('--elf', other), wrong)
+        whole = elf.read_bytes()
+        at = whole.index(b'GTS7DUAL') - 8                    # .stage 的开头
+        for label, content in {'代码差一个字节': whole[:at + 200] + bytes([whole[at + 200] ^ 1]) + whole[at + 201:], '不是 ELF': b'text', '空文件': b''}.items():
+            with self.subTest(label):
+                other.write_bytes(content)
+                self.assertEqual(result('--elf', other), wrong)
 
 
 if __name__ == '__main__':

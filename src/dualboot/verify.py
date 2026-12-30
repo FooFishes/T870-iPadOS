@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """刷写之前检查双系统镜像。只读文件，不接触平板。
 
-用法：verify.py <双系统镜像> <安卓 boot 备份.img> [iPadOS 的 boot.img]
+用法：verify.py <双系统镜像> <安卓 boot 备份.img> [iPadOS 的 boot.img] [--elf 带符号的选择程序]
 
 自己解析格式，不使用 build.py 的代码，这样两边犯同一个错误的可能性小一些。
 任何一项不符都返回非 0，这时不要刷写。选择程序本身的内容靠 QEMU 测试保证，这里只检查它在镜像里的位置和设置。
 第三个参数要是给真机编译的 boot.img（src/uefi/build.sh boot），不能是 QEMU 测试用的。
+--elf 检查 build.py --elf 另存的文件和镜像是不是同一次构建的，用它查日志里的地址之前先核对。
 """
+import argparse
 import hashlib
 import struct
 import sys
@@ -53,10 +55,28 @@ def unpack(blob):
     return data, len(d.unused_data)
 
 
+def stage_of(elf):
+    """ELF 里 .stage 一段的内容，写进镜像的就是它。"""
+    if elf[:6] != b"\x7fELF\x02\x01":
+        return b""
+    table, = struct.unpack_from("<Q", elf, 40)
+    size, count, names = struct.unpack_from("<3H", elf, 58)
+    headers = [struct.unpack_from("<2I4Q", elf, table + i * size) for i in range(count)]   # 名称、类型、标志、地址、偏移、长度
+    for name, _, _, _, at, length in headers:
+        start = headers[names][4] + name
+        if elf[start:start + 7] == b".stage\0":
+            return elf[at:at + length]
+    return b""
+
+
 def main():
-    if len(sys.argv) not in (3, 4):
-        sys.exit(__doc__)
-    dual, android = Path(sys.argv[1]).read_bytes(), Path(sys.argv[2]).read_bytes()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("dual", type=Path)
+    p.add_argument("android", type=Path)
+    p.add_argument("ipados", type=Path, nargs="?")
+    p.add_argument("--elf", type=Path)
+    given = p.parse_args()
+    dual, android = given.dual.read_bytes(), given.android.read_bytes()
     check("安卓备份的 SHA-256 与记录相同", hashlib.sha256(android).hexdigest() == ANDROID_SHA256)
     check("长度与 boot 分区相同", len(dual) == len(android) == PARTITION, f"{len(dual)}")
     if FAILED or dual[:8] != b"ANDROID!":
@@ -108,8 +128,12 @@ def main():
     check("payload 放得进 UEFI 的输入区", payload_size < RAMDISK_ROOM - 0x400000 - old["ramdisk_size"], f"{payload_size} 字节")
     shim, data = image[firmware:firmware + firmware_size], image[payload:payload + payload_size]
     check("UEFI 和 payload 的开头", shim[0x38:0x3C] == b"ARMd" and data[:8] == b"UNXNFAT1")
-    if len(sys.argv) == 4:
-        single = Path(sys.argv[3]).read_bytes()
+    if given.elf:
+        code = stage_of(given.elf.read_bytes())
+        same = image[stage:stage + 8] == code[:8] and image[stage + 72:stage + len(code)] == code[72:]   # 中间 64 字节是 build.py 填的设置
+        check("ELF 与镜像里的选择程序是同一次构建的", len(code) > 72 and same, f"{len(code)} 字节")
+    if given.ipados:
+        single = given.ipados.read_bytes()
         s = fields(single)
         check("UEFI 与单独的 iPadOS 镜像逐字节相同", unpack(section(single, s, "kernel")[1])[0] == shim, f"{len(shim)} 字节")
         check("payload 与单独的 iPadOS 镜像逐字节相同", section(single, s, "ramdisk")[1] == data, f"{len(data)} 字节")

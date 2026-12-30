@@ -57,6 +57,7 @@ boot 镜像（头部只改内核长度）
 # 先用 src/uefi/build.sh daily 生成 iPadOS 的 boot.img。不要用带 autoreset 或 gts7l-script 的测试镜像：选了 iPadOS 就会自动重启或自动点按
 python3 src/dualboot/build.py  t870/backup/partitions/boot.img boot.img dual.img --default android --timeout 5
 python3 src/dualboot/verify.py dual.img t870/backup/partitions/boot.img boot.img     # 有任何一项“不符”就不要刷写
+# 要按日志里的地址查源码时，build.py 加 --elf stage.elf 另存带符号的选择程序；verify.py 加 --elf stage.elf 核对它是不是这个镜像的
 ```
 
 `--remember` 决定是否记住上次的选择，逐级打开：
