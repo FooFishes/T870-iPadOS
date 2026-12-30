@@ -41,7 +41,7 @@ struct Kind {
   uint32_t latency, offset;   // 单位是帧
   uint32_t source;            // 声音来源；0 表示没有这个选项。录音之前 VirtualAudio 会选 imi1（第一个内置麦克风），选不上时在日志里报错
 };
-constexpr Kind microphone = {"Digital Mic", "Tab S7 Microphone", "input", fourcc("micr"), 1, 48, 1440, fourcc("imi1")},
+constexpr Kind microphone = {"Digital Mic", "Tab S7 Microphone", "input", fourcc("micr"), 1, 48, AUDIO_READ_BEHIND, fourcc("imi1")},
   speaker = {"Speaker", "Tab S7 Speaker", "output", fourcc("spkr"), 2, 48, 480, 0};
 // 系统读到的位置比现在晚 offset 帧。一段 480 帧，又可能晚到 AUDIO_FEED_SLACK，要在被读到之前写好
 static_assert(microphone.offset > 480 + AUDIO_FEED_SLACK, "读取的余量不够");
@@ -55,9 +55,11 @@ public:
   static Gts7lAudioDevice *publish(IOService *provider, const Kind &kind, bool live);
   void feed(const int16_t *source, uint32_t frames) {
     IOLockLock(lock);
-    if (feeding) audio_feed_write(&position, samples(), audio_frames(&clock, mach_absolute_time()), source, frames);
+    if (feeding) audio_feed_write(&position, samples(), audio_frames(&clock, mach_absolute_time()), client(), source, frames);
     IOLockUnlock(lock);
   }
+  // 系统读到了哪一帧。它随时会改，只读一次
+  uint64_t client() { return __atomic_load_n(&getIOEngineStatus()->clientInput, __ATOMIC_ACQUIRE); }
   int16_t *samples() const { return static_cast<int16_t *>(ring->getBytesNoCopy()); }
 
   void free() override {
@@ -199,7 +201,7 @@ void Gts7lAudioDevice::fill() {
   IOLockLock(lock);
   if (feeding) {
     uint64_t next;
-    audio_feed_idle(&position, samples(), audio_frames(&clock, mach_absolute_time()));
+    audio_feed_idle(&position, samples(), audio_frames(&clock, mach_absolute_time()), client());
     clock_interval_to_deadline(fillMilliseconds, kMillisecondScale, &next);
     thread_call_enter_delayed(filler, next);
   }
@@ -247,6 +249,8 @@ IOReturn Gts7lAudioDevice::stopIOEngine() {
   // 没有断流时后三项都是 0。behind 是停下时声音落后时钟多少帧，录得越久变得越多说明两边的时钟不一致
   if (live) LOG("%s: %llu frames recorded, %llu silent, %llu late, %llu surplus, %lld behind the clock", kind->uid, f.placed, f.silent, f.late, f.surplus,
                 f.running ? static_cast<int64_t>(frames - f.next) : 0);
+  // 正常时间隔十几毫秒，后两项都是 0。exposed 不是 0 说明清零来得太晚，系统可能读到了一圈以前的声音
+  if (live) LOG("%s: clearing at most %llu ms apart, %llu frames hushed, %llu exposed, system last read up to %llu", kind->uid, f.slowest / (AUDIO_RATE / 1000), f.hushed, f.exposed, f.read);
   return IOAudio2Device::stopIOEngine();
 }
 

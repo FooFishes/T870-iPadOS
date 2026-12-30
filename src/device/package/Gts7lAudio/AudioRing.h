@@ -29,8 +29,14 @@ void audio_ring_write(int16_t *ring, uint64_t frame, const int16_t *source, uint
 // ---- 收到的声音放在哪里，没有声音的地方怎样变成静音 ----
 //
 // 时间轴从引擎启动时算起，第 f 帧放在环里 f % 8192 的位置。系统按时钟读，不管这里有没有写，所以断流时必须在它读到之前
-// 就把下一圈的位置清零，否则它会再读一遍上一圈的声音。做法：环里只保留 [cleared - 8192, cleared) 这些帧，cleared 总比
-// 现在早走 AUDIO_AHEAD 帧，每往前推一段就先清零一段。收到声音时推一次；没有声音时由定时器推（audio_feed_idle），断流多久都一样。
+// 就把下一圈的位置清零，否则它会再读一遍上一圈的声音。做法：环里只保留 [cleared - 8192, cleared) 这些帧，每往前推一段就先
+// 清零一段。收到声音时推一次；没有声音时由定时器推（audio_feed_idle），断流多久都一样。
+//
+// 定时器可能晚来，所以 cleared 要尽量走在前面，又不能盖住系统还没有读的声音：
+//   平时推到“系统已经读完的位置再加一圈”，读过的立刻变成静音，至少比现在早 AUDIO_AHEAD 帧。系统每次读 1024 帧（实测）时，
+//   定时器隔 125 毫秒来一次也读不到旧声音。每次读 2048 帧时读完的位置退得远，只能隔 80 毫秒；更多或者不知道读到哪里时是 70 毫秒
+//   断流超过 AUDIO_STALLED 以后，再和最近两次清零的最长间隔比较，余量不够时把后面要读的部分也变成静音，不管读过没有
+// 收到声音时从不多清，所以正常录音不会缺一块，也不会因此变慢
 //
 // ADSP 和系统计时器用同一个晶振，速度一致，所以声音一段接一段地放，早晚不超过 AUDIO_FEED_SLACK 都算正常。
 // 落后更多时分两种情况：
@@ -38,20 +44,29 @@ void audio_ring_write(int16_t *ring, uint64_t frame, const int16_t *source, uint
 //   ADSP 那边断了，后面的声音按正常的间隔到来：从现在重新对准，中间留着静音
 // 第一段晚到的分不清是哪一种，按送晚了处理，所以断流恢复时会多静音 10 毫秒，但绝不会把旧声音当成现在的
 #define AUDIO_FEED_SLACK 720u       // 15 毫秒。加上一段的长度，要小于系统读取时留的余量（Gts7lAudio.cpp 的 offset）
-#define AUDIO_AHEAD 1920u           // 40 毫秒。定时器最多可以晚这么久再加上 offset；越大，留给系统晚读的时间越少
+#define AUDIO_READ_BEHIND 1440u     // 30 毫秒。系统读到的位置至少比现在晚这么多（safety offset）
+#define AUDIO_AHEAD 1920u           // 40 毫秒。不知道系统读到哪里时，提前这么多清零
+#define AUDIO_STALLED 1920u         // 40 毫秒没有收到声音就是断流，正常每 10 毫秒一段
+#define AUDIO_SLOW 4800u            // 100 毫秒。断流时至少要防住定时器晚这么久
 struct audio_feed {
   uint64_t next;                    // 下一段接在哪一帧
   uint64_t cleared, arrived;        // 环里保留到哪一帧；上一段到达的时间
   bool running, behind;             // behind：上一段落后太多
   uint32_t jumps;                   // 重新对准的次数
   uint64_t placed, silent, late, surplus;   // 帧数：放进环里的、断流时补的静音、晚到而丢掉的、比时钟多出来而丢掉的
+  // 系统读到哪里。client 是它自己写的位置，looked 是上一次来看的时间，block 是它每次读多少；read 之前的确实都读完了，0 表示不知道
+  uint64_t client, looked, block, read;
+  bool plausible;                   // client 从启动以后变过，而且没有跑到时钟前面
+  // 定时器来得有多晚：上一次的时间；最近 5 秒和再之前 5 秒里最长的间隔；从启动以来最长的
+  uint64_t ticked, bucket, recent[2], slowest;
+  uint64_t hushed, exposed;         // 帧数：为了防旧声音而清掉、不能确定系统已经读走的；清零来得太晚，系统可能读到旧声音的
 };
 // 引擎启动时调用，整圈清零
 void audio_feed_start(struct audio_feed *feed, int16_t *ring);
-// now 是现在走到的帧。没有收到声音时也要不断调用，间隔加上误差要小于 AUDIO_AHEAD
-void audio_feed_idle(struct audio_feed *feed, int16_t *ring, uint64_t now);
+// now 是现在走到的帧，client 是系统写在引擎状态里的 clientInput。由定时器不断调用，不管有没有收到声音
+void audio_feed_idle(struct audio_feed *feed, int16_t *ring, uint64_t now, uint64_t client);
 // 收到一段声音。source 的含义同 audio_ring_write
-void audio_feed_write(struct audio_feed *feed, int16_t *ring, uint64_t now, const int16_t *source, uint32_t count);
+void audio_feed_write(struct audio_feed *feed, int16_t *ring, uint64_t now, uint64_t client, const int16_t *source, uint32_t count);
 
 // 绝对值的最大值
 uint32_t audio_peak(const int16_t *samples, uint32_t count);

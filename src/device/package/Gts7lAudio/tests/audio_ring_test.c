@@ -57,15 +57,23 @@ static void test_write(void)
 
 // ---- 断流 ----
 //
-// 模拟录音的三方：ADSP 每 480 帧送来一段，驱动写进环里，系统按时钟每次读走 1024 帧。每个采样里写着它是第几帧录下的，
+// 模拟录音的三方：ADSP 每 480 帧送来一段，驱动写进环里，系统按时钟读走。每个采样里写着它是第几帧录下的，
 // 分在两个环里（低 15 位、其余各位加 1），所以读出来能知道是不是旧声音。环里是 0 就是静音
-enum { PERIOD = 480, READ = 1024, OFFSET = 1440, TICK = 480, BUFFERS = 8, STEP = 48 };   // OFFSET 和 TICK 同 Gts7lAudio.cpp
+enum { PERIOD = 480, READ = 1024, OFFSET = AUDIO_READ_BEHIND, TICK = 480, BUFFERS = 8, STEP = 48 };   // TICK 同 Gts7lAudio.cpp
+// 系统每次读多少帧（实测 1024），什么时候写下它读到哪里
+enum pointer { AFTER, BEFORE, START, NEVER };             // 读完以后；动手之前，过一会儿才读；写的是这一段的开头；从来不写
+struct reader { unsigned size; enum pointer pointer; };
+static const struct reader usual = {READ, AFTER};
+// 定时器每次隔多久来，在 least 和 most 之间
+struct timer { unsigned least, most; };
+static const struct timer prompt = {TICK, TICK};
 struct stall { uint64_t from, length; bool lost; };       // lost：ADSP 停了，没有录下；否则只是驱动没有及时来取
 struct heard { uint64_t old, early, silent, sound, breaks; };
 struct recording {
   struct audio_feed feed[2];
   int16_t ring[2][AUDIO_RING_FRAMES];
   uint64_t before;                                       // 上一个有声音的帧里写着的编号
+  uint64_t client;                                       // 系统写在引擎状态里的位置
 };
 
 static void put(struct recording *r, uint64_t now, uint64_t captured, uint32_t count)
@@ -75,13 +83,13 @@ static void put(struct recording *r, uint64_t now, uint64_t captured, uint32_t c
     part[0][2 * i] = (int16_t)((captured + i) & 0x7fff);
     part[1][2 * i] = (int16_t)(((captured + i) >> 15) + 1);
   }
-  for (int k = 0; k < 2; k++) audio_feed_write(&r->feed[k], r->ring[k], now, part[k], count);
+  for (int k = 0; k < 2; k++) audio_feed_write(&r->feed[k], r->ring[k], now, r->client, part[k], count);
 }
 
-// 读出 [from, from + READ)。录下的时间与读到的位置相差超过一段加上容许的误差，就是旧声音，或者放早了的新声音
-static void take(struct recording *r, uint64_t from, struct heard *h)
+// 读出 [from, from + size)。录下的时间与读到的位置相差超过一段加上容许的误差，就是旧声音，或者放早了的新声音
+static void take(struct recording *r, uint64_t from, unsigned size, struct heard *h)
 {
-  for (uint64_t f = from; f < from + READ; f++) {
+  for (uint64_t f = from; f < from + size; f++) {
     uint32_t at = (uint32_t)(f % AUDIO_RING_FRAMES);
     if (!r->ring[1][at]) { h->silent++; continue; }
     uint64_t captured = (uint64_t)(r->ring[1][at] - 1) << 15 | (uint16_t)r->ring[0][at];
@@ -93,12 +101,14 @@ static void take(struct recording *r, uint64_t from, struct heard *h)
   }
 }
 
-// 从 begin 时刻开始录 length 帧，途中断流几次。定时器每 tick 帧来一次
-static struct heard record(struct recording *r, uint64_t length, const struct stall *stalls, unsigned count, unsigned tick)
+// 录 length 帧，途中断流几次
+static struct heard record(struct recording *r, uint64_t length, const struct stall *stalls, unsigned count, struct timer timer, struct reader reader)
 {
   struct heard h = {0};
   uint64_t captured = 0, made = 0, waiting[BUFFERS], room = 0;     // 正在录的一段从哪里开始；做好了还没有取走的
+  uint64_t tick = 0, reading = 0, from = 0;                        // 定时器下一次什么时候来；系统什么时候动手读，从哪里开始
   uint32_t seed = 7;
+  r->client = 0;
   for (int k = 0; k < 2; k++) audio_feed_start(&r->feed[k], r->ring[k]);
   for (uint64_t now = 0; now < length; now += STEP) {
     bool lost = false, blocked = false;
@@ -115,8 +125,16 @@ static struct heard record(struct recording *r, uint64_t length, const struct st
       for (uint64_t i = 0; i < room; i++) put(r, now, waiting[i], PERIOD);
       room = 0;
     }
-    if (now % tick == 0) for (int k = 0; k < 2; k++) audio_feed_idle(&r->feed[k], r->ring[k], now);
-    if (now % READ < STEP && now >= OFFSET + READ) take(r, now / READ * READ - OFFSET - READ, &h);
+    if (now >= tick) {
+      for (int k = 0; k < 2; k++) audio_feed_idle(&r->feed[k], r->ring[k], now, r->client);
+      tick = now + timer.least + (seed >> 8) % (timer.most - timer.least + 1);
+    }
+    if (now % reader.size < STEP && now >= OFFSET + reader.size) {
+      from = now / reader.size * reader.size - OFFSET - reader.size;
+      reading = now + (reader.pointer == BEFORE ? (seed >> 20) % (reader.size / 2 < PERIOD ? reader.size / 2 : PERIOD) / STEP * STEP : 0);
+      if (reader.pointer != NEVER) r->client = reader.pointer == START ? from : from + reader.size;
+    }
+    if (reading && now >= reading) { take(r, from, reader.size, &h); reading = 0; }
   }
   assert(made);
   return h;
@@ -133,7 +151,7 @@ static void test_stalls(void)
   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
     memset(&r, 0, sizeof(r));
     const struct stall stall = {48000 + 100, cases[i].length, cases[i].lost};
-    struct heard h = record(&r, 144000 + cases[i].length, &stall, 1, TICK);
+    struct heard h = record(&r, 144000 + cases[i].length, &stall, 1, prompt, usual);
     printf("%s：旧声音 %llu 帧，静音 %llu，声音 %llu，接缝 %llu\n", cases[i].what, (unsigned long long)h.old, (unsigned long long)h.silent, (unsigned long long)h.sound,
            (unsigned long long)h.breaks);
     assert(h.old == 0 && h.early <= PERIOD);
@@ -144,16 +162,113 @@ static void test_stalls(void)
     // 恢复以后一直连续：开头一处，断的地方最多两处
     assert(h.breaks <= (cases[i].length ? 3 : 1));
     const struct audio_feed *f = &r.feed[0];
-    assert(f->jumps <= 1 && f->surplus == 0 && f->placed + f->late <= f->next);
+    assert(f->jumps <= 1 && f->surplus == 0 && f->placed + f->late <= f->next && !f->hushed && !f->exposed);
   }
-  // 定时器每次都晚 40 毫秒也来得及
-  memset(&r, 0, sizeof(r));
-  const struct stall gone = {48000 + 100, 240000, true};
-  assert(record(&r, 384000, &gone, 1, TICK + 1920).old == 0);
   // 晚 10 毫秒在系统留的余量以内，听不出来
   memset(&r, 0, sizeof(r));
   const struct stall brief = {48000 + 100, 480, false};
-  assert(record(&r, 144000, &brief, 1, TICK).breaks == 1 && r.feed[0].jumps == 0 && r.feed[0].late == 0);
+  assert(record(&r, 144000, &brief, 1, prompt, usual).breaks == 1 && r.feed[0].jumps == 0 && r.feed[0].late == 0);
+}
+
+static const char *const pointers[] = {"读完再写", "先写再读", "写开头", "不写"};
+
+// 断流时定时器也来得晚：读不到一圈以前的声音。断流和定时器的先后每次都不同
+static void test_slow_timer(void)
+{
+  enum { MS = 48 };
+  static struct recording r;
+  static const struct { struct timer timer; struct reader reader; } cases[] = {
+    {{80 * MS, 80 * MS}, {READ, AFTER}}, {{100 * MS, 100 * MS}, {READ, AFTER}}, {{125 * MS, 125 * MS}, {READ, AFTER}}, {{TICK, 100 * MS}, {READ, AFTER}},
+    {{100 * MS, 100 * MS}, {READ, BEFORE}}, {{100 * MS, 100 * MS}, {READ, START}}, {{100 * MS, 100 * MS}, {256, AFTER}}, {{100 * MS, 100 * MS}, {512, BEFORE}},
+    {{80 * MS, 80 * MS}, {2048, BEFORE}}, {{68 * MS, 68 * MS}, {4096, AFTER}}, {{TICK, 68 * MS}, {READ, NEVER}},
+  };
+  for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    uint64_t old = 0, hushed = 0;
+    for (unsigned begin = 0; begin < 40; begin++) {
+      for (int lost = 0; lost < 2; lost++) {
+        memset(&r, 0, sizeof(r));
+        const struct stall stall = {48000 + begin * 11 * STEP, 48000, lost != 0};
+        struct heard h = record(&r, 144000, &stall, 1, cases[i].timer, cases[i].reader);
+        old += h.old;
+        hushed += r.feed[0].hushed;
+        assert(h.breaks <= 3 && r.feed[0].jumps <= 1);
+        // 没有真的来不及时不能这样报告
+        assert(!r.feed[0].exposed && r.feed[0].slowest + STEP >= cases[i].timer.most / 2);
+      }
+    }
+    printf("定时器隔 %u 到 %u 毫秒，每次读 %u 帧，%s：旧声音 %llu 帧，提前静音 %llu\n", cases[i].timer.least / MS, cases[i].timer.most / MS, cases[i].reader.size,
+           pointers[cases[i].reader.pointer], (unsigned long long)old, (unsigned long long)hushed);
+    assert(old == 0);
+  }
+  // 晚到四分之一秒，怎样都来不及：说得出来
+  memset(&r, 0, sizeof(r));
+  const struct stall stall = {48000, 96000, true};
+  record(&r, 192000, &stall, 1, (struct timer){250 * MS, 250 * MS}, usual);
+  assert(r.feed[0].exposed && r.feed[0].slowest >= 250 * MS);
+}
+
+// 没有断流时，定时器来得再晚、系统一次读多少，声音都是连续的，早晚也不变
+static void test_no_harm(void)
+{
+  static struct recording r;
+  static const unsigned sizes[] = {128, 256, 512, 1024, 2048, 4096};
+  for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+    for (enum pointer pointer = AFTER; pointer <= NEVER; pointer++) {
+      for (unsigned most = TICK; most <= 9600; most *= 2) {
+        memset(&r, 0, sizeof(r));
+        struct heard h = record(&r, 480000, 0, 0, (struct timer){TICK, most}, (struct reader){sizes[i], pointer});
+        const struct audio_feed *f = &r.feed[0];
+        assert(h.old == 0 && h.early == 0 && h.breaks == 1 && h.silent < 2 * PERIOD + 300 && !f->hushed && !f->exposed && !f->late && !f->surplus && !f->jumps);
+      }
+    }
+  }
+}
+
+// 系统写的位置在共享内存里，写什么都不能让我们清掉还没有读的声音，也不能越界
+static void test_pointer(void)
+{
+  static struct recording r;
+  static const int16_t one[PERIOD * AUDIO_CHANNELS] = {1};
+  struct audio_feed *f = &r.feed[0];
+#define look(now, client) audio_feed_write(f, r.ring[0], now, client, one, PERIOD)      // 有声音送来，不是断流
+  audio_feed_start(f, r.ring[0]);
+  // 上一次录音留下的数不算，之后的第一个数还不能说明什么，第二个数说明第一个数之前都读完了
+  audio_feed_idle(f, r.ring[0], 10, 5000);
+  look(6000, 5000);
+  assert(!f->read && f->cleared == 8192);
+  look(6100, 2048);
+  assert(!f->read);
+  look(6200, 3072);
+  assert(f->read == 2048 && f->cleared == 2048 + 8192);
+  look(9000, 3072);
+  assert(f->read == 2048);                                // 最后一块可能还在读，过多久都不算
+  look(10000, 5120);
+  assert(f->read == 4096 && f->cleared == 4096 + 8192);   // 隔了很久才看到的不止一块，按平时的一块算
+  // 往回走，跑到时钟前面：不可信
+  look(10100, 1024);
+  assert(!f->read);
+  look(10200, 6000);
+  look(10300, 10301);
+  look(10800, 10302);
+  assert(!f->read);
+  // 没有超过时钟，但是比系统最多能读到的还靠前：只算到那里
+  audio_feed_start(f, r.ring[0]);
+  audio_feed_idle(f, r.ring[0], 1, 0);
+  look(20000, 19000);
+  look(20001, 19999);
+  assert(f->read == 19000 && f->cleared <= 20001 - OFFSET + 8192);
+  // 乱写
+  uint32_t seed = 9;
+  uint64_t now = 0;
+  audio_feed_start(f, r.ring[0]);
+  for (int i = 0; i < 200000; i++) {
+    seed = seed * 1103515245 + 12345;
+    now += (seed >> 16) % 700;
+    uint64_t client = seed >> 30 == 0 ? ~0ull - seed : seed >> 30 == 1 ? now - (seed >> 8) % 3000 : seed >> 30 == 2 ? now + seed % 100 : 0;
+    if (seed >> 13 & 1) audio_feed_idle(f, r.ring[0], now, client);
+    else audio_feed_write(f, r.ring[0], now, client, one, PERIOD);
+    assert(f->cleared >= now + AUDIO_AHEAD && f->cleared <= AUDIO_RING_FRAMES + (now > OFFSET ? now - OFFSET : 0));
+  }
 }
 
 // 录 30 分钟，每隔几秒断一次，长短不一，两种情况都有
@@ -171,7 +286,7 @@ static void test_long(void)
     at += stalls[count++].length + 140000;
   }
   memset(&r, 0, sizeof(r));
-  struct heard h = record(&r, 30ull * 60 * 48000, stalls, count, TICK);
+  struct heard h = record(&r, 30ull * 60 * 48000, stalls, count, prompt, usual);
   printf("30 分钟断 %u 次：旧声音 %llu 帧，放早了的 %llu，静音 %llu，断流 %llu，重新对准 %u 次\n", count, (unsigned long long)h.old, (unsigned long long)h.early,
          (unsigned long long)h.silent, (unsigned long long)missing, r.feed[0].jumps);
   // 断流后的第一段按“送晚了”放在原来的位置，其实是新录的，所以每次最多有一段放早了
@@ -189,7 +304,7 @@ static void test_restarts(void)
   for (unsigned round = 1; round < 200; round++) {
     // 上一次留在环里的内容都标成很久以后录的，读到就算旧声音
     for (uint32_t i = 0; i < AUDIO_RING_FRAMES; i++) r.ring[1][i] = 20000;
-    struct heard h = record(&r, round * 911, 0, 0, TICK);
+    struct heard h = record(&r, round * 911, 0, 0, prompt, usual);
     assert(h.old == 0);
   }
 }
@@ -202,30 +317,30 @@ static void test_feed(void)
   int16_t one[PERIOD * AUDIO_CHANNELS], two[PERIOD * AUDIO_CHANNELS];
   for (int i = 0; i < PERIOD * 2; i++) { one[i] = 1; two[i] = 2; }
   audio_feed_start(f, ring);
-  audio_feed_write(f, ring, 5000, one, PERIOD);
+  audio_feed_write(f, ring, 5000, 0, one, PERIOD);
   assert(f->next == 5000 && ring[4520] == 1 && ring[4519] == 0 && ring[4999] == 1 && ring[5000] == 0);
   // 比时钟走得快，多出来的丢掉，不往回写
-  audio_feed_write(f, ring, 5000, two, PERIOD);
-  audio_feed_write(f, ring, 5000, two, PERIOD);
+  audio_feed_write(f, ring, 5000, 0, two, PERIOD);
+  audio_feed_write(f, ring, 5000, 0, two, PERIOD);
   assert(f->next == 5480 && f->surplus == PERIOD && f->jumps == 0 && ring[4999] == 1 && ring[5000] == 2 && ring[5480] == 0);
   // 晚了 30 秒的旧包：它的位置早已不在环里，整段丢掉，环里全是静音
-  audio_feed_idle(f, ring, 5000 + 30 * 48000);
+  audio_feed_idle(f, ring, 5000 + 30 * 48000, 0);
   assert(audio_peak(ring, AUDIO_RING_FRAMES) == 0);
-  audio_feed_write(f, ring, 5000 + 30 * 48000, two, PERIOD);
+  audio_feed_write(f, ring, 5000 + 30 * 48000, 0, two, PERIOD);
   assert(audio_peak(ring, AUDIO_RING_FRAMES) == 0 && f->late == PERIOD && f->jumps == 0);
   // 之后按正常间隔到来的，从现在重新对准
   uint64_t now = 5480 + 30 * 48000;
-  audio_feed_write(f, ring, now, one, PERIOD);
+  audio_feed_write(f, ring, now, 0, one, PERIOD);
   assert(f->jumps == 1 && f->next == now && ring[(now - 1) % AUDIO_RING_FRAMES] == 1 && ring[(now - 481) % AUDIO_RING_FRAMES] == 0);
   // 一部分已经不在环里的旧包，只放还在的部分
   audio_feed_start(f, ring);
-  audio_feed_write(f, ring, PERIOD, one, PERIOD);
+  audio_feed_write(f, ring, PERIOD, 0, one, PERIOD);
   uint64_t edge = PERIOD + 100 + AUDIO_RING_FRAMES - AUDIO_AHEAD;
-  audio_feed_write(f, ring, edge, two, PERIOD);
+  audio_feed_write(f, ring, edge, 0, two, PERIOD);
   assert(f->late == 100 && ring[PERIOD + 99] == 0 && ring[PERIOD + 100] == 2 && ring[2 * PERIOD - 1] == 2 && ring[2 * PERIOD] == 0);
   // 没有内容的一段不改变任何东西
   struct audio_feed same = *f;
-  audio_feed_write(f, ring, edge, one, 0);
+  audio_feed_write(f, ring, edge, 0, one, 0);
   assert(!memcmp(&same, f, sizeof(same)));
 }
 
@@ -300,6 +415,9 @@ int main(void)
   test_level();
   test_feed();
   test_stalls();
+  test_slow_timer();
+  test_no_harm();
+  test_pointer();
   test_long();
   test_restarts();
   test_clock(19200000);

@@ -56,19 +56,64 @@ void audio_feed_start(struct audio_feed *feed, int16_t *ring)
   *feed = (struct audio_feed){.cleared = AUDIO_RING_FRAMES};
 }
 
-void audio_feed_idle(struct audio_feed *feed, int16_t *ring, uint64_t now)
+static uint64_t min(uint64_t a, uint64_t b) { return a < b ? a : b; }
+static uint64_t max(uint64_t a, uint64_t b) { return a > b ? a : b; }
+
+// 系统每读一块写一次位置。它在读之前写还是读之后写并不确定，所以最后一块不算读完。
+// 一块有多大，从两次看到的位置得知，隔得久时中间可能有好几块，不算。这个数在共享内存里，跑到时钟前面或者往回走的都不可信
+static void follow(struct audio_feed *feed, uint64_t now, uint64_t client)
 {
-  uint64_t target = now + AUDIO_AHEAD;
+  if (client != feed->client) {
+    bool forward = feed->plausible && client > feed->client && client <= now;
+    if (!forward) feed->block = 0;
+    else if (now - feed->looked <= AUDIO_RATE / 50) feed->block = client - feed->client;
+    feed->read = !forward ? 0 : feed->block ? max(feed->client, client - min(client, feed->block)) : feed->client;
+    feed->plausible = client <= now && feed->ticked;    // 启动后第一次看到的可能是上一次录音留下的
+    feed->client = client;
+  }
+  feed->looked = now;
+}
+
+// 推进到“读完的位置再加一圈”。needed 不是 0 时，系统接下来要读的 needed 帧都要是静音
+static void advance(struct audio_feed *feed, int16_t *ring, uint64_t now, uint64_t client, uint64_t needed)
+{
+  follow(feed, now, client);
+  uint64_t reader = now > AUDIO_READ_BEHIND ? now - AUDIO_READ_BEHIND : 0;      // 系统最多读到这里
+  uint64_t read = min(feed->read, reader), target = now + AUDIO_AHEAD;
+  if (feed->running && reader > feed->cleared) feed->exposed += reader - feed->cleared;
+  if (read) target = max(target, read + AUDIO_RING_FRAMES);
+  uint64_t kept = target;
+  if (reader + needed > target) target = reader + needed;
   if (target <= feed->cleared) return;
+  // 比平时多清掉的，是系统还没有读的声音
+  uint64_t from = max(kept, feed->cleared) - AUDIO_RING_FRAMES, to = min(target - AUDIO_RING_FRAMES, feed->next);
+  if (target > kept && to > from) feed->hushed += to - from;
   // 隔了一圈以上才来时，整圈都是旧的
   uint32_t count = target - feed->cleared < AUDIO_RING_FRAMES ? (uint32_t)(target - feed->cleared) : AUDIO_RING_FRAMES;
   audio_ring_write(ring, target - count, 0, count);
   feed->cleared = target;
 }
 
-void audio_feed_write(struct audio_feed *feed, int16_t *ring, uint64_t now, const int16_t *source, uint32_t count)
+void audio_feed_idle(struct audio_feed *feed, int16_t *ring, uint64_t now, uint64_t client)
 {
-  audio_feed_idle(feed, ring, now);
+  uint64_t gap = feed->ticked ? now - feed->ticked : 0, needed = 0;
+  uint64_t bucket = now / (5 * AUDIO_RATE);
+  if (bucket != feed->bucket) {
+    feed->recent[1] = bucket == feed->bucket + 1 ? feed->recent[0] : 0;
+    feed->recent[0] = 0;
+    feed->bucket = bucket;
+  }
+  feed->recent[0] = max(feed->recent[0], gap);
+  feed->slowest = max(feed->slowest, gap);
+  // 断流时只有定时器在清零，它最近晚过多久，就按以后还会晚那么久来准备
+  if (now - feed->arrived > AUDIO_STALLED) needed = max(max(feed->recent[0], feed->recent[1]), AUDIO_SLOW) + AUDIO_RATE / 100;
+  advance(feed, ring, now, client, min(needed, AUDIO_RING_FRAMES));
+  feed->ticked = max(now, 1);
+}
+
+void audio_feed_write(struct audio_feed *feed, int16_t *ring, uint64_t now, uint64_t client, const int16_t *source, uint32_t count)
+{
+  advance(feed, ring, now, client, 0);
   if (!count) return;
   uint64_t waited = now - feed->arrived;
   feed->arrived = now;
