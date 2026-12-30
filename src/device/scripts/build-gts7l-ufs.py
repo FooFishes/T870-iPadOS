@@ -217,6 +217,25 @@ def kernelcache_and_slide():
     return paths[0], only(set(slides(text)), '预链接偏移')
 
 
+def app_image():
+    """App Cryptex 的镜像和它的信任列表，由 src/kernel/build.sh 从 Apple 的 IPSW 取出。没有时返回 None，系统照常启动，只是缺 Safari 的后台组件。"""
+    paths = [p / '21H461' / 'app-cryptex.dmg' for p in (ROOT / 'out/ipsw', ROOT / '../../../../ipsw')]
+    path = next((p.resolve() for p in paths if p.is_file()), None)
+    if path is None:
+        return None
+    if path.stat().st_size % 4096 or path.read_bytes()[32:36] != b'NXSB':
+        raise SystemExit(f'{path} 不是 APFS 镜像')
+    return path
+
+
+def embed_image():
+    path, source, target = app_image(), OUT / 'app-image.S', OUT / 'app-image.o'
+    source.write_text('\n'.join(['.section __DATA,__const', '.p2align 14', '.globl _gts7l_app_image_start', '_gts7l_app_image_start:',
+                                 *([f'.incbin "{path}"'] if path else []), '.globl _gts7l_app_image_end', '_gts7l_app_image_end:', '.quad 0', '']))
+    subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-Wno-incompatible-sysroot', '-c', source, '-o', target], check=True)
+    return target
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     recipe = platform_recipe()
@@ -247,7 +266,7 @@ def main():
     subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-Wno-incompatible-sysroot', '-c', bindings, '-o', OUT / 'bindings.o'], check=True)
     archive = OUT / 'libGts7lUfs.a'
     archive.unlink(missing_ok=True)
-    subprocess.run(['xcrun', 'ar', 'rcs', archive, driver, *core, OUT / 'bindings.o'], check=True)
+    subprocess.run(['xcrun', 'ar', 'rcs', archive, driver, *core, embed_image(), OUT / 'bindings.o'], check=True)
     (OUT / 'bindings.json').write_text(json.dumps({name: hex(found[name] + slide) for name in needed}, indent=2) + '\n')
     print(f'{archive}：虚函数表 {len(own)} 格，绑定 {len(needed)} 个 IOStorageFamily 符号')
 
