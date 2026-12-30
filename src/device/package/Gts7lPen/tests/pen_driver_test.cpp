@@ -28,6 +28,7 @@ static bool screenOff, writing;                  // writing：笔在写字，中
 static uint64_t dataSince;                       // 上一次熄屏或者亮屏以后，第一次把数据交给系统的时间
 static uint64_t second = 1000;
 extern "C" bool gts7l_display_blank(void) { return screenOff; }
+extern "C" void gts7l_display_wait(bool dark, uint32_t ms) { for (; ms && screenOff == dark; ms--) world.sleep(1); }
 static bool powered() { return world.supply[rail] & 1; }
 
 static bool answers() { return powered() && chip.alive && !chip.hung; }

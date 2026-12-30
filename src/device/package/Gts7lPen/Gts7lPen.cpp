@@ -29,6 +29,7 @@
 #define LOG(format, ...) IOLog("Gts7lPen: " format "\n", ##__VA_ARGS__)
 
 extern "C" bool gts7l_display_blank(void);        // Gts7lDisplay，屏幕是否已熄灭
+extern "C" void gts7l_display_wait(bool dark, uint32_t milliseconds);   // 等到它不再是 dark，或者时间到
 extern "C" void gts7l_pen_stroke(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ms);
 extern "C" void gts7l_pen_button(uint32_t x, uint32_t y);
 extern "C" void gts7l_pen_hover(bool on);
@@ -417,7 +418,7 @@ const char *startAll(Wacom &chip) {
 bool revive(Wacom &chip, struct pen_rescue *rescue) {
   const uint64_t off = milliseconds();
   while (!pen_rescue_over(rescue)) {
-    while (!pen_rescue_due(rescue, gts7l_display_blank(), milliseconds())) IOSleep(500);
+    for (bool dark; !pen_rescue_due(rescue, dark = gts7l_display_blank(), milliseconds());) gts7l_display_wait(dark, rescue->probes ? 1000 : 60000);
     const uint64_t woken = milliseconds();
     const char *failed = startAll(chip);
     LOG("screen is on, try %u of %u, %u extra tries left: the chip %s, it took %llu ms, off for %llu s", rescue->tries, PEN_RESCUES, rescue->probes,
