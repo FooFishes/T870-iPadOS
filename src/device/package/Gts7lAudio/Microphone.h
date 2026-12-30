@@ -1,9 +1,10 @@
 // 平板内置麦克风的硬件部分：时钟、寄存器、ADSP 会话。声音按段交给 MicSink。
-// 副麦克风的供电（ldoc5）也是 Wi-Fi 天线开关的供电，由 Gts7lPcie 打开；没有 Wi-Fi 时只有主麦克风一定有声音
+// 副麦克风的供电（ldoc5）也是 Wi-Fi 天线开关的供电，由 Gts7lPcie 打开，所以要开着 Wi-Fi。
+// 主麦克风在 v133 里没有声音，供电推测是 ldoc4（见 TxMacro.h），启动参数 gts7l-mic-supply=1 时才打开，默认只读
 #pragma once
 #include <stdint.h>
 
-// 在 ADSP 驱动的线程里调用，每 10 毫秒一次。samples 是交错的双声道 16 位采样，只在调用期间有效
+// 在 ADSP 驱动的线程里调用，每 10 毫秒一次。samples 指向交错的双声道 16 位采样里要用的那一路（AudioRing.h 的 audio_pick），只在调用期间有效
 typedef void (*MicSink)(void *context, const int16_t *samples, uint32_t frames);
 
 // 按启动参数 gts7l-mic 准备硬件，可能需要十几秒，所以要在自己的线程里调用。
@@ -14,7 +15,7 @@ typedef void (*MicSink)(void *context, const int16_t *samples, uint32_t frames);
 //   4 读引脚和时钟寄存器，不写
 //   5 设置引脚、麦克风时钟和解调器，读回，再关闭
 //   6 启动 ADSP 的音频端口，再停止
-//   7 录 10 秒，每秒在日志里记一次音量。不经过 iPadOS
+//   7 录 10 秒，每秒在日志里记一次音量，第 2 秒之后打开主麦克风的供电作对比。不经过 iPadOS
 //   8 交给 iPadOS
 bool mic_prepare(uint32_t level, MicSink sink, void *context);
 

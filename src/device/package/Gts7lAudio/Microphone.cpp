@@ -7,8 +7,10 @@
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <pexpert/pexpert.h>
 #include "../Common/SmmuBank.h"
 #include "../Gts7lDsp/DspLink.h"
+#include "../Gts7lPcie/Rpmh.h"
 #include "AudioRing.h"
 #include "MicLink.h"
 #include "TxMacro.h"
@@ -32,6 +34,8 @@ void *sinkContext;
 bool streaming, wanted;
 uint32_t filled, shortPeriods;
 struct audio_level level;                         // 从上一次写进日志以来的音量
+struct audio_pick pick;                          // 交给系统的是哪一路，下一次录音沿用
+constexpr const char *names[AUDIO_CHANNELS] = {"main", "sub"};
 uint32_t sent, received;                         // 消息数，开头的一些写进日志
 constexpr uint32_t logged = 48;
 
@@ -89,8 +93,11 @@ void receive(void *, const void *data, size_t size) {
   const uint32_t frames = bytes / (AUDIO_CHANNELS * sizeof(int16_t));
   IOLockLock(lock);
   audio_level_add(&level, samples, frames);
+  const bool changed = audio_pick_update(&pick, samples, frames);
+  const uint32_t channel = pick.channel;
   IOLockUnlock(lock);
-  if (sink) sink(sinkContext, samples, frames);
+  if (changed) LOG("the other microphone is silent, iPadOS now gets the %s microphone", names[channel]);
+  if (sink) sink(sinkContext, samples + channel, frames);
 }
 
 // 发出已经写好的命令并等待回答，最多 1 秒。结果在 session 里
@@ -193,6 +200,40 @@ struct Codec {
   }
 } codec;
 
+// 时钟和数据引脚各看 200 次，数有多少次是高电平。时钟应当有高有低；数据一直不变说明麦克风没有回应
+void logPins(const char *when) {
+  unsigned highs[AUDIO_PINS] = {};
+  for (unsigned i = 0; i < 200; i++) {
+    for (unsigned k = 0; k < AUDIO_PINS; k++) highs[k] += codec.pins.read(Codec::offset(AUDIO_PIN_LEVEL(6 + k))) & 1;
+    IODelay(1 + i % 7);                          // 间隔不固定，免得总是落在时钟的同一处
+  }
+  LOG("%s: high out of 200: main clock %u data %u, sub clock %u data %u", when, highs[0], highs[1], highs[2], highs[3]);
+}
+
+// ---- 主麦克风的供电 ----
+
+// 只在它没有打开时才打开，电压固定 1.8 V，之后一直开着，与安卓相同。没有 gts7l-mic-supply=1 时只读
+void supplyMain() {
+  static Rpmh rpmh;
+  static bool ready;
+  struct command_entry entry;
+  uint32_t wanted = 0;
+  PE_parse_boot_argn("gts7l-mic-supply", &wanted, sizeof(wanted));
+  if (!ready && !(ready = rpmh.start())) { LOG("cannot reach the supply hardware"); return; }
+  if (!rpmh.find("ldoc4", &entry)) { LOG("ldoc4 is not in the command database"); return; }
+  uint32_t on = 0;
+  auto look = [&](const char *when) {
+    uint32_t volts = 0, mode = 0;
+    const bool ok = rpmh.read(entry.address, &volts) && rpmh.read(entry.address + 4, &on) && rpmh.read(entry.address + 8, &mode);
+    LOG("supply ldoc4 at %05x %s: %s, %u mV, %s, mode %u, raw %08x %08x", entry.address, when, ok ? "read" : "NO ANSWER", volts & 0xffff, on & 1 ? "on" : "off", mode & 0xff, volts, on);
+    return ok;
+  };
+  if (!look("before") || (on & 1) || wanted != 1) return;
+  const RpmhCommand commands[] = {{entry.address, 1800}, {entry.address + 4, 1}};
+  LOG("supply ldoc4 1800 mV %s", rpmh.write(commands, 2) ? "accepted" : "NOT confirmed");
+  look("after");
+}
+
 // ---- 内存 ----
 
 IOBufferMemoryDescriptor *contiguous(uint32_t bytes, uint64_t *physical) {
@@ -288,6 +329,7 @@ bool advance(int last) {
     if (step == MIC_RUN) {
       IOLockLock(lock);
       filled = shortPeriods = 0;
+      pick.level = {};
       streaming = true;
       IOLockUnlock(lock);
       for (uint32_t i = 0; i < periods; i++) {
@@ -302,17 +344,19 @@ bool advance(int last) {
 
 void clearLevel() { IOLockLock(lock); level = {}; IOLockUnlock(lock); }
 
-// 左边是主麦克风 DMIC1，右边是副麦克风 DMIC3
-void logStream(const char *when) {
+// 左边是主麦克风 DMIC1，右边是副麦克风 DMIC3。返回主麦克风有没有声音
+bool logStream(const char *when) {
   IOLockLock(lock);
   const struct audio_level l = level;
+  const uint32_t channel = pick.channel;
   level = {};
   IOLockUnlock(lock);
   const uint32_t left = audio_level_rms10(&l, 0), right = audio_level_rms10(&l, 1);
-  LOG("%s: %u frames; main peak %u rms %u.%u mean %d; sub peak %u rms %u.%u mean %d; %u periods, %u short, %u strange", when, l.frames, l.peak[0], left / 10, left % 10, audio_level_mean(&l, 0),
-      l.peak[1], right / 10, right % 10, audio_level_mean(&l, 1), filled, shortPeriods, session.strange);
+  LOG("%s: %u frames; main peak %u rms %u.%u mean %d; sub peak %u rms %u.%u mean %d; %u periods, %u short, %u strange, using %s", when, l.frames, l.peak[0], left / 10, left % 10, audio_level_mean(&l, 0),
+      l.peak[1], right / 10, right % 10, audio_level_mean(&l, 1), filled, shortPeriods, session.strange, names[channel]);
   const uint32_t fault = bank.fault() & SmmuBank::faultBits;
   if (fault) LOG("SMMU FAULT %08x at %llx, reason %08x", fault, bank.faultAddress(), bank.faultReason());
+  return left >= AUDIO_SILENT_RMS10;
 }
 
 // 3 到 6 级。每一级做完都撤销，为下一级重新开始
@@ -348,16 +392,32 @@ void measure(const char *what, const struct codec_write *change, uint32_t count)
   logStream(what);
 }
 
-// 录 10 秒，然后做几项不需要有人出声的检查：
+// 录 10 秒，前 2 秒主麦克风的供电保持原样，然后打开：主麦克风从没有声音变成有声音，才说明供电就是原因。
+// 接着做几项不需要有人出声的检查：
+//   主麦克风仍然没有声音时，改听时钟的另一个边沿，排除左右接反；
 //   增益从 18 dB 降到 1 dB，底噪应当小到七分之一，说明数据确实来自解调器；
 //   依次停掉两只麦克风的时钟，停掉的那一路应当几乎没有声音，另一路不变，说明声音确实来自那只麦克风
 void rehearse() {
   if (!advance(MIC_RUN)) return;
   clearLevel();
-  for (int second = 1; second <= 10; second++) { IOSleep(1000); logStream("recording"); }
+  bool heard = false;
+  for (int second = 1; second <= 10; second++) {
+    IOSleep(1000);
+    heard = logStream(second <= 2 ? "recording, supply as found" : "recording");
+    if (second != 2) continue;
+    if (alive()) logPins("supply as found");
+    supplyMain();
+    IOSleep(200);                                // 麦克风上电以后的响声不算
+    clearLevel();
+  }
   logChannel("recording");
   if (alive()) {
     codec.report("while recording");
+    logPins("while recording");
+    if (!heard) {
+      measure("main microphone silent, other clock edge", &mic_codec_other_edge, 1);
+      measure("main clock edge again", &mic_codec_main_edge, 1);
+    }
     measure("gain 1 dB", mic_codec_stock_gain, 2);
     measure("gain 18 dB again", mic_codec_gain, 2);
     measure("sub microphone stopped", &mic_codec_silence[1], 1);
@@ -456,6 +516,7 @@ bool mic_prepare(uint32_t level, MicSink receiver, void *context) {
   LOG("level 7: recording");
   if (!openWindow()) { LOG("no buffer for the audio processor"); return false; }
   if (level == 7) { rehearse(); return false; }
+  supplyMain();
 
   thread_t thread;
   if (kernel_thread_start(serve, nullptr, &thread) != KERN_SUCCESS) return false;

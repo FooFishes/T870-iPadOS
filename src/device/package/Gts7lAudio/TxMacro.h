@@ -2,7 +2,8 @@
 // 这里只列出要写的寄存器和顺序，不接触硬件，可以在电脑上测试。
 //
 // 接线（设备树 bolero-cdc、lpi_pinctrl 和 vendor/etc/mixer_paths.xml）：
-//   主麦克风  DMIC1，时钟是音频引脚 6，数据是引脚 7，交给解调器 0
+//   主麦克风  DMIC1，时钟是音频引脚 6，数据是引脚 7，交给解调器 0。设备树没有写它的供电，推测是 pm8150a 的 L4（1.8 V）：
+//             三星的 audio_gts7xl_common.dtsi 让 L4 一直开着，又没有写给谁用；同系列的 canvas 和 picasso 用 L4 给麦克风供电
 //   副麦克风  DMIC3，时钟是音频引脚 8，数据是引脚 9，交给解调器 1，供电是 pm8150a 的 L5（1.8 V）
 //   两个解调器接到端口 TX_CODEC_DMA_TX_3 的两个声道
 // 寄存器的含义取自 Linux 的 lpass-tx-macro.c、lpass-va-macro.c 和 pinctrl-lpass-lpi.c。
@@ -30,6 +31,10 @@ extern const uint32_t mic_codec_start_count, mic_codec_stop_count;
 extern const struct codec_write mic_codec_stock_gain[2], mic_codec_gain[2];
 // 测试用：停止第 n 只麦克风的时钟。真的麦克风随即没有声音，另一只不受影响
 extern const struct codec_write mic_codec_silence[2];
+// 测试用：解调器 0 改听同一条数据线上的 DMIC0（时钟的另一个边沿），再改回 DMIC1
+extern const struct codec_write mic_codec_other_edge, mic_codec_main_edge;
+// 引脚的电平寄存器，第 0 位是输入。number 是 6 到 9
+#define AUDIO_PIN_LEVEL(number) (AUDIO_PINS_BASE + (number) * 0x1000u + 4u)
 
 // 日志里记录的寄存器。前 mic_codec_early_count 个是引脚和时钟开关，设置之前也可以读；
 // 后面的属于解调器，要等模块的时钟打开（mic_codec_start）以后才读。Linux 和原厂驱动也都是先开时钟

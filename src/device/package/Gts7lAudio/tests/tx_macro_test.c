@@ -56,6 +56,11 @@ int main(void)
     assert(at(TX_MACRO_BASE + 0x40C) == 18 && at(TX_MACRO_BASE + 0x48C) == 1);
     run(mic_codec_gain, 2, 0);
     assert(at(TX_MACRO_BASE + 0x40C) == 18 && at(TX_MACRO_BASE + 0x48C) == 18);
+    run(&mic_codec_other_edge, 1, 0);
+    assert(at(TX_MACRO_BASE + 0x100) == 0x10 && at(TX_MACRO_BASE + 0x108) == 0x40);
+    run(&mic_codec_main_edge, 1, 0);
+    assert(at(TX_MACRO_BASE + 0x100) == 0x20 && at(TX_MACRO_BASE + 0x108) == 0x40);
+    assert(cell(AUDIO_PIN_LEVEL(6)) == cell(AUDIO_PINS_BASE + 0x6004) && cell(AUDIO_PIN_LEVEL(9)));
     run(&mic_codec_silence[1], 1, 0);
     assert(at(VA_MACRO_BASE + 0x84) == 5 && at(VA_MACRO_BASE + 0x88) == 4);
     run(mic_codec_stop, mic_codec_stop_count, 0);

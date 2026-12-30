@@ -63,6 +63,8 @@ const struct codec_write mic_codec_stock_gain[2] = {{DECODER(0, VOLUME), 0xFF, S
 const struct codec_write mic_codec_gain[2] = {{DECODER(0, VOLUME), 0xFF, GAIN, 0}, {DECODER(1, VOLUME), 0xFF, GAIN, 0}};
 const struct codec_write mic_codec_silence[2] = {{VA(0x84), MIC_CLOCK_ON, 0, 0}, {VA(0x88), MIC_CLOCK_ON, 0, 0}};
 
+const struct codec_write mic_codec_other_edge = {TX(0x100), 0xF0, 1 << 4, 0}, mic_codec_main_edge = {TX(0x100), 0xF0, 2 << 4, 0};
+
 const struct codec_probe mic_codec_probes[] = {
   {"pin6", PIN(6, 0)}, {"pin7", PIN(7, 0)}, {"pin8", PIN(8, 0)}, {"pin9", PIN(9, 0)},
   {"va clock", VA(0x00)}, {"va counter", VA(0x04)}, {"va top", VA(0x80)}, {"mic clock 0", VA(0x84)}, {"mic clock 1", VA(0x88)}, {"mic reset", VA(0x94)},

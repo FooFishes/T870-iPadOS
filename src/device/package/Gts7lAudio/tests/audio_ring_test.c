@@ -94,8 +94,36 @@ static void test_level(void)
   assert(audio_level_mean(&level, 1) == -7 && audio_level_rms10(&level, 1) == 0 && level.peak[1] == 7);
 }
 
+// 半秒的声音，两路各是一个方波，振幅为 0 就是没有声音。返回有没有换过
+static bool half_second(struct audio_pick *pick, int16_t main_size, int16_t sub_size)
+{
+  int16_t part[480 * AUDIO_CHANNELS];
+  bool changed = false;
+  for (int i = 0; i < 480; i++) { part[2 * i] = i & 1 ? main_size : (int16_t)-main_size; part[2 * i + 1] = i & 1 ? sub_size : (int16_t)-sub_size; }
+  for (int k = 0; k < 50; k++) changed |= audio_pick_update(pick, part, 480);
+  return changed;
+}
+
+static void test_pick(void)
+{
+  struct audio_pick pick = {0};
+  assert(!half_second(&pick, 9, 9) && pick.channel == 0);   // 都有声音，用主麦克风
+  assert(!half_second(&pick, 0, 0) && pick.channel == 0);   // 都没有，不换
+  assert(!half_second(&pick, 9, 0) && pick.channel == 0);
+  assert(half_second(&pick, 0, 9) && pick.channel == 1);    // v133：只有副麦克风有声音
+  assert(!half_second(&pick, 0, 9) && pick.channel == 1);
+  assert(!half_second(&pick, 9, 9) && pick.channel == 1);   // 换过以后不来回换
+  assert(half_second(&pick, 9, 0) && pick.channel == 0);
+  // 换过以后交给系统的是另一路
+  static int16_t ring[AUDIO_RING_FRAMES];
+  const int16_t samples[6] = {1, -1, 2, -2, 3, -3};
+  audio_ring_write(ring, 0, samples + 1, 3);
+  assert(ring[0] == -1 && ring[1] == -2 && ring[2] == -3 && ring[3] == 0);
+}
+
 int main(void)
 {
+  test_pick();
   test_level();
   test_feed();
   test_clock(19200000);

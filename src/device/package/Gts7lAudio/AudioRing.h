@@ -24,7 +24,7 @@ uint64_t audio_frames(const struct audio_clock *clock, uint64_t now);
 // 给两个声道时，其中的自动增益报“格式不支持”（-10868），整条线路建不起来，应用看到的采样率是 0
 // 用测试音填满一圈。amplitude 是最大值
 void audio_fill_tone(int16_t *ring, int16_t amplitude);
-// 把 count 帧里的主麦克风写到从 frame 开始的位置，会绕回开头。source 是收到的双声道，为空时写静音
+// 把一路麦克风的 count 帧写到从 frame 开始的位置，会绕回开头。source 指向收到的双声道里要用的那一路的第一个采样，为空时写静音
 void audio_ring_write(int16_t *ring, uint64_t frame, const int16_t *source, uint32_t count);
 // 收到的一段数据应当放在哪里。ADSP 和系统计时器用同一个晶振，速度一致，所以平时一段接一段；
 // 开始时，或者与现在相差太多时，重新对准：这一段的末尾就是现在
@@ -41,6 +41,14 @@ void audio_level_add(struct audio_level *level, const int16_t *samples, uint32_t
 int32_t audio_level_mean(const struct audio_level *level, uint32_t channel);
 // 减去平均值以后的均方根，单位是十分之一，安静时只有几个单位，取整会看不出差别
 uint32_t audio_level_rms10(const struct audio_level *level, uint32_t channel);
+
+// 选哪一路交给系统。先用主麦克风；每半秒看一次，正在用的那一路没有声音而另一路有，就换过去。
+// 没有工作的麦克风，高通滤波以后是 0（刚开始时均方根 0.4）；工作的麦克风在安静的房间里也有 9 左右的底噪（18 dB，v133 实测）
+#define AUDIO_PICK_FRAMES 24000u
+#define AUDIO_SILENT_RMS10 10u
+struct audio_pick { uint32_t channel; struct audio_level level; };
+// 返回 true 表示刚刚换了一路
+bool audio_pick_update(struct audio_pick *pick, const int16_t *samples, uint32_t frames);
 
 #ifdef __cplusplus
 }

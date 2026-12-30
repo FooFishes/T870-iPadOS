@@ -99,3 +99,14 @@ uint32_t audio_level_rms10(const struct audio_level *level, uint32_t channel)
   for (uint64_t bit = 1u << 19; bit; bit >>= 1) if ((root | bit) * (root | bit) <= rest) root |= bit;
   return (uint32_t)root;
 }
+
+bool audio_pick_update(struct audio_pick *pick, const int16_t *samples, uint32_t frames)
+{
+  audio_level_add(&pick->level, samples, frames);
+  if (pick->level.frames < AUDIO_PICK_FRAMES) return false;
+  uint32_t other = (pick->channel + 1) % AUDIO_CHANNELS;
+  bool change = audio_level_rms10(&pick->level, pick->channel) < AUDIO_SILENT_RMS10 && audio_level_rms10(&pick->level, other) >= AUDIO_SILENT_RMS10;
+  if (change) pick->channel = other;
+  pick->level = (struct audio_level){0};
+  return change;
+}
