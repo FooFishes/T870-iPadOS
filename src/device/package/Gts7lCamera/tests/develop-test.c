@@ -200,8 +200,34 @@ static void cost(void) {
   free(raw); free(bgra); free(scratch); drop(&i); drop(&half);
 }
 
+// 暗处先允许 15 帧，再要求 30 帧，而亮度一直正好：曝光也要马上缩短，减少的部分由增益补上
+static void hurrying(void) {
+  const uint32_t frames[] = {2530, 2034, 1206}, gains[] = {32, 100, 256, 512};
+  for (size_t n = 0; n < sizeof(frames) / sizeof(*frames); n++) for (size_t g = 0; g < sizeof(gains) / sizeof(*gains); g++) {
+    struct camera_stream s = stream(640, 480, 0);
+    s.sensor = 1;
+    s.frame_lines = frames[n];
+    s.exposure_max = frames[n] - 5;
+    struct exposure e;
+    exposure_setup(&e, &s);
+    exposure_slowest(&e, 15);
+    e.lines = e.longest;
+    e.gain = gains[g];
+    e.wait = 3;                                    // 上一次调整还没有生效
+    const uint64_t total = (uint64_t)e.lines * e.gain * e.digital;
+    const struct develop_stats right = {.red = 170, .green = 170, .blue = 170, .luma = EXPOSURE_TARGET};
+    CHECK(!exposure_update(&e, &right) && e.lines > s.exposure_max, "15 frames are allowed");
+    exposure_slowest(&e, 30);
+    CHECK(exposure_update(&e, &right) && e.lines <= s.exposure_max && !e.settled, "still %u lines of %u", e.lines, s.exposure_max);
+    const uint64_t now = (uint64_t)e.lines * e.gain * e.digital;
+    CHECK(now > total - total / 50 && now < total + total / 50, "%llu became %llu", (unsigned long long)total, (unsigned long long)now);
+    for (int i = 0; i < 40; i++) exposure_update(&e, &right);
+    CHECK(e.settled && e.balanced && e.lines <= s.exposure_max, "does not settle");
+  }
+}
+
 int main(void) {
-  curve(); colours(); halves(); scaling(); exposing(); cost();
+  curve(); colours(); halves(); scaling(); exposing(); hurrying(); cost();
   printf(failures ? "%d checks failed\n" : "all checks passed\n", failures);
   return failures != 0;
 }

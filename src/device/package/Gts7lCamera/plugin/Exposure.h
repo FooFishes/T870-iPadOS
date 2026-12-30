@@ -11,6 +11,7 @@ struct exposure {
   struct develop_gains balance;
   uint32_t settled;                 // 连续多少帧不需要调整
   uint32_t wait;                    // 新的值过几帧才生效，这期间不再调整
+  uint32_t balanced;                // 白平衡已经走到位，或者暗到算不出来
 };
 
 enum { EXPOSURE_TARGET = 170 };     // 线性 10 位的平均亮度，经过显示曲线约为 112
@@ -21,5 +22,6 @@ void exposure_slowest(struct exposure *e, uint32_t rate);
 struct develop_gains exposure_gains(const struct exposure *e);
 void exposure_setup(struct exposure *e, const struct camera_stream *s);
 
-// 用一帧的统计更新。返回真表示行数或增益变了，要告诉传感器。stats 是乘过 exposure_gains 之后的
+// 用一帧的统计更新。返回真表示行数或增益变了，要告诉传感器。stats 是乘过 exposure_gains 之后的。
+// 行数超过允许的最多行数时马上缩短，不管亮度是否合适，也不等上一次调整生效
 int exposure_update(struct exposure *e, const struct develop_stats *stats);
