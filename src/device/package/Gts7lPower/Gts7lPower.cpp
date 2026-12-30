@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
-// 实体按键、电池、硬件时钟和温度。对电源管理芯片和充电芯片只读不写。
+// 实体按键、电池、硬件时钟和温度。对电源管理芯片只读不写；充电芯片只有 gts7l-charge=2 时才写。
 //
 // 按键：电源键和音量下接在 PM8150 的 PON，音量上接在 PM8150L 的 3 号引脚，每 20 毫秒看一次，经触摸驱动发布的按键设备交给系统。
 // 电池：MAX77705 里的电量计，每 10 秒读一次，作为 IOPMPowerSource 交给 powerd。有没有接电源每秒看一次。
-// 充电：充电芯片的设置只读不改，状态变化时写进日志。怎样充电现在由引导程序留下的设置决定。
+// 充电：充电芯片的状态有变化时写进日志。默认不改它的设置，怎样充电由引导程序留下的决定。
 // 时钟：PM8150 的 RTC 从上电开始计数，三星把它和真实时间的差存在别处，所以差值由启动参数给出。
 // 温度：两组 TSENS，每秒读一次。芯片过热时逐档降低图形核心和处理器的最高频率，冷却后恢复。
 // 每样一个线程，写记录的另有一个，哪个停住都不影响别的。
@@ -12,6 +12,8 @@
 //   gts7l-power=1        启用
 //   gts7l-power=2        不接触硬件，发布一个 80% 的电池，并照常写 gts7l-health.txt（QEMU 测试用）
 //   gts7l-power=2 gts7l-battery-test=N   同上，电量每 N 秒变一次，从 21% 用到 0，用来检查低电量提示和关机
+//   gts7l-charge=1       按电池的温度、循环次数和电源能给的电流算出应当怎样设置充电芯片，写进日志，不改芯片
+//   gts7l-charge=2       照这样设置，并每 10 秒给芯片的看门狗清零（没有在真机上试过，先不要用）
 //   gts7l-clock=N        RTC 计数加上 N 等于 UTC 秒数
 //   gts7l-health=1       每 2 秒把温度、电池和频率写进 /private/var/gts7l-health.txt 并落盘，用来查突然断电的原因
 //   gts7l-health=N       2 到 60：仍然每 2 秒记一次，先攒在内存里，每 N 秒写一次，少打扰闪存
@@ -152,6 +154,14 @@ public:
     uint8_t first = CHARGER_FIRST, second = PORT_FIRST;
     return bus.transfer(CHARGER_ADDRESS, &first, 1, chip, CHARGER_COUNT) && bus.transfer(PORT_ADDRESS, &second, 1, port, PORT_COUNT);
   }
+  bool set(const struct charge_write &w) {
+    uint8_t message[2] = {w.at, 0}, now = 0;
+    if (!bus.transfer(CHARGER_ADDRESS, message, 1, &now, 1)) return false;
+    message[1] = static_cast<uint8_t>((now & ~w.mask) | w.value);
+    if (!bus.transfer(CHARGER_ADDRESS, message, 2, nullptr, 0)) return false;
+    // 清零看门狗的两位读回来不一定还是写进去的
+    return w.at == 0xBD || (bus.transfer(CHARGER_ADDRESS, message, 1, &now, 1) && (now & w.mask) == w.value);
+  }
   uint32_t error() const { return bus.lastError; }
 };
 
@@ -167,6 +177,27 @@ void showCharger(FuelGauge &gauge, struct charger_state *before) {
   for (unsigned i = 0; i < sizeof(values); i++) snprintf(text + 3 * i, 4, " %02x", values[i]);
   LOG("charger: %s, charging %s, phase %d, input %d of %d mA, battery up to %d mA and %d mV, watchdog %s;%s", now.connected ? "powered" : "no power",
       now.enabled ? "on" : "off", now.phase, now.input, now.offered, now.charge, now.cutoff, now.expired ? "EXPIRED" : now.watchdog ? "on" : "off", text);
+}
+
+// 按电池现在的情况设置充电。每次读到电池以后调用；读不到就不会调用，芯片的看门狗到时候会停止充电
+void manageCharger(FuelGauge &gauge, const struct battery_state &battery, struct charge_plan *plan, unsigned level) {
+  uint8_t values[CHARGER_COUNT + PORT_COUNT];
+  struct charger_state now = {};
+  struct charge_write writes[CHARGE_WRITES];
+  if (!level || !gauge.charger(values, values + CHARGER_COUNT)) return;
+  charger_decode(values, values + CHARGER_COUNT, &now);
+  const struct charge_plan before = *plan;
+  charge_update(plan, &now, &battery);
+  const unsigned count = charge_writes(plan, values, writes);
+  if (memcmp(&before, plan, sizeof(before)) != 0)
+    LOG("charge plan at %d, %d cycles: %s, input %d mA, battery %d mA up to %d mV, %u registers%s", battery.tenths, battery.cycles, plan->on ? "on" : plan->full ? "full" : "off", plan->input,
+        plan->charge, plan->cutoff, count, level < 2 ? ", nothing written" : "");
+  static uint32_t failures;
+  for (unsigned i = 0; i < count && level >= 2; i++) {
+    if (gauge.set(writes[i])) continue;
+    if (worthLogging(++failures)) LOG("charger register %02x NOT set, %u times so far, bus status %08x", writes[i].at, failures, gauge.error());
+    return;      // 看门狗也不清零：设置不对时宁可停止充电
+  }
 }
 
 // 系统宣布过关机，或者已经调用了 reboot
@@ -351,6 +382,9 @@ void watchBattery(void *, wait_result_t) {
   struct battery_tracker tracker = {};
   struct battery_guard guard = {};
   struct charger_state charger = {};
+  struct charge_plan plan = {CHARGE_NORMAL, false, false, 0, 0, 0};
+  unsigned chargeLevel = 0;
+  PE_parse_boot_argn("gts7l-charge", &chargeLevel, sizeof(chargeLevel));
   Gts7lBattery *source = nullptr;
   uint32_t failures = 0;
   const bool measuring = gauge.start();
@@ -371,6 +405,7 @@ void watchBattery(void *, wait_result_t) {
     failures = 0;
     const bool charging = tracker.charging;
     battery_track(&tracker, &state, connected, uptime());
+    manageCharger(gauge, state, &plan, chargeLevel);
     if (tracker.charging != charging) LOG("%s, %d mA", tracker.charging ? "charging" : connected ? "powered but not charging" : "on battery", state.milliamps);
     if (!state.percent) LOG("the battery is empty at %d mV, the system should shut down", state.millivolts);
     locked([&] { latest.battery = state; latest.powered = connected; batteryRead = uptime(); });

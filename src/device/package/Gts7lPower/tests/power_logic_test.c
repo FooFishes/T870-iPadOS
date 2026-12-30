@@ -147,6 +147,67 @@ int main(void) {
     }
     chip[0] = 0; charger_decode(chip, port, &c); CHECK(!c.connected && !c.offered);
   }
+  // 怎样充电
+  {
+    struct charge_plan plan = {.band = CHARGE_NORMAL};
+    struct charger_state source = {.connected = true, .offered = 3000, .phase = 1};
+    struct battery_state b = {.percent = 50, .tenths = 250, .cycles = 50};
+    // 温度来回走一遍，每段的电流和截止电压；在边上要多走 2 度才回去
+    static const struct { int tenths, charge, cutoff; } walk[] = {
+        {250, 3150, 4380}, {419, 3150, 4380}, {420, 2750, 4150}, {401, 2750, 4150}, {400, 3150, 4380}, {499, 2750, 4150}, {500, 0, 4150}, {481, 0, 4150}, {480, 2750, 4150},
+        {600, 0, 4150}, {300, 3150, 4380}, {151, 3150, 4380}, {150, 1850, 4150}, {169, 1850, 4150}, {170, 3150, 4380}, {50, 750, 4150}, {69, 750, 4150}, {70, 1850, 4150},
+        {0, 0, 4150}, {19, 0, 4150}, {20, 750, 4150}, {-50, 0, 4150}, {200, 3150, 4380}, {-50, 0, 4150}, {550, 0, 4150}, {-10, 0, 4150}, {430, 2750, 4150}, {100, 1850, 4150}};
+    for (unsigned i = 0; i < sizeof walk / sizeof *walk; i++) {
+      b.tenths = walk[i].tenths; charge_update(&plan, &source, &b);
+      CHECK(plan.charge == walk[i].charge && plan.on == (walk[i].charge > 0) && plan.cutoff == walk[i].cutoff && plan.input == 3000);
+    }
+    b.tenths = 250; charge_update(&plan, &source, &b);
+    static const struct { int cycles, cutoff; } ages[] = {{299, 4380}, {300, 4360}, {400, 4340}, {699, 4340}, {700, 4320}, {1000, 4270}, {3000, 4270}};
+    for (unsigned i = 0; i < sizeof ages / sizeof *ages; i++) { b.cycles = ages[i].cycles; charge_update(&plan, &source, &b); CHECK(plan.cutoff == ages[i].cutoff); }
+    b.cycles = 50;
+    // 充满以后停下，低于 98% 再充；拔掉重新算
+    b.percent = 100; source.phase = 3; charge_update(&plan, &source, &b); CHECK(plan.on);
+    source.phase = 4; charge_update(&plan, &source, &b); CHECK(!plan.on && plan.full);
+    source.phase = 8; b.percent = 98; charge_update(&plan, &source, &b); CHECK(!plan.on && plan.full);
+    b.percent = 97; charge_update(&plan, &source, &b); CHECK(plan.on && !plan.full);
+    b.percent = 100; source.phase = 4; charge_update(&plan, &source, &b); CHECK(plan.full);
+    source.connected = false; source.offered = 0; charge_update(&plan, &source, &b); CHECK(!plan.on && !plan.full && plan.input == 500);
+
+    // 写进芯片以后，读出来的就是想要的；再算一次只剩看门狗。任何时候都是先放好限制再开始，先停下再改限制
+    const uint8_t real[CHARGER_COUNT] = {0xdf, 0xe0, 0x38, 0x00, 0xff, 0x14, 0x38, 0x7f, 0x9f, 0x16, 0x6f, 0xec, 0x34, 0x02, 0xf7, 0x7b, 0x00, 0x68}, none[PORT_COUNT] = {0};
+    static const uint8_t modes[] = {0x00, 0x04, 0x05, 0x14, 0x15};
+    for (unsigned m = 0; m < sizeof modes; m++)
+      for (int tenths = -20; tenths <= 520; tenths += 45)
+        for (int offered = 500; offered <= 3000; offered += 500) {
+          uint8_t chip[CHARGER_COUNT];
+          struct charge_write w[CHARGE_WRITES];
+          struct charger_state c;
+          memcpy(chip, real, sizeof chip); chip[5] = modes[m]; chip[11] = 0xa0; chip[14] = 0x13;
+          plan = (struct charge_plan){.band = CHARGE_NORMAL};
+          source = (struct charger_state){.connected = true, .offered = offered, .phase = 1};
+          b = (struct battery_state){.percent = 50, .tenths = tenths, .cycles = 50};
+          charge_update(&plan, &source, &b);
+          unsigned count = charge_writes(&plan, chip, w), power = 99, last = 0;
+          CHECK(count && count <= CHARGE_WRITES && w[0].at == 0xBD && w[0].value == 0x0C && w[count - 1].at == 0xBD && w[count - 1].value == 1);
+          for (unsigned i = 0; i < count; i++) {
+            CHECK(!(w[i].value & ~w[i].mask));
+            uint8_t *at = &chip[w[i].at - CHARGER_FIRST]; *at = (uint8_t)((*at & ~w[i].mask) | w[i].value);
+            if (w[i].at == 0xB7) power = i; else if (w[i].at != 0xBD) last = i;
+          }
+          if (power != 99) CHECK(plan.on ? power > last : power == 1);
+          charger_decode(chip, none, &c);
+          CHECK(c.enabled == plan.on && c.watchdog && c.input == plan.input && c.cutoff == plan.cutoff && (!plan.on || c.charge == plan.charge));
+          CHECK(!((chip[7] ^ real[7]) & 0xC0) && !((chip[14] ^ 0x13) & 0x80));       // 别的位不变
+          CHECK(charge_writes(&plan, chip, w) == 1 && w[0].at == 0xBD && w[0].mask == 3);
+        }
+    // 正在往外供电，或者没有见过的用途：一个也不写
+    for (uint8_t mode = 0; mode < 16; mode++) {
+      uint8_t chip[CHARGER_COUNT];
+      struct charge_write w[CHARGE_WRITES];
+      memcpy(chip, real, sizeof chip); chip[5] = (uint8_t)(0x10 | mode);
+      CHECK(!charge_writes(&plan, chip, w) == (mode != 0 && mode != 4 && mode != 5));
+    }
+  }
   // 中间很久没有读到：隔开的读数不算连续
   {
     struct battery_tracker t = {0};
