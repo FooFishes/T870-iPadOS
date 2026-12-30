@@ -39,9 +39,11 @@ HOW = {
 # 这几行随启动参数变化，其余的在同一次构建里都相同。UEFI 每次打包都重新编译，链接器写进去的调试信息编号和编译日期会变，
 # 所以它的摘要只作记录，源码是否相同看“源码 src/uefi/Platforms”、Mu-Silicium 的版本和补丁
 VARIES = ('镜像 ', '内核参数 ', '文件 payload.img ', 'UEFI ', '构建 ')
-# 清单里必须各有一行、而且有内容的项目。少了哪一项，都说不清两份镜像是不是由同样的东西做成
-REQUIRED = ('镜像', '内核参数', 'UniXNU', 'Mu-Silicium', '源码 内核', '源码 设备树和设置', '源码 src/uefi/Platforms', 'UEFI',
-            '文件 xnu-inputs.json', '文件 xnu-patches.list', '文件 kernel.macho', '文件 payload.img', '构建')
+# 清单里必须各有一行的项目，以及内容应有的样子。少了哪一项，或者写进去的不是真正的摘要，都说不清两份镜像是不是由同样的东西做成
+COMMIT, DIGEST = r'[0-9a-f]{40}', r'[0-9a-f]{64}'
+REQUIRED = {'镜像': r'\S+ ' + DIGEST, '内核参数': r'\S+( \S+)*', 'UniXNU': COMMIT, 'Mu-Silicium': COMMIT, '构建': DIGEST,
+            **dict.fromkeys(('源码 内核', '源码 设备树和设置', '源码 src/uefi/Platforms', 'UEFI', '文件 xnu-inputs.json', '文件 xnu-patches.list',
+                             '文件 kernel.macho', '文件 payload.img'), DIGEST)}
 SOURCES = ('package', 'patches', 'scripts', 'configs')
 SETTINGS = ('board', 'components', 'kernel')    # board.toml 里编译内核用到的几段，其余的打包时才用
 digest = lambda data: hashlib.sha256(data).hexdigest()
@@ -139,10 +141,10 @@ def load(image):
         sys.exit(f'{path} 不是这份镜像的清单')
     if lines[-1] != seal(lines[:-1]):
         sys.exit(f'{path} 被改动过，或者是旧格式')
-    for name in REQUIRED:
+    for name, form in REQUIRED.items():
         found = [line[len(name) + 1:] for line in lines if line.startswith(name + ' ')]
-        if len(found) != 1 or not found[0] or found[0].startswith('没有'):
-            sys.exit(f'{path} 里的“{name}”{"没有内容或者没有这一项" if len(found) < 2 else "不止一项"}，不能用来比较')
+        if len(found) != 1 or not re.fullmatch(form, found[0]):
+            sys.exit(f'{path} 里的“{name}”{"不止一项" if len(found) > 1 else "没有内容，或者不是应有的样子" if found else "没有这一项"}，不能用来比较')
     return lines
 
 
