@@ -22,7 +22,7 @@ enum { PANEL_WIDTH = 800, PANEL_HEIGHT = 2560 };   /* 每个控制器负责屏�
 
 /* 面板的亮度数值就是背光 PWM 的占空比。三星的换算：382 约 500 尼特，是平时的最高值；
    462 约 600 尼特，只在强光下由环境光传感器启用，这里不用。设备树规定的最小值是 4 */
-enum { BACKLIGHT_MIN = 4, BACKLIGHT_DEFAULT = 133, BACKLIGHT_MAX = 382 };
+enum { BACKLIGHT_OFF = 0, BACKLIGHT_MIN = 4, BACKLIGHT_DEFAULT = 133, BACKLIGHT_MAX = 382 };
 
 struct dsi_io {
   void *cookie;
@@ -50,12 +50,12 @@ struct dsi_report {
 
 /* 只读：能不能安全地发送亮度命令 */
 enum dsi_result dsi_check(const struct dsi_io *io);
-/* 设置亮度。数值会限制在 BACKLIGHT_MIN 和 BACKLIGHT_MAX 之间。控制器的设置在结束后恢复原样，画面不受影响 */
+/* 设置亮度。BACKLIGHT_OFF 关掉背光，其他数值会限制在 BACKLIGHT_MIN 和 BACKLIGHT_MAX 之间。控制器的设置在结束后恢复原样，画面不受影响 */
 enum dsi_result dsi_set_brightness(const struct dsi_io *io, uint32_t level, struct dsi_report *report);
 /* 读取面板当前的亮度 */
 enum dsi_result dsi_get_brightness(const struct dsi_io *io, uint32_t *level, struct dsi_report *report);
 
-/* 系统请求的数值换成允许的亮度。0 或负数表示熄屏：现在还没有办法唤醒，所以只降到最暗，不关掉背光 */
+/* 系统请求的数值换成允许的亮度。熄屏时系统先请求最暗，再提交空白画面，背光在那时才关掉，见 Backlight.cpp */
 uint32_t backlight_level(int64_t requested);
 /* 渐变过程中 elapsed 时刻的亮度，时间单位任意 */
 uint32_t backlight_fade(uint32_t from, uint32_t to, uint64_t elapsed, uint64_t total);

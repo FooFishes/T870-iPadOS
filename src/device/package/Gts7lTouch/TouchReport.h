@@ -7,6 +7,7 @@
 //   - 手指抬起时要再报一次，两个标志都为 0，坐标保持最后的位置；
 //   - 报告里没有“来自屏幕边缘”的标记，系统的边缘手势（回主屏幕、控制中心）却要靠它，由驱动另外加到事件上。
 #pragma once
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "Nt36523.h"
@@ -34,6 +35,14 @@ int touch_encode(struct touch_tracker *tracker, const struct nvt_contact *contac
 
 // 从屏幕边缘开始的触点，第 i 位对应编号为 i + 1 的触点。抬起的那一帧仍然包含它
 unsigned touch_edges(const struct touch_tracker *tracker);
+
+// 识别双击：两次都在 300 毫秒内抬起、没有移动，间隔不超过 400 毫秒，位置相近。每次触点变化时调用，第二次抬起时返回 true。now 的单位是毫秒
+struct double_tap {
+  uint64_t began, ended;
+  uint16_t x, y;
+  bool down, moved, once, second;   // once：已有一次单击；second：正在按的是第二次
+};
+bool touch_double_tap(struct double_tap *t, const struct nvt_contact *contacts, int count, uint64_t now);
 
 #ifdef __cplusplus
 }

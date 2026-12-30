@@ -30,6 +30,7 @@ extern volatile uint32_t native_legacy_formats[10], native_legacy_swapstat[16]; 
 bool native_aks_state_enabled(void);
 void ramoops_release_screen(void);  // ramoops-console.patch
 void gts7l_backlight_start(void);   // Backlight.cpp
+void gts7l_backlight_power(bool on);
 void gts7l_scanout_start(uint64_t base, uint64_t bytes);  // Scanout.cpp
 void gts7l_scanout_show_first(void);
 void gts7l_scanout_report(void);
@@ -133,6 +134,7 @@ void startDisplay() {
 
 volatile uint64_t clients, swaps, rejected, transfers, failures, blanks, keyCalls, keyErrors;
 volatile uint32_t screenTaken;
+volatile bool blankFrame, blankScreen;   // 正在处理的是空白画面；屏幕上现在是空白画面
 volatile uint64_t copyTicks, copies;
 
 uint64_t nanoseconds(uint64_t ticks) {
@@ -260,15 +262,21 @@ void native_legacy_transfer_observed(IOReturn status, const void *, uint64_t byt
   uint64_t n = increment(status ? &failures : &transfers);
   if (worthLogging(n)) LOG("%s %llu, status %x, %llu bytes", status ? "failed transfer" : "frame", n, status, bytes);
   if (status) return;
+  // 系统熄屏时提交一次空白画面，亮屏时重新提交正常画面。系统关闭显示电源的请求不会到达这里，所以用画面来判断
+  const bool blank = blankFrame;
+  blankFrame = false;
+  if (blank != blankScreen) { blankScreen = blank; gts7l_backlight_power(!blank); }
   frameCopied();
   reportFrames();
 }
 
-// kind 1 是全黑的画面
+// kind 1 是系统要求的空白画面，随后会有一次 native_legacy_transfer_observed
 void native_legacy_frame_observed(unsigned kind, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+  if (kind == 1) blankFrame = true;
   if (uint64_t n = kind == 1 ? increment(&blanks) : 0; n && worthLogging(n)) LOG("blank frame %llu", n);
 }
 
+bool gts7l_display_blank(void) { return blankScreen; }
 void native_legacy_swap_stage(unsigned) {}
 void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
 void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t) {

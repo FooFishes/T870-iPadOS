@@ -43,6 +43,8 @@ static const char personalities[] =
 static_assert(VENDOR == 1256 && PRODUCT == 2160, "personalities");
 
 extern "C" void gts7l_screenshot(uint32_t number);   // Gts7lDisplay
+extern "C" bool gts7l_display_blank(void);           // 同上，屏幕是否已熄灭
+extern "C" void gts7l_buttons(uint8_t pressed);
 extern "C" uintptr_t gts7l_event_driver_vtable[];   // IOHIDEventDriver 的虚函数表，由构建脚本绑定
 
 // ---- 交给系统的设备 ----
@@ -103,6 +105,7 @@ OSDefineMetaClassAndStructors(Gts7lTouchController, IOService)
 namespace {
 Gts7lHidPanel *screen, *buttons;
 struct touch_tracker tracker;
+struct double_tap taps;
 uint64_t reports;
 
 // 只记录第 1、2、4、8…次，日志不会被刷屏
@@ -158,6 +161,17 @@ bool EdgeMarker::install(IOService *driver) {
   return true;
 }
 
+// 本机扮演的 iPad 有主屏幕按钮，系统没有“轻点唤醒”。熄屏时双击，等于按一下主屏幕按钮
+void wakeOnDoubleTap(const struct nvt_contact *contacts, int count) {
+  uint64_t now;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+  if (!touch_double_tap(&taps, contacts, count, now / 1000000) || !gts7l_display_blank()) return;
+  LOG("double tap, waking up");
+  gts7l_buttons(1);
+  IOSleep(60);
+  gts7l_buttons(0);
+}
+
 void deliver(const struct nvt_contact *contacts, int count) {
   uint8_t report[TOUCH_REPORT_SIZE];
   if (!touch_encode(&tracker, contacts, count, report)) return;
@@ -171,9 +185,11 @@ void slide(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ms) {
   for (int i = 0; i <= steps; i++) {
     struct nvt_contact c = {0, 5, static_cast<uint16_t>(static_cast<int>(x0) + dx * i / steps), static_cast<uint16_t>(static_cast<int>(y0) + dy * i / steps)};
     deliver(&c, 1);
+    wakeOnDoubleTap(&c, 1);
     IOSleep(12);
   }
   deliver(nullptr, 0);
+  wakeOnDoubleTap(nullptr, 0);
 }
 
 void demonstrate() {
@@ -216,6 +232,8 @@ public:
     if (key) { gts7l_buttons(static_cast<uint8_t>(key)); IOSleep(100); gts7l_buttons(0); }
     const bool inside = v[0] < TOUCH_WIDTH && v[2] < TOUCH_WIDTH && v[1] < TOUCH_HEIGHT && v[3] < TOUCH_HEIGHT;
     if (count == 2 && inside) slide(v[0], v[1], v[0], v[1], 72);
+    // 第三个数是连续点按的次数
+    if (count == 3 && inside) for (uint32_t i = 0; i < v[2] && i < 5; i++) { slide(v[0], v[1], v[0], v[1], 72); IOSleep(100); }
     if (count >= 4 && inside) slide(v[0], v[1], v[2], v[3], count == 5 ? v[4] : 200);
     shotDue = now + 3;
     advance();
@@ -314,7 +332,7 @@ void run(void *parameter, wait_result_t) {
   script.load();
   for (;;) {
     struct nvt_contact contacts[NVT_CONTACTS];
-    if (hardware && chip.poll(contacts, &count) && count >= 0) deliver(contacts, count);
+    if (hardware && chip.poll(contacts, &count) && count >= 0) { deliver(contacts, count); wakeOnDoubleTap(contacts, count); }
     IOSleep(count > 0 ? 3 : 8);
     clock_sec_t seconds;
     clock_usec_t fraction;

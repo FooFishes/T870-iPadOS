@@ -108,7 +108,7 @@ void test() {
 class Gts7lBacklight : public IOService {
   OSDeclareDefaultStructors(Gts7lBacklight)
   IOLock *lock;
-  bool simulated, changed;
+  bool simulated, changed, dark;               // dark：已经熄屏
   uint32_t current, from, target;              // current 为 0 表示还不知道
   uint64_t begun, period, requests, sent;
   unsigned failures;
@@ -120,6 +120,7 @@ class Gts7lBacklight : public IOService {
 
 public:
   bool startWith(IOService *provider, bool withoutPanel);
+  void setPower(bool on);
   IOReturn setProperties(OSObject *properties) override;
 };
 OSDefineMetaClassAndStructors(Gts7lBacklight, IOService)
@@ -169,7 +170,7 @@ void Gts7lBacklight::work() {
   IOLockLock(lock);
   for (;;) {
     while (!changed) IOLockSleep(lock, &changed, THREAD_UNINT);
-    uint32_t goal = target, level = current ? backlight_fade(from, goal, microseconds() - begun, period) : goal;
+    uint32_t goal = dark ? static_cast<uint32_t>(BACKLIGHT_OFF) : target, level = current && !dark ? backlight_fade(from, goal, microseconds() - begun, period) : goal;
     if (level == goal) changed = false;
     bool different = level != current && failures < failureLimit;
     IOLockUnlock(lock);
@@ -177,11 +178,24 @@ void Gts7lBacklight::work() {
     if (different && !simulated) failures = result == DSI_OK ? 0 : failures + 1;
     if (failures == failureLimit) { LOG("the panel does not accept commands, giving up"); failures++; }
     if (different && result == DSI_OK) sent++;
-    if (level == goal && result == DSI_OK) publishLevel(level); else IOSleep(stepMs);
+    if (level != goal || result != DSI_OK) IOSleep(stepMs);
+    else if (level != BACKLIGHT_OFF) publishLevel(level);
     IOLockLock(lock);
     if (different && result == DSI_OK) current = level;
     if (result != DSI_OK && failures < failureLimit) changed = true;   // 再试一次
   }
+}
+
+// 熄屏时关掉背光，亮屏时恢复成系统请求的亮度
+void Gts7lBacklight::setPower(bool on) {
+  IOLockLock(lock);
+  if (dark == on) {
+    dark = !on;
+    changed = true;
+    LOG("screen %s, brightness %u", on ? "on" : "off", target);
+    IOLockWakeup(lock, &changed, true);
+  }
+  IOLockUnlock(lock);
 }
 
 IOReturn Gts7lBacklight::setProperties(OSObject *properties) {
@@ -199,6 +213,7 @@ IOReturn Gts7lBacklight::setProperties(OSObject *properties) {
     if (show) LOG("request %llu: brightness %lld, fade %llu ms, now %u, %llu sent", requests, value, length / 1000, current, sent);
     from = current;
     target = backlight_level(value);
+    if (target > BACKLIGHT_MIN) dark = false;   // 系统已经要亮屏，不等第一帧画面
     begun = microseconds();
     period = min(length, longestFade);
     changed = true;
@@ -219,6 +234,7 @@ IOReturn Gts7lBacklight::setProperties(OSObject *properties) {
 
 namespace {
 unsigned level;
+Gts7lBacklight *volatile published;
 
 void publish(bool withoutPanel) {
   OSReturn status = OSKextLoadKextWithIdentifier("com.apple.driver.AppleARMPlatform");
@@ -230,6 +246,7 @@ void publish(bool withoutPanel) {
   if (!service || !service->init() || !service->startWith(IOService::getPlatform(), withoutPanel)) { LOG("cannot publish"); return; }
   LOG("published as %s, id %llx, levels %u to %u%s", service->getMetaClass()->getClassName(), service->getRegistryEntryID(), BACKLIGHT_MIN, BACKLIGHT_MAX,
       withoutPanel ? ", no panel" : "");
+  __atomic_store_n(&published, service, __ATOMIC_RELEASE);
 }
 
 // 显示控制器自己的帧计数（INTF_1，偏移来自本机设备树和 Linux 的 dpu_hw_intf.c），用来核对启动参数 vsync
@@ -257,6 +274,11 @@ void worker(void *, wait_result_t) {
   thread_terminate(current_thread());
 }
 }  // namespace
+
+// 由 Gts7lDisplay.cpp 在熄屏和亮屏时调用
+extern "C" void gts7l_backlight_power(bool on) {
+  if (Gts7lBacklight *service = __atomic_load_n(&published, __ATOMIC_ACQUIRE)) service->setPower(on);
+}
 
 // 由 Gts7lDisplay.cpp 在系统进程启动之前调用
 extern "C" void gts7l_backlight_start(void) {

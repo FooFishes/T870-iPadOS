@@ -65,3 +65,24 @@ unsigned touch_edges(const struct touch_tracker *t) {
   for (unsigned i = 0; i < NVT_CONTACTS; i++) mask |= (unsigned)t->fingers[i].edge << i;
   return mask;
 }
+
+static bool near(const struct double_tap *t, const struct nvt_contact *c, int distance) {
+  const int dx = (int)c->x - t->x, dy = (int)c->y - t->y;
+  return dx * dx + dy * dy <= distance * distance;
+}
+
+bool touch_double_tap(struct double_tap *t, const struct nvt_contact *contacts, int count, uint64_t now) {
+  if (count > 1) { t->down = t->moved = true; return false; }
+  if (count == 1) {
+    if (t->down) { t->moved |= !near(t, contacts, 60); return false; }
+    t->second = t->once && now - t->ended <= 400 && near(t, contacts, 200);
+    t->down = true; t->moved = false; t->began = now;
+    t->x = contacts->x; t->y = contacts->y;
+    return false;
+  }
+  if (!t->down) return false;
+  const bool tap = !t->moved && now - t->began <= 300, done = tap && t->second;
+  t->down = false; t->ended = now;
+  t->once = tap && !done;
+  return done;
+}

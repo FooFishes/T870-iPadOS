@@ -98,7 +98,7 @@ static enum dsi_result send(const struct dsi_io *io, uint32_t first, uint32_t se
 }
 
 enum dsi_result dsi_set_brightness(const struct dsi_io *io, uint32_t level, struct dsi_report *report) {
-  level = backlight_level(level);
+  if (level != BACKLIGHT_OFF) level = backlight_level(level);
   /* 内容是三个字节：命令、高 8 位、低 8 位；最后一个字节只是补齐 */
   return send(io, PACKET_LAST | PACKET_LONG | (uint32_t)TYPE_DCS_LONG_WRITE << 16 | 3, DCS_SET_BRIGHTNESS | (level >> 8) << 8 | (level & 0xff) << 16 | 0xffu << 24, 0, report);
 }

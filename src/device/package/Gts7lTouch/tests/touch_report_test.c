@@ -60,6 +60,24 @@ int main(void) {
     touch_encode(&t, c, 1, r); CHECK(touch_edges(&t) == starts[i].edge << 3);
     touch_encode(&t, c, 0, r); CHECK(touch_edges(&t) == starts[i].edge << 3);
   }
+  // 双击：按下时刻、抬起时刻、位置、按住期间移动的距离
+  static const struct { unsigned down1, up1, x1, move1, down2, up2, x2; bool result; } taps[] = {
+      {1000, 1080, 800, 0, 1200, 1280, 820, true},   {1000, 1080, 800, 0, 1600, 1680, 800, false}, {1000, 1500, 800, 0, 1600, 1680, 800, false},
+      {1000, 1080, 800, 90, 1200, 1280, 800, false}, {1000, 1080, 800, 0, 1200, 1280, 1200, false}, {1000, 1080, 800, 0, 1200, 1700, 800, false}};
+  for (unsigned i = 0; i < sizeof taps / sizeof *taps; i++) {
+    struct double_tap d = {0};
+    CHECK(!touch_double_tap(&d, c, 0, 500));
+    c[0] = (struct nvt_contact){.id = 1, .size = 5, .x = (uint16_t)taps[i].x1, .y = 900};
+    CHECK(!touch_double_tap(&d, c, 1, taps[i].down1));
+    c[0].x = (uint16_t)(taps[i].x1 + taps[i].move1);
+    CHECK(!touch_double_tap(&d, c, 1, taps[i].up1 - 10) && !touch_double_tap(&d, c, 0, taps[i].up1));
+    c[0].x = (uint16_t)taps[i].x2;
+    CHECK(!touch_double_tap(&d, c, 1, taps[i].down2) && touch_double_tap(&d, c, 0, taps[i].up2) == taps[i].result);
+    // 双击之后的下一次点按不会再算一次双击
+    CHECK(!touch_double_tap(&d, c, 1, taps[i].up2 + 700) && !touch_double_tap(&d, c, 0, taps[i].up2 + 760));
+  }
+  struct double_tap d = {0};
+  CHECK(!touch_double_tap(&d, c, 2, 1000) && !touch_double_tap(&d, c, 0, 1050) && !touch_double_tap(&d, c, 1, 1200) && !touch_double_tap(&d, c, 0, 1250));
   printf("%s：%d 项检查，%d 项失败\n", failures ? "FAIL" : "PASS", checks, failures);
   return failures != 0;
 }

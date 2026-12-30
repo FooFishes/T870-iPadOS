@@ -112,7 +112,7 @@ int main(void) {
   for (uint32_t want = 0; want < 600; want++) {
     power_on(); memcpy(before, m.reg, sizeof before);
     check(dsi_set_brightness(&io, want, &r) == DSI_OK, "设置亮度");
-    uint32_t expected = want < 4 ? 4 : want > 382 ? 382 : want;
+    uint32_t expected = want == BACKLIGHT_OFF ? 0 : want < 4 ? 4 : want > 382 ? 382 : want;
     check(m.level == expected && m.packets == 1, "面板收到的亮度");
     check(r.waited <= 25000 && !r.fifo && !r.timeout && !r.ack && !r.phy, "一帧之内发完");
     same(before);
