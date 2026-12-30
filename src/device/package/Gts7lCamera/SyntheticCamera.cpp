@@ -34,7 +34,7 @@ void draw(void *, wait_result_t) {
       const uint64_t now = mach_absolute_time();
       // 200 行、1 倍增益时是标准亮度，自动曝光应当停在附近
       pattern_draw(&format, tick++, min(static_cast<uint64_t>(lines) * gain * 256 / (200 * 32), 4096), static_cast<uint8_t *>(memory[buffer]->getBytesNoCopy()));
-      camera_frame_done(static_cast<uint32_t>(buffer), now, lines, gain);
+      camera_frame_done(static_cast<uint32_t>(buffer), now, lines, gain, shape.row_bytes);
     }
     IOLockLock(lock);
     if (running) IOLockSleepDeadline(lock, &running, next, THREAD_UNINT);

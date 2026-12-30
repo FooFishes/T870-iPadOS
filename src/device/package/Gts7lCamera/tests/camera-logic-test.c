@@ -1,0 +1,47 @@
+// gcc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined tests/camera-logic-test.c CameraLogic.c Pattern.c -o /tmp/t && /tmp/t
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../CameraLogic.h"
+#include "../CameraAbi.h"
+#include "../Pattern.h"
+
+static int failures;
+#define CHECK(what) do { if (!(what)) { printf("FAILED line %d: %s\n", __LINE__, #what); failures++; } } while (0)
+
+int main(void) {
+  uint32_t w[CCI_WORDS] = {0};
+  // 从机 0x2d，寄存器 0x0136 写 0x13：1 字节命令，后面依次是地址高、低和数据
+  CHECK(cci_write(0x2d, 0x0136, 0x13, 1, w) == 3 && w[0] == 0x2d1 && w[1] == 0x13360139 && w[2] == 0x108);
+  CHECK(cci_write(0x10, 0x6f12, 0xabcd, 2, w) == 4 && w[0] == 0x101 && w[1] == 0xab126f49 && w[2] == 0xcd && w[3] == 0x108);
+  CHECK(cci_write(0x2d, 0x0000, 0, 0, w) == 3 && w[1] == 0x00000029 && w[2] == 0x108);
+  CHECK(cci_read(0x2d, 2, w) == 2 && w[1] == 0x2a);
+  CHECK(cci_value(0x00ab485a, 2) == 0x48ab && cci_value(0x00ab485a, 1) == 0x48);
+  // 与 Linux 的 F(频率, 来源, 分频) 算出的数值对照
+  CHECK(source_config(0, 2) == 0x001 && source_config(3, 2) == 0x301 && source_config(2, 32) == 0x21f && source_config(2, 4) == 0x203 && source_config(2, 15) == 0x20e);
+  CHECK(csid_receiver(4, 3) == 0x332103 && csid_receiver(2, 2) == 0x232101);
+  CHECK(csid_stream(CSI_RAW10) == 0x002bf007);
+  struct frame_queue q = {0, 1};
+  CHECK(frame_done(&q) == 0 && q.writing == 1 && q.next == -1);
+  q.next = 3;
+  CHECK(frame_done(&q) == 1 && q.writing == 3);
+  CHECK(exposure_limit(0, 2530, 6) == 1 && exposure_limit(9000, 2530, 6) == 2524 && exposure_limit(100, 2530, 6) == 100);
+
+  enum { width = 1296, height = 972, plain = width / 4 * 5, padded = (plain + 15) / 16 * 16 };
+  CHECK(plain == 1620 && padded == 1632);
+  uint8_t *data = malloc(padded * height);
+  for (int pad = 0; pad < 2; pad++) {
+    const uint32_t row = pad ? padded : plain;
+    memset(data, 0xee, padded * height);
+    const struct pattern_format format = {width, height, row, CAMERA_GRBG, 64};
+    pattern_draw(&format, 3, 256, data);
+    CHECK(received_row(data, width, height, 0xee) == row);
+    const struct raw_summary s = raw_look(data, width, height, row);
+    printf("row %u: means %u %u %u %u, %u to %u\n", row, s.mean[0], s.mean[1], s.mean[2], s.mean[3], s.low, s.high);
+    CHECK(s.low >= 32 && s.high <= 1023 && s.high > 400);
+    CHECK(abs(s.mean[0] - s.mean[3]) < 30);                    // 两个绿色位置应当接近
+  }
+  free(data);
+  puts(failures ? "FAILED" : "all checks passed");
+  return failures != 0;
+}

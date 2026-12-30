@@ -1,4 +1,5 @@
 #include "CameraService.h"
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
@@ -18,17 +19,10 @@ OSObject *owner;                     // 正在使用相机的客户端
 uint32_t lines;                      // 插件写进日志的行数，防止它把日志写满
 constexpr uint32_t lineLimit = 2000;
 
-void freeBuffers() { for (auto &b : buffers) OSSafeReleaseNULL(b); }
-
-bool allocateBuffers(uint32_t bytes) {
-  for (auto &b : buffers) {
-    if (b && b->getLength() >= bytes) continue;
-    OSSafeReleaseNULL(b);
-    b = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | kIOMemoryKernelUserShared, round_page(bytes), PAGE_SIZE);
-    if (!b) { freeBuffers(); return false; }
-    bzero(b->getBytesNoCopy(), b->getLength());
-  }
-  return true;
+uint32_t largestBuffer() {
+  uint32_t most = 0;
+  for (uint32_t i = 0; i < info.streams; i++) most = max(most, info.stream[i].buffer_bytes);
+  return most;
 }
 
 IOReturn start(OSObject *client, uint32_t stream) {
@@ -36,7 +30,7 @@ IOReturn start(OSObject *client, uint32_t stream) {
   IOLockLock(frameLock);
   IOReturn result = kIOReturnExclusiveAccess;
   if (!streaming) {
-    result = allocateBuffers(info.stream[stream].buffer_bytes) ? kIOReturnSuccess : kIOReturnNoMemory;
+    result = camera_allocate(buffers, largestBuffer()) ? kIOReturnSuccess : kIOReturnNoMemory;
     if (!result) { latest = {}; taken = dropped = 0; held = -1; streaming = true; owner = client; }
   }
   IOLockUnlock(frameLock);
@@ -81,6 +75,16 @@ IOReturn waitFrame(camera_frame *out) {
 }
 }  // namespace
 
+bool camera_allocate(IOBufferMemoryDescriptor *list[CAMERA_BUFFERS], uint32_t bytes) {
+  for (int i = 0; i < CAMERA_BUFFERS; i++) {
+    if (list[i]) continue;
+    list[i] = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | kIOMemoryKernelUserShared, round_page(bytes), PAGE_SIZE);
+    if (!list[i]) return false;
+    bzero(list[i]->getBytesNoCopy(), list[i]->getLength());
+  }
+  return true;
+}
+
 int camera_next_buffer(int busy) {
   IOLockLock(frameLock);
   int found = -1;
@@ -90,10 +94,10 @@ int camera_next_buffer(int busy) {
   return found;                      // 四个缓冲区最多占用三个，总能找到
 }
 
-void camera_frame_done(uint32_t buffer, uint64_t hostTime, uint32_t exposure, uint32_t gain) {
+void camera_frame_done(uint32_t buffer, uint64_t hostTime, uint32_t exposure, uint32_t gain, uint32_t rowBytes) {
   IOLockLock(frameLock);
   if (latest.sequence != taken) dropped++;
-  latest = {hostTime, latest.sequence + 1, buffer, exposure, gain, 0, 0};
+  latest = {hostTime, latest.sequence + 1, buffer, exposure, gain, 0, rowBytes};
   IOLockWakeup(frameLock, &latest, false);
   IOLockUnlock(frameLock);
 }
@@ -176,6 +180,26 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleH13CamIn, IOService)
 
+// 系统按设备树判断有没有相机：MobileGestalt 的 still-camera 看 /arm-io/isp 有没有 camera-front 或 camera-rear 这两个属性，
+// 没有时 SpringBoard 隐藏「相机」。设备树里不固定写它，只在相机可用时加上。这个节点只供查询，不会匹配任何驱动
+static void describeHardware() {
+  IORegistryEntry *bus = IORegistryEntry::fromPath("/arm-io", gIODTPlane), *old = IORegistryEntry::fromPath("/arm-io/isp", gIODTPlane);
+  auto *node = bus && !old ? OSTypeAlloc(IORegistryEntry) : nullptr;
+  bool placed = false;
+  if (node && node->init()) {
+    const uint32_t one = 1;
+    node->setName("isp", gIODTPlane);
+    node->setProperty("name", const_cast<char *>("isp"), 4);
+    for (uint32_t i = 0; i < info.streams; i++)
+      node->setProperty(info.stream[i].position == CAMERA_FRONT ? "camera-front" : "camera-rear", const_cast<uint32_t *>(&one), sizeof(one));
+    placed = node->attachToParent(bus, gIODTPlane);
+  }
+  LOG("camera entry in the device tree: %s", placed ? "added" : old ? "already there" : bus ? "failed" : "no /arm-io");
+  OSSafeReleaseNULL(node);
+  OSSafeReleaseNULL(old);
+  OSSafeReleaseNULL(bus);
+}
+
 bool camera_publish(const CameraSource *wanted) {
   if (source) return false;
   frameLock = IOLockAlloc();
@@ -184,6 +208,7 @@ bool camera_publish(const CameraSource *wanted) {
   source = wanted;
   info.abi = CAMERA_ABI;
   source->describe(&info);
+  if (info.streams) describeHardware();
   // 沙盒只允许 mediaserverd 打开苹果的相机服务，这个名字的服务在它的名单之外（IOUserClient.cpp 的 native_sandbox_grant）
   service->setProperty("NativeSandboxGrantProcess", "mediaserverd");
   service->setProperty("FirmwareLoaded", kOSBooleanTrue);

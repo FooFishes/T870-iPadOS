@@ -5,7 +5,7 @@
 #pragma once
 #include <stdint.h>
 
-enum { CAMERA_ABI = 1, CAMERA_BUFFERS = 4, CAMERA_STREAMS = 3, CAMERA_LOG_BYTES = 480 };
+enum { CAMERA_ABI = 2, CAMERA_BUFFERS = 4, CAMERA_STREAMS = 3, CAMERA_LOG_BYTES = 480 };
 
 // IOConnectCallMethod 的编号
 enum camera_call {
@@ -25,7 +25,7 @@ enum camera_bayer { CAMERA_RGGB, CAMERA_GRBG, CAMERA_GBRG, CAMERA_BGGR };
 struct camera_stream {
   uint32_t position, sensor;          // sensor：芯片型号，合成画面是 0
   uint32_t width, height;             // 交出的画面
-  uint32_t row_bytes, buffer_bytes;
+  uint32_t row_bytes, buffer_bytes;   // row_bytes 是最大可能的值，实际的在 camera_frame 里
   uint32_t bayer, black_level;        // black_level 按 10 位计
   uint32_t line_ns;                   // 读出一行的时间
   uint32_t frame_lines;               // 一帧的总行数，包括消隐
@@ -43,5 +43,5 @@ struct camera_frame {
   uint32_t sequence, buffer;          // buffer：第几个缓冲区
   uint32_t exposure, gain;            // 这一帧实际使用的值
   uint32_t dropped;                   // 到现在为止丢了多少帧
-  uint32_t reserved;
+  uint32_t row_bytes;                 // 这一帧每行的字节数。硬件是否把行补齐，要收到画面才知道
 };

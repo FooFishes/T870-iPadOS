@@ -284,7 +284,7 @@ static void deliver(struct stream *s, int i, const struct camera_stream *c, cons
 
 static void *run(void *context) {
   struct stream *s = context;
-  const struct camera_stream c = link_info()->stream[s->index];
+  struct camera_stream c = link_info()->stream[s->index];
   pthread_setname_np("T870 camera");
   pthread_set_qos_class_self_np(0x21, 0);      // 与界面同级，否则预览会掉帧
   uint16_t *scratch = malloc(develop_scratch(c.width));
@@ -294,6 +294,8 @@ static void *run(void *context) {
   exposure_setup(&e, &c);
   if (scratch && luma && chroma && d) {
     develop_setup(d, &c, scratch);
+    c.width >>= d->shrink;                     // 从这里起是转换之后的画面
+    c.height >>= d->shrink;
     const struct picture picture = {luma, chroma, c.width, c.height, c.width, c.width};
     uint64_t spent = 0;
     uint32_t frames = 0, empty = 0;
@@ -305,6 +307,7 @@ static void *run(void *context) {
       if (!raw) { if (++empty <= 5) link_log("no frame (%x)", error); if (empty > 600) break; continue; }
       struct develop_stats stats = {0};
       const uint64_t began = mach_absolute_time();
+      if (f.row_bytes && f.row_bytes <= link_info()->stream[s->index].row_bytes) d->row_bytes = f.row_bytes;
       develop_nv12(d, raw, e.balance, luma, c.width, chroma, c.width, &stats);
       spent += mach_absolute_time() - began;
       CFDictionaryRef metadata = describe_frame(&c, &f, &e.balance, s->index);

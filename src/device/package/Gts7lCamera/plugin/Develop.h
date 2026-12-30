@@ -15,7 +15,8 @@ struct develop_stats {
 };
 
 struct develop {
-  uint32_t width, height, row_bytes, bayer, black_level;
+  uint32_t width, height, row_bytes, bayer, black_level;   // 传感器的画面；row_bytes 可以逐帧修改
+  uint32_t shrink;                  // 1：每组 2×2 变成一个像素，画面的宽和高减半
   uint8_t curve[1024];              // 线性 10 位到显示用的 8 位（0 到 255）
   uint16_t *lines;                  // 三行展开后的数据，由调用者给出 develop_scratch() 个字节
 };
@@ -23,7 +24,10 @@ struct develop {
 uint32_t develop_scratch(uint32_t width);
 void develop_setup(struct develop *d, const struct camera_stream *s, uint16_t *scratch);
 
-// 输出全范围的 NV12（BT.601）。stats 可以为空
+// 八百万像素的画面逐点计算太慢，预览也用不到，宽度超过 DEVELOP_FULL 时减半。减半之后每个像素都有自己的红绿蓝，比平滑更清楚
+enum { DEVELOP_FULL = 2048 };
+
+// 输出全范围的 NV12（BT.601），宽和高是 width >> shrink、height >> shrink。stats 可以为空
 void develop_nv12(const struct develop *d, const uint8_t *raw, struct develop_gains gains, uint8_t *luma, uint32_t luma_row,
                   uint8_t *chroma, uint32_t chroma_row, struct develop_stats *stats);
 

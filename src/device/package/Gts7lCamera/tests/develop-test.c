@@ -67,6 +67,32 @@ static void colours(void) {
   }
 }
 
+// 减半的画面与完整画面缩小一半应当接近，四种排列都一样
+static void halves(void) {
+  for (uint32_t bayer = 0; bayer < 4; bayer++) {
+    const struct camera_stream s = stream(2560, 1440, bayer);
+    const struct pattern_format f = format(&s);
+    uint8_t *raw = malloc(s.buffer_bytes);
+    uint16_t *scratch = malloc(develop_scratch(s.width));
+    struct image half = image(1280, 720), full = image(2560, 1440), small = image(1280, 720);
+    struct develop d;
+    struct develop_stats a, b;
+    pattern_draw(&f, 5, 256, raw);
+    develop_setup(&d, &s, scratch);
+    CHECK(d.shrink == 1, "a wide picture is reduced");
+    develop_nv12(&d, raw, (struct develop_gains){300, 256, 400}, half.luma, 1280, half.chroma, 1280, &a);
+    d.shrink = 0;
+    develop_nv12(&d, raw, (struct develop_gains){300, 256, 400}, full.luma, 2560, full.chroma, 2560, &b);
+    scale_picture(&full.p, (struct region){0, 0, 2560, 1440}, &small.p, SCALE_FULL_RANGE);
+    uint32_t far = 0, off = 0;
+    for (uint32_t i = 0; i < 1280 * 720; i++) far += abs(half.luma[i] - small.luma[i]) > 12;
+    for (uint32_t i = 0; i < 1280 * 360; i++) off += abs(half.chroma[i] - small.chroma[i]) > 12;
+    CHECK(far < 1280 * 720 / 50 && off < 1280 * 360 / 50, "bayer %u: %u luma and %u chroma values differ", bayer, far, off);   // 只允许边缘处不同
+    CHECK(abs((int)a.green - (int)b.green) < 12 && abs((int)a.red - (int)b.red) < 12 && abs((int)a.blue - (int)b.blue) < 12, "statistics differ");
+    free(raw); free(scratch); drop(&half); drop(&full); drop(&small);
+  }
+}
+
 static void curve(void) {
   struct develop d;
   const struct camera_stream s = stream(64, 64, 0);
@@ -149,6 +175,20 @@ static void cost(void) {
   for (int n = 0; n < 20; n++) scale_picture(&i.p, (struct region){0, 0, 1920, 1080}, &out, SCALE_FULL_RANGE | SCALE_BGRA);
   printf("1920x1080, ms per frame on this computer: pattern %.2f, NV12 %.2f, to 1280x720 %.2f, to BGRA %.2f\n", (t[1] - t[0]) * 50, (t[2] - t[1]) * 50,
          (t[3] - t[2]) * 50, (seconds() - t[3]) * 50);
+  {
+    const struct camera_stream large = stream(3264, 2448, 1);
+    const struct pattern_format lf = format(&large);
+    uint8_t *lr = malloc(large.buffer_bytes);
+    uint16_t *ls = malloc(develop_scratch(large.width));
+    struct image li = image(1632, 1224);
+    struct develop ld;
+    pattern_draw(&lf, 0, 256, lr);
+    develop_setup(&ld, &large, ls);
+    const double began = seconds();
+    for (int n = 0; n < 20; n++) develop_nv12(&ld, lr, (struct develop_gains){300, 256, 400}, li.luma, 1632, li.chroma, 1632, &st);
+    printf("3264x2448 reduced to 1632x1224, ms per frame: %.2f\n", (seconds() - began) * 50);
+    free(lr); free(ls); drop(&li);
+  }
   if (getenv("PICTURE")) {     // 存成图片供人查看
     FILE *o = fopen(getenv("PICTURE"), "wb");
     fprintf(o, "P6 1920 1080 255\n");
@@ -159,7 +199,7 @@ static void cost(void) {
 }
 
 int main(void) {
-  curve(); colours(); scaling(); exposing(); cost();
+  curve(); colours(); halves(); scaling(); exposing(); cost();
   printf(failures ? "%d checks failed\n" : "all checks passed\n", failures);
   return failures != 0;
 }

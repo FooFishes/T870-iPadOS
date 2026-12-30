@@ -13,9 +13,10 @@ sys.path[:0] = [str(ROOT / 'scripts')]
 from kernel_target import TRIPLE  # noqa: E402
 
 SOURCE = ROOT / 'kits/gts7lwifi/Gts7lCamera'
+UNIXNU = ROOT.parents[4]
 OUT = ROOT / 'build/gts7l-camera'
-CORE = ('Pattern',)
-DRIVER = ('Gts7lCamera', 'CameraService', 'SyntheticCamera', 'PluginFiles')
+CORE = ('Pattern', 'CameraLogic')
+DRIVER = ('Gts7lCamera', 'CameraService', 'SyntheticCamera', 'PluginFiles', 'CameraPower', 'Cci', 'Receiver', 'SensorCamera')
 
 
 def load(path):
@@ -28,6 +29,17 @@ def load(path):
 def device(name):
     """设备层的脚本在构建目录和仓库里都可能存在。"""
     return load(next(p for p in (HERE / name, Path(os.environ.get('UNIXNU_DEVICE', '')) / 'scripts' / name) if p.is_file()))
+
+
+def sensor_tables():
+    """传感器的资料来自平板自己的厂商文件 t870/firmware/camera，不在仓库里。没有时生成空表，相机仍可用合成画面。"""
+    roots = [Path(os.environ[key]) / up for key, up in (('IPADOS', '.'), ('UNIXNU_DEVICE', '../..')) if os.environ.get(key)]
+    folder = next((p for p in (root / 't870/firmware/camera' for root in roots) if p.is_dir()), Path('t870/firmware/camera'))
+    source, notes = load(SOURCE / 'sensors.py').generate(folder)
+    print('\n'.join(notes))
+    path = OUT / 'SensorTables.c'
+    path.write_text(source.replace('"Sensor.h"', f'"{SOURCE / "Sensor.h"}"'))
+    return path
 
 
 def embed(files, target):
@@ -49,7 +61,9 @@ def main():
         if target.stem in CORE:
             ufs.compile_core(SOURCE / f'{target.stem}.c', target)
         else:
-            ufs.compile_object(platform, SOURCE / f'{target.stem}.cpp', target)
+            ufs.compile_object(platform, SOURCE / f'{target.stem}.cpp', target, '-I', str(UNIXNU / 'kits/ArmSmmu4K'))
+    objects.append(OUT / 'SensorTables.o')
+    ufs.compile_core(sensor_tables(), objects[-1])
     objects.append(OUT / 'files.o')
     embed(files, objects[-1])
     archive = OUT / 'libGts7lCamera.a'
