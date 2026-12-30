@@ -95,6 +95,7 @@ struct Engine {
   bool stuck = false, busError = false;                            // 对方一直不让发；下一次发送时 DMA 出错
   bool cancels = true, aborts = true, resets = true;               // 这几种停止的办法有没有用
   unsigned reused = 0;                                             // 引擎还在读缓冲区的时候，内容或者命令被改了
+  uint64_t accesses = 0, moment = 0;                               // 时间没有前进时读写了多少次寄存器
   uint32_t status = 0, dma = 0, dmaIn = 0, received = 0, length = 0;
   uint64_t done = 0, slow = 0;                                     // slow：每个包多用多少微秒
   Bytes sending;
@@ -102,6 +103,8 @@ struct Engine {
   void feed(size_t count) { for (size_t i = 0; i < count; i++) chip.feed(sending[i], fast); }
   void stop(uint32_t bit) { if (active) { feed(length / 2); active = false; } status |= bit; }
   void advance() {
+    if (moment != scheduler.now) { moment = scheduler.now; accesses = 0; }
+    limit(accesses, 10000, "registers without waiting");
     chip.advance();
     if (active && !sending.empty() && memcmp(shared, sending.data(), length)) { reused++; sending.assign(shared, shared + length); }
     if (active && !sending.empty() && !stuck && scheduler.now >= done) {
