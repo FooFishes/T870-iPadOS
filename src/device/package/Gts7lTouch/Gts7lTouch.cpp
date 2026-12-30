@@ -186,7 +186,7 @@ bool install(IOService *driver, gts7l_event_hook &hook) {
 void wakeOnDoubleTap(const struct nvt_contact *contacts, int count) {
   uint64_t now;
   absolutetime_to_nanoseconds(mach_absolute_time(), &now);
-  if (!touch_double_tap(&taps, contacts, count, now / 1000000) || !gts7l_display_blank()) return;
+  if (!touch_double_tap(&taps, contacts, count, now / 1000000) || !gts7l_display_blank() || gts7l_cover_closed()) return;
   LOG("double tap, waking up");
   gts7l_buttons(1);
   IOSleep(60);

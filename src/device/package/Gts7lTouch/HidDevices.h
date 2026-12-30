@@ -18,3 +18,5 @@ extern "C" void gts7l_hid_send(IOService *device, const uint8_t *report, size_t 
 
 // Gts7lPen：笔在屏幕附近。这时手指的触摸当作手掌
 extern "C" bool gts7l_pen_near(void);
+// Gts7lPen：保护壳已合上。这时双击屏幕不唤醒
+extern "C" bool gts7l_cover_closed(void);

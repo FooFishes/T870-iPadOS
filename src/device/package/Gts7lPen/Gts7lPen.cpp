@@ -38,7 +38,7 @@ constexpr uint32_t noHardware = 9;
 constexpr gts7l_hid_kind penKind = {"Tab S7 Pen", pen_descriptor, &pen_descriptor_size, PEN_REPORT_SIZE},
   coverKind = {"Tab S7 Cover", cover_descriptor, &cover_descriptor_size, COVER_REPORT_SIZE};
 IOService *pen, *cover;
-volatile bool penNear;
+volatile bool penNear, coverClosed;
 uint64_t samples;
 
 bool worthLogging(uint64_t count) { return (count & (count - 1)) == 0; }
@@ -338,6 +338,7 @@ void begin(const char *argument, thread_continue_t body) {
 }  // namespace
 
 extern "C" bool gts7l_pen_near(void) { return penNear; }
+extern "C" bool gts7l_cover_closed(void) { return coverClosed; }
 
 // 自动演示，坐标的单位是像素：在同一点悬停并按一下侧键，或者画一笔
 extern "C" void gts7l_pen_button(uint32_t x, uint32_t y) {
@@ -373,6 +374,7 @@ extern "C" void gts7l_pen_hover(bool on) {
 
 extern "C" void gts7l_cover(bool closed) {
   const uint8_t report = closed;
+  coverClosed = closed;
   LOG("cover %s", closed ? "closed" : "opened");
   if (cover) gts7l_hid_send(cover, &report, sizeof(report));
 }
