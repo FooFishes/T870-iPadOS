@@ -29,7 +29,8 @@
 #define LOG(format, ...) IOLog("Gts7lPen: " format "\n", ##__VA_ARGS__)
 
 extern "C" bool gts7l_display_blank(void);        // Gts7lDisplay，屏幕是否已熄灭
-extern "C" void gts7l_display_wait(bool dark, uint32_t milliseconds);   // 等到它不再是 dark，或者时间到
+extern "C" uint32_t gts7l_display_changes(void); // 亮灭一共变了几次，奇数表示现在熄着
+extern "C" void gts7l_display_wait(uint32_t seen, uint32_t milliseconds);   // 等到次数不再是 seen，或者时间到。0 表示一直等
 extern "C" void gts7l_pen_stroke(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ms);
 extern "C" void gts7l_pen_button(uint32_t x, uint32_t y);
 extern "C" void gts7l_pen_hover(bool on);
@@ -418,7 +419,8 @@ const char *startAll(Wacom &chip) {
 bool revive(Wacom &chip, struct pen_rescue *rescue) {
   const uint64_t off = milliseconds();
   while (!pen_rescue_over(rescue)) {
-    for (bool dark; !pen_rescue_due(rescue, dark = gts7l_display_blank(), milliseconds());) gts7l_display_wait(dark, rescue->probes ? 1000 : 60000);
+    for (uint32_t changes; !pen_rescue_due(rescue, changes = gts7l_display_changes(), milliseconds());)
+      gts7l_display_wait(changes, pen_rescue_wait(rescue, changes, milliseconds()));
     const uint64_t woken = milliseconds();
     const char *failed = startAll(chip);
     LOG("screen is on, try %u of %u, %u extra tries left: the chip %s, it took %llu ms, off for %llu s", rescue->tries, PEN_RESCUES, rescue->probes,
@@ -441,7 +443,7 @@ void runPen(void *parameter, wait_result_t) {
   if (const char *failed = level < 4 ? chip.start(level) : startAll(chip)) {
     chip.stop(failed);
     if (level < 4) return;                         // 自检做到哪一步就停在哪一步
-    pen_rescue_lost(&rescue, gts7l_display_blank(), 0);
+    pen_rescue_lost(&rescue, gts7l_display_changes(), false, 0);
     pen_rescue_boot(&rescue, milliseconds());
     if (!revive(chip, &rescue)) return;
   }
@@ -453,7 +455,7 @@ void runPen(void *parameter, wait_result_t) {
     // 亮屏的命令没有应答时，这次亮屏还没有重新识别过，不用等下一次
     const bool atOnce = chip.deaf();
     chip.stop(atOnce ? "the chip does not answer commands any more" : "the chip does not answer any more");
-    pen_rescue_lost(&rescue, atOnce || gts7l_display_blank(), max(chip.lastAnswer(), began) - began);
+    pen_rescue_lost(&rescue, gts7l_display_changes(), atOnce, max(chip.lastAnswer(), began) - began);
   } while (revive(chip, &rescue));
 }
 

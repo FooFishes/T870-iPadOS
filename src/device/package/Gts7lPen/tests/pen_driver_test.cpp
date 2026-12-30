@@ -24,11 +24,17 @@ constexpr uint32_t rail = 0x40a04;
 constexpr uint64_t interruptLevel = 0xf100000 + 0x1000 * 136 + 4;
 // alive：会回答；hung：死机了，断一次电才恢复；working：收到了开始工作的命令
 static struct { bool alive = true, hung, working; unsigned starts, commands, powered; } chip;
-static bool screenOff, writing;                  // writing：笔在写字，中断引脚一直是低的
+static bool writing;                             // 笔在写字，中断引脚一直是低的
+static uint32_t changes;                         // 屏幕亮灭变了几次，奇数表示现在熄着
+static unsigned waited;                          // 等屏幕变化等了几次，也就是醒来几次
 static uint64_t dataSince;                       // 上一次熄屏或者亮屏以后，第一次把数据交给系统的时间
 static uint64_t second = 1000;
-extern "C" bool gts7l_display_blank(void) { return screenOff; }
-extern "C" void gts7l_display_wait(bool dark, uint32_t ms) { for (; ms && screenOff == dark; ms--) world.sleep(1); }
+extern "C" bool gts7l_display_blank(void) { return changes & 1; }
+extern "C" uint32_t gts7l_display_changes(void) { return changes; }
+extern "C" void gts7l_display_wait(uint32_t seen, uint32_t ms) {
+  waited++;
+  for (uint32_t i = 0; changes == seen && (!ms || i < ms); i++) world.sleep(1);
+}
 static bool powered() { return world.supply[rail] & 1; }
 
 static bool answers() { return powered() && chip.alive && !chip.hung; }
@@ -54,7 +60,7 @@ static bool answer(uint8_t *data, unsigned size) {
 }
 static void line() { world.registers[interruptLevel] = !writing; }
 static void draw(bool on) { writing = on; line(); }
-static void turn(uint64_t when, bool off) { world.at(when, [off] { screenOff = off; dataSince = 0; }); }
+static void turn(uint64_t when, bool off) { world.at(when, [off] { changes += (changes & 1) != off; dataSince = 0; }); }
 static void nap(uint64_t when) { turn(when, true); turn(when + 2 * second, false); }   // 熄屏两秒再亮屏
 static void run(uint64_t until) {
   world.command = command;
@@ -140,12 +146,28 @@ static void notAtFirst() {
 }
 static void darkAtFirst() {                      // 开机时屏幕是黑的：不为补探上电，亮屏时试一次就够
   chip.alive = false;
-  screenOff = true;
+  changes = 1;
   world.at(3 * second, [] { CHECK(chip.powered == 1); });
   world.at(100 * second, [] { CHECK(!powered() && chip.powered == 1); });
   turn(101 * second, false);
   run(300 * second);
   CHECK(!powered() && chip.powered == 2);
+}
+// 复核里的情况：认不出来以后一直熄屏，不定时醒来
+static void darkForLong() {
+  chip.alive = false;
+  changes = 1;
+  world.at(3600 * second, [] { CHECK(chip.powered == 1 && waited == 1); });
+  turn(3601 * second, false);
+  run(3602 * second);
+  CHECK(chip.powered == 2);
+}
+// 复核里的情况：熄灭又亮起，等待的线程醒来时只看到亮着。同样算一次亮屏
+static void blink() {
+  chip.alive = false;
+  world.at(100 * second, [] { CHECK(chip.powered == 1 + PEN_PROBES); chip.alive = true; changes += 2; });
+  run(110 * second);
+  CHECK(powered() && chip.powered == 2 + PEN_PROBES && world.logged("is usable") == 1 && waited <= PEN_PROBES + 2);
 }
 static void publishLate() {                      // 芯片是好的，HID 设备一时建不起来：同样再试，其间不留着供电
   world.publishRefuses = true;
@@ -230,7 +252,7 @@ static void notConfirmed() {
 
 int main() {
   static const struct { const char *name; void (*body)(); } cases[] = {{"正常", normal}, {"写字时不再回答", lost}, {"一直不回答", dead}, {"第三次才活", later},
-    {"反复坏", flaky}, {"重试途中熄屏", darkAgain}, {"开机时来得晚", lateAtFirst}, {"开机时认不出来", notAtFirst}, {"开机时屏幕是黑的", darkAtFirst}, {"发布得晚", publishLate}, {"一直发布不了", publishNever}, {"开机时供电没有确认", supplyLate}, {"始终认不出来", neverAtFirst},
+    {"反复坏", flaky}, {"重试途中熄屏", darkAgain}, {"开机时来得晚", lateAtFirst}, {"开机时认不出来", notAtFirst}, {"开机时屏幕是黑的", darkAtFirst}, {"熄屏很久", darkForLong}, {"很快地熄灭又亮起", blink}, {"发布得晚", publishLate}, {"一直发布不了", publishNever}, {"开机时供电没有确认", supplyLate}, {"始终认不出来", neverAtFirst},
     {"没有笔时死机", hungIdle}, {"死机以后熄屏", hungDark}, {"反复死机", hungOften}, {"笔放在一边", farAway}, {"关供电没有确认", notConfirmed}};
   int bad = 0;
   for (const auto &c : cases) {                  // 驱动的状态是全局变量，每个用例用一个新的进程

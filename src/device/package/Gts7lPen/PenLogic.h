@@ -77,16 +77,18 @@ void pen_power_answer(struct pen_power *p, bool wanted, bool answered, uint64_t 
 // 停着的芯片不一定回答读取，运行时读到的又是坐标，没有查过能证明“正在扫描”的命令。所以不去猜，也不为此定时唤醒总线，
 // 只在熄屏时记下亮屏期间收到多少个包，用笔写过字却是 0 时，日志里看得出来
 enum { PEN_RESCUES = 5, PEN_STEADY = 60000, PEN_PROBES = 4 };   // 补探在第一次失败以后 2、5、15、60 秒
+// changes 是屏幕亮灭一共变了几次，奇数表示现在熄着。只看现在是亮是灭，会漏掉等待期间熄灭又亮起的一次
 struct pen_rescue {
-  bool dark;                                    // 上一次看到的屏幕是熄灭的
+  uint32_t woken;                               // 屏幕第几次亮起时已经试过，或者不用试
   unsigned tries;                               // 亮屏时连着试过几次
   unsigned probes;                              // 还剩几次补探
   uint64_t failed;                              // 开机时第一次失败的时间
 };
-// 刚关掉供电。dark 为真时，看到屏幕亮着就试；worked 是这之前工作了多久
-void pen_rescue_lost(struct pen_rescue *r, bool dark, uint64_t worked);
+// 刚关掉供电。atOnce 为真时这次亮屏就试，不等下一次；worked 是这之前工作了多久
+void pen_rescue_lost(struct pen_rescue *r, uint32_t changes, bool atOnce, uint64_t worked);
 void pen_rescue_boot(struct pen_rescue *r, uint64_t now);                  // 开机时就没有成功，安排补探
-bool pen_rescue_due(struct pen_rescue *r, bool dark, uint64_t now);        // 不断调用。现在该试时返回 true，算作一次
+bool pen_rescue_due(struct pen_rescue *r, uint32_t changes, uint64_t now); // 现在该试时返回 true，算作一次
+uint32_t pen_rescue_wait(const struct pen_rescue *r, uint32_t changes, uint64_t now);   // 不该试时，最多等多少毫秒再问；0 表示等屏幕变化就行
 bool pen_rescue_over(const struct pen_rescue *r);                          // 次数都用完了
 
 extern const uint8_t pen_descriptor[], cover_descriptor[];
