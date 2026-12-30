@@ -16,8 +16,9 @@ static bool advance(struct import_task *task, int from, enum import_step to) { r
 static bool stopped(struct import_task *task) { return atomic_load(&task->step) != IMPORT_COPYING; }
 
 enum import_step import_cancel(struct import_task *task) {
-    // 第一次没有换成，说明后台线程刚好提交了，再按已经导入处理
-    if (!advance(task, IMPORT_COPYING, IMPORT_STOPPED)) advance(task, IMPORT_IMPORTED, IMPORT_ONLY);
+    // 按先后顺序试。没有换成，说明后台线程刚好走到了后面
+    if (!advance(task, IMPORT_COPYING, IMPORT_STOPPED) && !advance(task, IMPORT_FINISHING, IMPORT_FINISHING_ONLY))
+        advance(task, IMPORT_IMPORTED, IMPORT_ONLY);
     return atomic_load(&task->step);
 }
 
@@ -107,9 +108,10 @@ static enum import_result import(const char *from, const char *folder, const cha
         result = copy(source, file, (uint64_t)info.st_size, data, data + CHUNK, task, progress, context);
         if (result == IMPORT_OK && fchmod(file, 0644)) result = IMPORT_WRITE;
         if (close(file) && result == IMPORT_OK) result = write_error();
-        // 提交点：换成“已经导入”之后马上改名
-        if (result == IMPORT_OK && !advance(task, IMPORT_COPYING, IMPORT_IMPORTED)) result = IMPORT_CANCELLED;
+        // 提交点：换成“正在改名”之后马上改名
+        if (result == IMPORT_OK && !advance(task, IMPORT_COPYING, IMPORT_FINISHING)) result = IMPORT_CANCELLED;
         if (result == IMPORT_OK && rename(part, target)) result = write_error();
+        if (result == IMPORT_OK && !advance(task, IMPORT_FINISHING, IMPORT_IMPORTED)) advance(task, IMPORT_FINISHING_ONLY, IMPORT_ONLY);
         if (result != IMPORT_OK) unlink(part);
     } else if (data) {
         result = write_error();

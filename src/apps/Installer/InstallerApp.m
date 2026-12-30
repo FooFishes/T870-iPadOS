@@ -126,8 +126,9 @@ static NSString *ImportProblem(enum import_result result) {
         self.imported.text = @"导入：正在取消…";
         return;
     }
-    self.imported.text = @"导入：已经导入，来不及取消";
-    if (step == IMPORT_ONLY) {
+    // 改名期间还不知道成不成，结果由后台做完以后显示
+    self.imported.text = step == IMPORT_FINISHING_ONLY ? @"导入：正在完成…" : @"导入：已经导入，来不及取消";
+    if (step == IMPORT_ONLY || step == IMPORT_FINISHING_ONLY) {
         self.installed.text = @"安装：已取消";
     }
 }

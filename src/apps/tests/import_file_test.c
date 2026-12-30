@@ -181,7 +181,8 @@ int main(int count, char **arguments) {
     task.step = IMPORT_COPYING;
     cancel_at_rename = &task;
     CHECK(import_file(source, folder, "App.ipa", &task, NULL, NULL) == IMPORT_OK && holds(target, wanted, SIZE) && entries() == 1);
-    CHECK(seen == IMPORT_ONLY && import_cancel(&task) == IMPORT_ONLY && !import_begin_install(&task));
+    // 改名的那一刻取消时还不能说已经导入
+    CHECK(seen == IMPORT_FINISHING_ONLY && import_cancel(&task) == IMPORT_ONLY && !import_begin_install(&task));
     clear();
     task.step = IMPORT_COPYING;
     CHECK(import_file(source, folder, "App.ipa", &task, NULL, NULL) == IMPORT_OK && import_begin_install(&task));
@@ -191,6 +192,12 @@ int main(int count, char **arguments) {
     rename_error = EIO;
     KEEPS_OLD(IMPORT_WRITE, import_file(source, folder, "App.ipa", &task, NULL, NULL));
     CHECK(!import_begin_install(&task) && import_cancel(&task) == IMPORT_STOPPED);
+    // 改名时取消，改名又失败
+    task.step = IMPORT_COPYING;
+    cancel_at_rename = &task;
+    rename_error = EIO;
+    KEEPS_OLD(IMPORT_WRITE, import_file(source, folder, "App.ipa", &task, NULL, NULL));
+    CHECK(seen == IMPORT_FINISHING_ONLY && import_cancel(&task) == IMPORT_STOPPED && !import_begin_install(&task));
     race();
     sync_error = ENOSPC;
     KEEPS_OLD(IMPORT_SPACE, bring(source, folder, "App.ipa"));
