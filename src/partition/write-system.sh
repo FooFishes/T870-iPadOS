@@ -3,9 +3,9 @@
 #   write-system.sh                 只更新三个系统分区，数据分区 ipados-data 不动
 #   write-system.sh --reset-data    首次安装：系统分区，再清空并重写 ipados-data，里面原有的数据全部丢失
 #   write-system.sh 分区名…         只写指定的分区；写 ipados-data 就是把 iPadOS 恢复成首次启动的状态
-# 再加 --check 时只做写入前的检查，列出要写什么，然后停下。
+# 再加 --check 时只做写入前的检查，列出要写什么，然后停下。返回 0 表示可以写入，不表示平板上现在的 iPadOS 完整。
 # 每个分区都先把第 0 块清零，写完并整个读回核对之后才写第 0 块。中途退出的分区因此不会被当成可用的，重新运行即可；
-# 每次运行结束时会列出这样的分区。
+# 每次运行结束时会说明平板上四个分区的状态：没有写完、读不出来、是不是都来自这份系统盘。
 # 平板上由 writer 独占全部目标，从第一次改动之前到最后一次读回之后；有一个占不住就一个字节也不写。
 # 临时文件放在这次运行自己的目录里，本机和平板各一个，结束时删除，所以几次运行可以同时进行。
 # 环境变量：SYSTEM 为 WSL 里的系统盘，WORK 为 WSL 里的工作目录（默认 ~/unixnu），其余见 src/remote/pad.sh
@@ -24,7 +24,7 @@ for argument in "$@"; do
     --reset-data) reset=1 ;;
     --check) check=1 ;;
     ipados-os | ipados-systemos | ipados-hashes | ipados-data) asked+="$argument " ;;
-    *) sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 2 ;;
+    *) sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 2 ;;
   esac
 done
 [ "$asked" != " " ] || asked=" ipados-os ipados-systemos ipados-hashes "
@@ -45,9 +45,12 @@ clean() { # 只删除自己建的
 }
 trap clean EXIT
 
-# 第一步：只读检查。系统盘完整、平板上的分区都对，才开始写
+# 第一步：只读检查。系统盘完整、平板上的分区都对，才开始写。数据卷也在这里打包好并重放核对过，和系统分区来自同一版；
+# 系统分区写的时候再读一次系统盘，每一块都要和这时的摘要相同
 echo "检查系统盘 $SYSTEM"
-linux python3 src/partition/image.py check "$SYSTEM" "${names[@]}" > "$PACK/system.txt" || { echo "系统盘不能用，没有写入"; exit 1; }
+linux python3 src/partition/image.py "$SYSTEM" "$PACK" "${names[@]}" > "$PACK/system.txt" || { echo "系统盘不能用，没有写入"; exit 1; }
+declare -A version=()
+while read -r _ name head; do version[$name]=$head; done < <(grep '^version ' "$PACK/system.txt")
 
 # 平板上名为 $1 的分区，块数要 $2（-ge 或 -eq）$3。输出设备路径，不能写时输出原因。
 # 名称、设备文件和内核里的分区要是同一个，而且没有人在用。挂载按设备号查，来源写成哪个链接都一样；有一样读不出来，或者
@@ -87,11 +90,7 @@ done
 
 build() { linux clang --target=aarch64-linux-gnu -nostdlib -static -ffreestanding -fuse-ld=lld -O2 "src/partition/$1.c" -o "$PACK/$1"; }
 build writer
-# 数据卷在清空之前打包好，并且重放核对过
-if [[ " ${names[*]} " = *" ipados-data "* ]]; then
-  build verify
-  linux python3 src/partition/image.py pack "$SYSTEM" "$PACK" || { echo "数据卷没有打包成功，没有写入"; exit 1; }
-fi
+[[ " ${names[*]} " != *" ipados-data "* ]] || build verify
 
 echo "将写入平板："
 for line in "${plan[@]}"; do
@@ -101,19 +100,35 @@ for line in "${plan[@]}"; do
 done
 [[ " ${names[*]} " = *" ipados-data "* ]] || echo "  ipados-data 不动"
 
-# 第 0 块全是 0 的分区没有写完。这个状态在闪存里，断电、换电脑以后还在
+# 平板上四个分区现在的状态。第 0 块最后才写，所以它是 0 就是没有写完，和系统盘的相同就是整个分区都来自这份系统盘。
+# 这个状态在闪存里，断电、换电脑以后还在。读满了 4096 字节才算数，否则说读不出来，不当成完整
 remind() {
-  local left
-  left=$(pad shell <<T | tr -d '\r' | paste -sd' ' -
-zero=\$(dd if=/dev/zero bs=4096 count=1 2>/dev/null | sha256sum)
+  local name sum zero left= unknown= same= other=
+  local -A now=()
+  zero=$(head -c 4096 /dev/zero | sha256sum | cut -d' ' -f1)
+  while read -r name sum; do now[$name]=$sum; done < <(pad shell <<T | tr -d '\r'
 for name in ${ALL[*]}; do
-  [ "\$(dd if=/dev/block/by-name/\$name bs=4096 count=1 2>/dev/null | sha256sum)" != "\$zero" ] || echo \$name
+  said=\$({ dd if=/dev/block/by-name/\$name bs=4096 count=1 | sha256sum; } 2>&1)
+  case \$said in *"1+0 records in"*) echo "\$name \$(echo "\$said" | grep -o '[0-9a-f]\{64\}')" ;; esac
 done
 T
-  ) || left=
+  )
+  for name in "${ALL[@]}"; do
+    sum=${now[$name]:-}
+    if [[ ! $sum =~ ^[0-9a-f]{64}$ ]]; then unknown+=" $name"
+    elif [ "$sum" = "$zero" ]; then left+=" $name"
+    elif [ $name = ipados-data ]; then :     # 用过以后和系统盘不同是正常的
+    elif [ "$sum" = "${version[$name]}" ]; then same+=" $name"
+    else other+=" $name"; fi
+  done
+  left=${left# } unknown=${unknown# } same=${same# } other=${other# }
   [ -z "$left" ] || echo "注意：$left 上次没有写完，写好之前 iPadOS 不能启动"
+  [ -z "$unknown" ] || echo "注意：读不出 $unknown，不知道上次有没有写完"
+  if [ -n "$same" ] && [ -n "$other" ]; then echo "注意：$same 来自这份系统盘，$other 是另一版。混在一起时 iPadOS 不能启动，不带分区名重新运行一次"
+  elif [ -n "$other" ]; then echo "平板上的 $other 不是由这份系统盘写的"
+  elif [ -z "$left$unknown" ]; then echo "平板上的三个系统分区都来自这份系统盘"; fi
 }
-[ -z "$check" ] || { remind; echo "检查通过，没有写入"; exit 0; }
+[ -z "$check" ] || { remind; echo "可以写入。只做了检查，没有写入"; exit 0; }
 
 # 把文件传到平板上自己的目录并核对。不用 adb exec-in：经过隧道时它会丢数据，却仍然返回成功
 send() { # $1 本机文件 $2 平板上的名称

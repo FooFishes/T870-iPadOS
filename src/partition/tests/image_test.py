@@ -10,7 +10,7 @@ import struct
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -57,13 +57,12 @@ class Image(unittest.TestCase):
         self.addCleanup(setattr, os, 'pread', os.pread)
 
     def check(self, *labels):
-        with redirect_stdout(io.StringIO()) as out:
-            image.check(str(self.disk), labels or ('ipados-os', 'ipados-systemos', 'ipados-hashes', 'ipados-data'))
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            image.check(str(self.disk), self.d, labels or ('ipados-os', 'ipados-systemos', 'ipados-hashes', 'ipados-data'))
         return out.getvalue()
 
     def pack(self):
-        with redirect_stdout(io.StringIO()):
-            image.pack(str(self.disk), self.d)
+        self.check('ipados-data')
         runs = [tuple(map(int, line.split())) for line in (self.d / 'runs').read_text().splitlines()]
         packed, out = io.BytesIO((self.d / 'data.bin').read_bytes()), bytearray(len(self.data))
         for start, count in runs:
@@ -83,6 +82,7 @@ class Image(unittest.TestCase):
 
     def test_complete(self):
         lines = [line.split() for line in self.check().splitlines()]
+        lines, versions = lines[:-3], lines[-3:]
         self.assertEqual([line[0] for line in lines], ['ipados-os', 'ipados-systemos', 'ipados-hashes', 'ipados-data'])
         # ipados-hashes 只写 8 块校验数据，平板上还要有 65 块放别的
         self.assertEqual([line[2:4] for line in lines], [['300', '300'], ['280', '280'], ['8', '73'], ['6000', '6000']])
@@ -90,6 +90,8 @@ class Image(unittest.TestCase):
         for label, _, blocks, _, whole, head in lines[:3]:
             content = self.disk.read_bytes()[self.at(label):][:int(blocks) * BLOCK]
             self.assertEqual((whole, head), (hashlib.sha256(bytes(BLOCK) + content[BLOCK:]).hexdigest(), hashlib.sha256(content[:BLOCK]).hexdigest()))
+        self.assertEqual(versions, [['version', line[0], line[5]] for line in lines[:3]])
+        self.assertEqual([line.split() for line in self.check('ipados-data').splitlines()[-3:]], versions)      # 只写数据卷时也有
         self.assertEqual(lines[3][4:], ['-', '-'])
         self.assertEqual(self.pack(), (self.data, [(1, 2), (1000, 2), (2047, 3), (4000, 1), (5999, 1)]))
 
@@ -132,6 +134,36 @@ class Image(unittest.TestCase):
         os.pread = lambda file, size, at: real(file, min(size, end - at), at) if at < end else b''
         with self.assertRaises(SystemExit):
             self.pack()
+
+    def test_changed_while_reading(self):
+        """读到一半有人改了系统盘，无论改的地方读过没有，都不能用；换成另一个文件也一样。"""
+        whole, real, data = self.disk.read_bytes(), os.pread, self.at('ipados-data')
+        for block in (0, 1, 500, 4000):
+            for when in (1, 10, 25):
+                self.disk.write_bytes(whole)
+                calls = []
+
+                def changing(file, size, at):
+                    calls.append(at)
+                    if len(calls) == when:
+                        self.damage(data + block * BLOCK + 60)
+                    return real(file, size, at)
+                os.pread = changing
+                with self.subTest(block=block, when=when), self.assertRaises(SystemExit):
+                    self.check()
+                self.assertGreater(len(calls), when)
+        self.disk.write_bytes(whole)
+        calls = []
+
+        def replaced(file, size, at):
+            calls.append(at)
+            if len(calls) == 20:
+                (self.d / 'other.img').write_bytes(bytes(len(whole)))
+                os.replace(self.d / 'other.img', self.disk)
+            return real(file, size, at)
+        os.pread = replaced
+        with self.assertRaises(SystemExit):
+            self.check()
 
     def test_damaged_disk(self):
         whole = self.disk.read_bytes()

@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """检查系统盘镜像、打包数据卷，由 write-system.sh 在 WSL 里调用。只读系统盘，不接触平板。
 
-  image.py check <系统盘> <分区名…>    核对分区表和这些分区的内容，每个分区输出一行：名称 起始块 块数 平板上至少的块数 摘要 第 0 块的摘要
-  image.py pack <系统盘> <输出目录>    ipados-data 里不为零的块合成 data.bin，位置写在 runs，第 0 块单独放在 head.bin
+  image.py <系统盘> <输出目录> <分区名…>
 
-摘要是把第 0 块当作全 0 算的，因为 write-system.sh 核对完其余部分才写第 0 块；第 0 块另有自己的摘要。ipados-data 不算摘要，都输出 -。
+核对分区表和这些分区的内容，每个分区输出一行：名称 起始块 块数 平板上至少的块数 摘要 第 0 块的摘要。
+再给每个系统分区输出一行：version 名称 第 0 块的摘要，用来看平板上现在的是不是这一版。
+分区里有 ipados-data 时打包到输出目录：不为零的块合成 data.bin，位置写在 runs，第 0 块单独放在 head.bin。
+系统盘只打开一次，从头到尾是同一个文件，期间被改过就算失败，所以各个分区一定来自同一版。
+
+摘要是把第 0 块当作全 0 算的，因为 write-system.sh 核对完其余部分才写第 0 块；第 0 块另有自己的摘要。
+ipados-data 不算摘要，都输出 -：要写的内容已经在输出目录里，不会再读系统盘。
 ipados-hashes 的块数只算校验数据，后面的块在平板上存放重启记录和启动菜单的默认项，不能覆盖。
 任何一处读不满、读错或者内容对不上都返回非 0，这时平板上还什么都没有改。
 """
@@ -29,6 +34,7 @@ pages = lambda size: -(-size // BLOCK)
 class Disk:
     def __init__(self, path):
         self.path, self.file = path, open(path, 'rb', buffering=0)
+        self.opened = self.version()
         size = os.fstat(self.file.fileno()).st_size
         last = size // BLOCK - 1
         if size % BLOCK or last < 11:
@@ -39,6 +45,11 @@ class Disk:
             sys.exit(f'{path} 的两份分区表不一致')
         plan.check_spans(one, 6, last - 5)
         self.parts = {plan.name(e): (plan.span(e)[0], plan.span(e)[1] - plan.span(e)[0] + 1) for e in one if e[:16] != bytes(16)}
+
+    def version(self):
+        """文件被写过、截断过，或者被另一个同名的文件换掉，这几项就会变。"""
+        now = os.fstat(self.file.fileno())
+        return now.st_size, now.st_mtime_ns, now.st_ctime_ns
 
     def read(self, block, count):
         """读满 count 块。"""
@@ -108,7 +119,7 @@ def digest(disk, label, blocks, leaves):
     return whole.hexdigest(), head
 
 
-def check(path, labels):
+def check(path, folder, labels):
     disk = Disk(path)
     leaves, used = leaves_of(disk) if set(labels) - {'ipados-data'} else ({}, 0)
     lines = []
@@ -120,6 +131,11 @@ def check(path, labels):
         else:
             disk.container(label)
         lines.append((label, first, blocks, room, *(('-', '-') if label == 'ipados-data' else digest(disk, label, blocks, leaves.get(label)))))
+    lines += [('version', label, sha(disk.read(disk.part(label)[0], 1)).hex()) for label in (*HASHED, 'ipados-hashes')]
+    if 'ipados-data' in labels:
+        pack(disk, Path(folder))
+    if disk.version() != disk.opened:
+        sys.exit(f'{path} 在检查期间变了，重新运行')
     for line in lines:
         print(*line)
 
@@ -141,9 +157,7 @@ def data_ranges(file, start, end):
         at = stop
 
 
-def pack(path, folder):
-    disk, folder = Disk(path), Path(folder)
-    disk.container('ipados-data')
+def pack(disk, folder):
     first, blocks = disk.part('ipados-data')
     runs, total, done = [], 0, 1                      # done：已经处理到分区里的第几块，第 0 块不在这里
     with open(folder / 'data.bin', 'wb') as out:
@@ -166,7 +180,7 @@ def pack(path, folder):
     (folder / 'head.bin').write_bytes(disk.read(first, 1))
     (folder / 'runs').write_text(''.join(f'{start} {count}\n' for start, count in runs), newline='\n')
     replay(disk, folder, runs, total)
-    print(f'{total + 1} 块有内容，分 {len(runs)} 段')
+    print(f'数据卷有 {total + 1} 块有内容，分 {len(runs)} 段', file=sys.stderr)
 
 
 def replay(disk, folder, runs, total):
@@ -196,9 +210,6 @@ def replay(disk, folder, runs, total):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) >= 4 and sys.argv[1] == 'check':
-        check(sys.argv[2], sys.argv[3:])
-    elif len(sys.argv) == 4 and sys.argv[1] == 'pack':
-        pack(*sys.argv[2:])
-    else:
+    if len(sys.argv) < 4:
         sys.exit(__doc__)
+    check(sys.argv[1], sys.argv[2], sys.argv[3:])
