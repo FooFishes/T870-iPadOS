@@ -15,16 +15,69 @@ int32_t integer(CFDictionaryRef d, CFStringRef key, int32_t otherwise) {
   return otherwise;
 }
 
+void simplify(char *text, bool numbers) {
+  char *out = text;
+  for (const char *in = text; *in;) {
+    size_t digits = 0;
+    const bool address = in[0] == '0' && in[1] == 'x';
+    for (const char *c = address ? in + 2 : in; (*c >= '0' && *c <= '9') || (address && *c >= 'a' && *c <= 'f'); c++) digits++;
+    if (address || (numbers && digits >= 7)) { *out++ = '#'; in += digits + (address ? 2 : 0); }
+    else if (digits) while (digits--) *out++ = *in++;
+    else { *out++ = *in == '\n' ? ' ' : *in; in++; }
+  }
+  *out = 0;
+}
+
 void text_of(CFTypeRef value, char *text, size_t size) {
   text[0] = 0;
   CFStringRef words = value ? CFGetTypeID(value) == CFStringGetTypeID() ? CFRetain(value) : CFCopyDescription(value) : NULL;
   if (!words) { snprintf(text, size, "nothing"); return; }
-  if (!CFStringGetCString(words, text, (CFIndex)size, kCFStringEncodingUTF8)) snprintf(text, size, "(long)");
+  const size_t room = 16384;                            // 系统的字典写出来常有几千字，先取全部，再截到需要的长度
+  char *all = malloc(room);
+  if (!all || !CFStringGetCString(words, all, (CFIndex)room, kCFStringEncodingUTF8)) snprintf(text, size, "(long)");
+  else {
+    size_t n = 0;
+    simplify(all, false);
+    for (const char *c = all; *c && n + 1 < size; c++) {
+      const bool blank = *c == '\n' || *c == '\t' || *c == ' ';
+      if (!blank) text[n++] = *c; else if (n && text[n - 1] != ' ') text[n++] = ' ';
+    }
+    text[n] = 0;
+  }
+  free(all);
   CFRelease(words);
-  for (char *c = text; *c; c++) if (*c == '\n' || *c == '\t') *c = ' ';
 }
 
-void values_init(struct values *v, const char *name) { *v = (struct values){name, dictionary(), dictionary(), dictionary()}; }
+// CMCapture 先查「支持的属性」表，没有的名字直接当作错误，不会来问插件，所以在插件里看不到。
+// 查表时一定会算名字的散列值，借这个机会把没有声明的名字记下来
+static pthread_mutex_t names = PTHREAD_MUTEX_INITIALIZER;
+static CFMutableDictionaryRef declared, missing;
+static bool first(CFMutableDictionaryRef *seen, CFTypeRef key) {
+  pthread_mutex_lock(&names);
+  if (!*seen) *seen = dictionary();
+  const bool new = !CFDictionaryGetValue(*seen, key);
+  if (new) CFDictionarySetValue(*seen, key, kCFBooleanTrue);
+  pthread_mutex_unlock(&names);
+  return new;
+}
+static unsigned long hash_name(const void *key) {
+  pthread_mutex_lock(&names);
+  const bool known = declared && CFDictionaryGetValue(declared, key);
+  pthread_mutex_unlock(&names);
+  if (!known && first(&missing, key)) {
+    char text[96];
+    text_of(key, text, sizeof(text));
+    link_log("not declared: %s", text);
+  }
+  return CFHash(key);
+}
+static CFMutableDictionaryRef supported_table(void) {
+  struct CFCallBacks keys = kCFTypeDictionaryKeyCallBacks;
+  keys.opaque[5] = (long)hash_name;
+  return CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &keys, &kCFTypeDictionaryValueCallBacks);
+}
+
+void values_init(struct values *v, const char *name) { *v = (struct values){name, supported_table(), dictionary(), dictionary()}; }
 void values_free(struct values *v) {
   if (v->supported) CFRelease(v->supported);
   if (v->current) CFRelease(v->current);
@@ -36,6 +89,7 @@ void values_add(struct values *v, CFStringRef key, CFStringRef type, CFStringRef
   CFMutableDictionaryRef about = dictionary();
   CFDictionarySetValue(about, CFSTR("PropertyType"), type);
   CFDictionarySetValue(about, CFSTR("ReadWriteStatus"), access);
+  first(&declared, key);
   put(v->supported, key, about);
   if (value) CFDictionarySetValue(v->current, key, value);
 }
@@ -44,7 +98,7 @@ void values_add(struct values *v, CFStringRef key, CFStringRef type, CFStringRef
 static void note(struct values *v, const char *what, CFStringRef key, CFTypeRef value, OSStatus status) {
   char name[96], tag[128], text[320];
   text_of(key, name, sizeof(name));
-  snprintf(tag, sizeof(tag), "%s %s %d", what, name, status != 0);
+  snprintf(tag, sizeof(tag), "%s %s %d", what, name, (int)status);
   extern CFStringRef CFStringCreateWithCString(CFAllocatorRef, const char *, uint32_t);
   CFStringRef once = CFStringCreateWithCString(kCFAllocatorDefault, tag, kCFStringEncodingUTF8);
   if (!once) return;

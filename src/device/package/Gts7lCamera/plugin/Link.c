@@ -30,13 +30,35 @@ bool link_open(void) {
 
 const struct camera_info *link_info(void) { return &info; }
 
-void link_log(const char *format, ...) {
+// 这一行最近出现了多少次。只记住最近的 128 种
+static uint32_t repeats(const char *text) {
+  static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+  static struct { uint64_t hash; uint32_t count; } recent[128];
+  static uint32_t oldest;
+  uint64_t hash = 14695981039346656037ull;             // FNV-1a
+  for (; *text; text++) hash = (hash ^ (uint8_t)*text) * 1099511628211ull;
+  uint32_t i = 0;
+  pthread_mutex_lock(&mutex);
+  while (i < 128 && recent[i].hash != hash) i++;
+  if (i == 128) { i = oldest++ % 128; recent[i].hash = hash; recent[i].count = 0; }
+  const uint32_t count = ++recent[i].count;
+  pthread_mutex_unlock(&mutex);
+  return count;
+}
+
+bool link_log(const char *format, ...) {
   char text[CAMERA_LOG_BYTES];
   __builtin_va_list list;
   __builtin_va_start(list, format);
-  const int length = vsnprintf(text, sizeof(text), format, list);
+  int length = vsnprintf(text, sizeof(text) - 16, format, list);
   __builtin_va_end(list);
-  if (length > 0 && link_open()) IOConnectCallMethod(connection, CAMERA_LOG, NULL, 0, text, (size_t)length < sizeof(text) ? (size_t)length : sizeof(text) - 1, NULL, NULL, NULL, NULL);
+  if (length <= 0 || !link_open()) return false;
+  if (length > (int)sizeof(text) - 17) length = sizeof(text) - 17;
+  const uint32_t count = repeats(text);
+  if (count & (count - 1)) return false;
+  if (count > 1) length += snprintf(text + length, 16, " (x%u)", count);
+  IOConnectCallMethod(connection, CAMERA_LOG, NULL, 0, text, (size_t)length, NULL, NULL, NULL, NULL);
+  return true;
 }
 
 int link_start(uint32_t stream) {

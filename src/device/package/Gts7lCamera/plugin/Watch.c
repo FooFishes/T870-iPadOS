@@ -1,0 +1,84 @@
+// 插件运行在 mediaserverd 里，与 CMCapture 是同一个进程。没有调试线时看不到系统日志，所以把有关相机的部分转进内核日志。
+// 平板上只能从日志判断应用为什么没有画面，这些行指出是哪个源文件的哪一行、什么错误码
+#include "Watch.h"
+#include "Link.h"
+#include "Values.h"
+
+typedef const void *object;
+typedef const void *selector;
+void objc_msgSend(void);
+selector sel_registerName(const char *);
+object objc_getClass(const char *);
+typedef void *(*exception_filter)(void *exception);
+exception_filter objc_setExceptionPreprocessor(exception_filter);
+const void *class_getInstanceMethod(object class, selector name);
+void *method_setImplementation(const void *method, void *code);
+typedef void (^log_hook)(uint8_t type, void *message);
+log_hook os_log_set_hook(uint8_t least, log_hook hook);     // libsystem_trace 的接口，没有公开
+char *os_log_copy_message_string(void *message);
+
+static object send(object target, const char *name) { return target ? ((object (*)(object, selector))objc_msgSend)(target, sel_registerName(name)) : NULL; }
+
+static bool contains(const char *text, const char *word) {
+  for (; *text; text++) {
+    size_t i = 0;
+    while (word[i] && text[i] == word[i]) i++;
+    if (!word[i]) return true;
+  }
+  return false;
+}
+
+static void forward(uint8_t type, void *message) {
+  static uint32_t lines;
+  char *text = os_log_copy_message_string(message);
+  if (!text) return;
+  // 只要相机的：CMCapture 的每一行都以 <<<< 类名 >>>> 开头。其他内容（声音设备的名称等）不写
+  const bool ours = contains(text, "<<<< BW") || contains(text, "<<<< FigCapture") || contains(text, "<<<< FigVideoCapture");
+  if (ours && __atomic_load_n(&lines, __ATOMIC_RELAXED) < 600) {
+    simplify(text, true);
+    if (link_log("os %02x: %.400s", type, text)) __atomic_add_fetch(&lines, 1, __ATOMIC_RELAXED);
+  }
+  free(text);
+}
+
+// CMCapture 遇到不一致的地方会抛出异常，整个 mediaserverd 随之结束，而崩溃报告里没有原因的文字。所以抛出时先记下来
+static exception_filter next_filter;
+static void *report(void *exception) {
+  char text[400];
+  text_of(send(exception, "reason"), text, sizeof(text));
+  link_log("exception: %s", text);
+  return next_filter ? next_filter(exception) : exception;
+}
+
+// 相机节点准备缓冲区时，各路输出接到了哪个节点、定下了什么格式
+static uintptr_t (*allocate_pools)(object, selector, object);
+static uintptr_t show_outputs(object node, selector name, object before) {
+  CFArrayRef outputs = send(node, "outputs");
+  for (CFIndex i = 0; outputs && i < CFArrayGetCount(outputs); i++) {
+    object output = CFArrayGetValueAtIndex(outputs, i), input = send(send(output, "connection"), "input");
+    char text[160], to[120], format[160];
+    text_of(send(output, "description"), text, sizeof(text));
+    text_of(send(send(input, "node"), "description"), to, sizeof(to));
+    text_of(send(send(output, "videoFormat"), "description"), format, sizeof(format));
+    link_log("node output %s -> %s, format %s", text, input ? to : "NOT CONNECTED", format);
+  }
+  const uintptr_t result = allocate_pools(node, name, before);
+  link_log("node prepared: %x", (uint32_t)result);
+  return result;
+}
+
+void watch_start(void) {
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  static bool watching;                    // 装两次会把自己当成下一个
+  pthread_mutex_lock(&lock);
+  if (!watching) {
+    watching = true;
+    next_filter = objc_setExceptionPreprocessor(report);
+    os_log_set_hook(0, ^(uint8_t type, void *message) { forward(type, message); });
+    object class = objc_getClass("BWMultiStreamCameraSourceNode");
+    const void *method = class ? class_getInstanceMethod(class, sel_registerName("allocateOrReuseBufferPoolsFromSourceNode:")) : NULL;
+    if (method) allocate_pools = (uintptr_t (*)(object, selector, object))method_setImplementation(method, (void *)show_outputs);
+    link_log("watching CMCapture%s", method ? "" : ", its camera node was not found");
+  }
+  pthread_mutex_unlock(&lock);
+}

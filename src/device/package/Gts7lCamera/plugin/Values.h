@@ -21,4 +21,6 @@ CFNumberRef real(double value);
 void put(CFMutableDictionaryRef d, CFStringRef key, CFTypeRef value);       // 放进去之后释放 value
 CFMutableDictionaryRef dictionary(void);
 int32_t integer(CFDictionaryRef d, CFStringRef key, int32_t otherwise);
-void text_of(CFTypeRef value, char *text, size_t size);                      // 供日志使用的描述，换行变成空格
+void text_of(CFTypeRef value, char *text, size_t size);                      // 供日志使用的描述，换行变成空格，地址变成 #
+// 地址（和很长的数字，例如时间）每次都不同，换成 # 之后相同的行才能合并
+void simplify(char *text, bool numbers);

@@ -111,6 +111,16 @@ static void declare(struct stream *s, const struct camera_stream *camera) {
   put(module, CFSTR("sensorID"), number((int32_t)camera->sensor));
   add_collection(v, CFSTR("ModuleInfo"), false, module);
   add_collection(v, CFSTR("VideoOutputConfigurations"), true, NULL);
+  // 启动之前系统必定会读这一项，没有声明就启动失败。内容是各路画面的颜色标记，要与 deliver 写在画面上的一致
+  CFMutableDictionaryRef colors = dictionary();
+  for (int i = 0; i < OUTPUTS; i++) {
+    CFMutableDictionaryRef one = dictionary();
+    CFDictionarySetValue(one, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2);
+    CFDictionarySetValue(one, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4);
+    CFDictionarySetValue(one, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2);
+    put(colors, output_name(i), one);
+  }
+  add_collection(v, CFSTR("VideoOutputsColorInfo"), false, colors);
   add_collection(v, CFSTR("VideoOutputHandlers"), true, NULL);
   add_collection(v, CFSTR("VideoOutputsEnabled"), true, dictionary());
   add_collection(v, CFSTR("StillImageCaptureNow"), true, NULL);
@@ -161,13 +171,14 @@ static void configure(struct stream *s, int i, CFTypeRef value) {
   }
   CFTypeRef pool = CFDictionaryGetValue(value, CFSTR("BufferPool"));
   if (pool) replace((CFTypeRef *)&o->pool, pool);
+  else if (!o->format) replace((CFTypeRef *)&o->pool, NULL);     // 系统还没有定下格式
   else {
     if (o->pool) CFRelease(o->pool);
     o->pool = own_pool(o->width, o->height, o->format);
   }
   o->sent = o->failed = 0;
   link_log("output %d: %ux%u format %08x, crop %u %u %u %u, %s pool", i, o->width, o->height, o->format, o->crop.x, o->crop.y, o->crop.width, o->crop.height,
-           pool ? "client's" : "own");
+           pool ? "client's" : o->pool ? "own" : "no");
 }
 
 static void copy_entry(const void *key, const void *value, void *into) { CFDictionarySetValue(into, key, value); }
@@ -201,6 +212,11 @@ static OSStatus stream_set(CMBaseObjectRef object, CFStringRef key, CFTypeRef va
     // 按下快门：系统写这一项，然后等 StillImage 输出给出一帧。值里是降噪之类的选项，这里都没有
     if (key && CFEqual(key, CFSTR("StillImageCaptureNow"))) __atomic_add_fetch(&s->photos, 1, __ATOMIC_RELEASE);
     const bool configurations = key && CFEqual(key, CFSTR("VideoOutputConfigurations"));
+    for (int i = 0; configurations && map && i < OUTPUTS; i++) {
+      char text[420];
+      CFTypeRef one = CFDictionaryGetValue(value, output_name(i));
+      if (one) { text_of(one, text, sizeof(text)); link_log("wants output %d: %s", i, text); }
+    }
     CFMutableDictionaryRef all = configurations && map ? merged(&s->values, key, value) : NULL;
     status = values_set(&s->values, key, all ? all : value);
     for (int i = 0; !status && configurations && i < OUTPUTS; i++)
@@ -313,6 +329,24 @@ static bool deliver(struct stream *s, int i, const struct camera_stream *c, cons
   return good;
 }
 
+struct brightness { uint32_t mean, least, most; };
+// 每 8 行、每 8 个像素取一个。没有人看屏幕时，从日志就能判断画面是不是全黑或者没有变化
+static struct brightness measure(const uint8_t *luma, uint32_t width, uint32_t height) {
+  struct brightness b = {0, 255, 0};
+  uint64_t sum = 0;
+  uint32_t count = 0;
+  for (uint32_t y = 0; y < height; y += 8) {
+    for (uint32_t x = 0; x < width; x += 8, count++) {
+      const uint8_t v = luma[(size_t)y * width + x];
+      sum += v;
+      if (v < b.least) b.least = v;
+      if (v > b.most) b.most = v;
+    }
+  }
+  b.mean = count ? (uint32_t)(sum / count) : 0;
+  return b;
+}
+
 static void *run(void *context) {
   struct stream *s = context;
   struct camera_stream c = link_info()->stream[s->index];
@@ -351,9 +385,11 @@ static void *run(void *context) {
         link_log("photo %s", given ? "delivered" : "NOT delivered, the output is not ready");
       }
       CFRelease(metadata);
-      if (++frames == 1 || frames == 30 || !(frames % 300)) {
-        link_log("frame %u (sequence %u, %u dropped): %llu us to develop, luma %u, bright %u, exposure %u lines gain %u, balance %u %u, sent %u %u %u, failed %u",
-                 frames, f.sequence, f.dropped, microseconds(spent) / frames, stats.luma, stats.bright, e.lines, e.gain, e.balance.red, e.balance.blue,
+      if (++frames == 1 || !(frames % 30)) {
+        const struct brightness b = measure(luma, c.width, c.height);
+        link_log("frame %u (sequence %u, %u dropped): picture mean %u, %u to %u, %llu us to develop, luma %u, bright %u, exposure %u lines gain %u, balance %u %u, "
+                 "sent %u %u %u, failed %u", frames, f.sequence, f.dropped, b.mean, b.least, b.most,
+                 microseconds(spent) / frames, stats.luma, stats.bright, e.lines, e.gain, e.balance.red, e.balance.blue,
                  s->outputs[0].sent, s->outputs[1].sent, s->outputs[2].sent, s->outputs[0].failed);
       }
     }

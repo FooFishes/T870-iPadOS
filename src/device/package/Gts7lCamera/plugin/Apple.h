@@ -34,11 +34,13 @@ enum { kCFNumberSInt32Type = 3, kCFNumberDoubleType = 13, kCFStringEncodingUTF8 
 extern const CFAllocatorRef kCFAllocatorDefault;
 extern const CFBooleanRef kCFBooleanTrue, kCFBooleanFalse;
 extern const CFTypeRef kCFNull;
+// 六项依次是版本、保留、释放、描述、比较、散列
 extern const struct CFCallBacks { long opaque[6]; } kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, kCFTypeArrayCallBacks;
 CFTypeRef CFRetain(CFTypeRef);
 void CFRelease(CFTypeRef);
 Boolean CFEqual(CFTypeRef, CFTypeRef);
 unsigned long CFGetTypeID(CFTypeRef);
+unsigned long CFHash(CFTypeRef);
 CFStringRef CFCopyDescription(CFTypeRef);
 Boolean CFStringGetCString(CFStringRef, char *, CFIndex, uint32_t);
 unsigned long CFDictionaryGetTypeID(void);
@@ -52,6 +54,8 @@ void CFDictionaryRemoveValue(CFMutableDictionaryRef, const void *);
 void CFDictionaryApplyFunction(CFDictionaryRef, void (*)(const void *, const void *, void *), void *);
 CFMutableArrayRef CFArrayCreateMutable(CFAllocatorRef, CFIndex, const struct CFCallBacks *);
 void CFArrayAppendValue(CFMutableArrayRef, const void *);
+CFIndex CFArrayGetCount(CFArrayRef);
+CFTypeRef CFArrayGetValueAtIndex(CFArrayRef, CFIndex);
 CFNumberRef CFNumberCreate(CFAllocatorRef, CFIndex, const void *);
 Boolean CFNumberGetValue(CFNumberRef, CFIndex, void *);
 Boolean CFBooleanGetValue(CFBooleanRef);
