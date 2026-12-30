@@ -91,12 +91,21 @@ int main(void) {
     s.milliamps = 900;
     for (int i = 0; i < 5; i++) { track(&t, &s, false); CHECK(!t.charging); }  // 没有接电时无论电流多少都不算
   }
-  // 电量耗尽后系统两分钟没有关机，才由内核来关，只关一次。中途恢复要重新计时
+  // 电量耗尽后系统两分钟没有关机，才由内核来关。中途恢复要重新计时
   {
     struct battery_guard g = {0};
-    CHECK(!battery_must_stop(&g, 1, 1000) && !battery_must_stop(&g, 0, 2000) && !battery_must_stop(&g, 0, 2119));
-    CHECK(!battery_must_stop(&g, 1, 2125) && !battery_must_stop(&g, 0, 2130) && !battery_must_stop(&g, 0, 2249));
-    CHECK(battery_must_stop(&g, 0, 2250) && !battery_must_stop(&g, 0, 2260) && !battery_must_stop(&g, 1, 2270) && !battery_must_stop(&g, 0, 9000));
+    CHECK(!battery_must_stop(&g, 1, 1000, false) && !battery_must_stop(&g, 0, 2000, false) && !battery_must_stop(&g, 0, 2119, false));
+    CHECK(!battery_must_stop(&g, 1, 2125, false) && !battery_must_stop(&g, 0, 2130, false) && !battery_must_stop(&g, 0, 2249, false));
+    // 请求没有起作用时每 30 秒再来一次；系统已经在关机时不插手
+    CHECK(battery_must_stop(&g, 0, 2250, false) && !battery_must_stop(&g, 0, 2260, false) && !battery_must_stop(&g, 0, 2279, false));
+    CHECK(battery_must_stop(&g, 0, 2280, false) && !battery_must_stop(&g, 0, 2310, true) && battery_must_stop(&g, 0, 2320, false));
+    // 恢复以后第二次耗尽，也要能关机
+    CHECK(!battery_must_stop(&g, 45, 2330, false) && !battery_must_stop(&g, 0, 9000, false) && !battery_must_stop(&g, 0, 9119, false) && battery_must_stop(&g, 0, 9120, false));
+    // 连续十分钟都是 0，每 10 秒读一次：第 120 秒开始，每 30 秒一次
+    struct battery_guard h = {0};
+    unsigned requests = 0;
+    for (uint32_t second = 0; second <= 600; second += 10) requests += battery_must_stop(&h, 0, second, false);
+    CHECK(requests == 17);
   }
   // 模拟器用的放电过程：每步变 1%，中间接电三步，最后停在 0
   {

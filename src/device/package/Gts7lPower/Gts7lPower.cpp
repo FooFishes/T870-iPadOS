@@ -168,14 +168,23 @@ void showCharger(FuelGauge &gauge, struct charger_state *before) {
       now.enabled ? "on" : "off", now.phase, now.input, now.offered, now.charge, now.cutoff, now.expired ? "EXPIRED" : now.watchdog ? "on" : "off", text);
 }
 
+// 系统宣布过关机，或者已经调用了 reboot
+bool systemStopping() {
+  int stopping = 0;
+  size_t size = sizeof(stopping);
+  return kernel_sysctlbyname("kern.willshutdown", &stopping, &size, nullptr, 0) == 0 && stopping;
+}
+
 // 系统没有理会耗尽的电池时由内核关机：通知系统、结束进程、卸载所有卷，再断电。系统自己已经开始关机时不插手，那条路有自己的期限
 void stopNow(void *, wait_result_t) {
   static char reason[] = "the battery is empty";
-  int stopping = 0;
-  size_t size = sizeof(stopping);
-  if (kernel_sysctlbyname("kern.willshutdown", &stopping, &size, nullptr, 0) == 0 && stopping) return LOG("the system is already shutting down");
-  LOG("the battery has been empty for %d s, shutting down", BATTERY_PATIENCE);
+  if (systemStopping()) return LOG("the system is already shutting down");
+  LOG("the battery is empty and the system does not react, shutting down");
   LOG("shutting down returned %d", reboot_kernel(RB_HALT, reason));
+}
+// 每次读到电量之后调用。没有成功时过一会儿会再来
+void guardBattery(struct battery_guard *guard, int percent) {
+  if (battery_must_stop(guard, percent, uptime(), systemStopping()) && !launch(stopNow)) LOG("no thread to shut down with, trying again");
 }
 
 Gts7lBattery *publishBattery(const struct battery_state &state, bool connected, bool charging) {
@@ -366,7 +375,7 @@ void watchBattery(void *, wait_result_t) {
     locked([&] { latest.battery = state; latest.powered = connected; batteryRead = uptime(); });
     if (source) source->publish(state, connected, tracker.charging);
     else source = publishBattery(state, connected, tracker.charging);
-    if (battery_must_stop(&guard, state.percent, uptime())) launch(stopNow);
+    guardBattery(&guard, state.percent);
   }
 }
 
@@ -388,7 +397,7 @@ void simulateBattery() {
       source->publish(state, connected, connected);
       if (state.percent || !guard.empty) LOG("test battery %d%%%s", state.percent, connected ? ", powered" : "");
       locked([&] { latest.battery = state; latest.powered = connected; batteryRead = uptime(); });
-      if (battery_must_stop(&guard, state.percent, uptime())) launch(stopNow);
+      guardBattery(&guard, state.percent);
     }
     if (second % 2 == 0) recordHealth();
   }

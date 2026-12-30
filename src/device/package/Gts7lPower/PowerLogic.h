@@ -40,10 +40,11 @@ struct battery_tracker {
 void battery_track(struct battery_tracker *tracker, struct battery_state *state, bool connected, uint32_t second);
 
 // 电量报成 0 表示已经耗尽而且还在放电，系统应当自己关机。它一直没有动时由内核来关，不等到电池撑不住突然断电
-enum { BATTERY_PATIENCE = 120 };                  // 秒
-struct battery_guard { bool empty, acted; uint32_t since; };
-// 每次读到电量时调用。返回 true 时应当关机，只返回一次
-bool battery_must_stop(struct battery_guard *guard, int percent, uint32_t second);
+enum { BATTERY_PATIENCE = 120, BATTERY_AGAIN = 30 };   // 秒
+struct battery_guard { bool empty; uint32_t due; };
+// 每次读到电量时调用。返回 true 时应当请求关机。请求可能没有成功，所以只要电池仍然耗尽、系统又没有开始关机，
+// 每 BATTERY_AGAIN 秒再请求一次。stopping 表示系统已经在关机，之后由关机自己的期限负责
+bool battery_must_stop(struct battery_guard *guard, int percent, uint32_t second, bool stopping);
 
 // 模拟器用的电量：从 21% 开始每步减 1，到 12% 时接上电源升 3%，再拔掉，一直用到 0
 void battery_script(unsigned step, struct battery_state *state, bool *connected);

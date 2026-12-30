@@ -28,12 +28,13 @@ void battery_track(struct battery_tracker *t, struct battery_state *state, bool 
   if (t->empty == BATTERY_READINGS) state->percent = 0;
 }
 
-bool battery_must_stop(struct battery_guard *g, int percent, uint32_t second) {
+bool battery_must_stop(struct battery_guard *g, int percent, uint32_t second, bool stopping) {
   const bool empty = !percent;
-  if (empty && !g->empty) g->since = second;
+  if (empty && !g->empty) g->due = second + BATTERY_PATIENCE;
   g->empty = empty;
-  if (!empty || g->acted || second - g->since < BATTERY_PATIENCE) return false;
-  return g->acted = true;
+  if (!empty || stopping || (int32_t)(second - g->due) < 0) return false;
+  g->due = second + BATTERY_AGAIN;
+  return true;
 }
 
 void battery_script(unsigned step, struct battery_state *state, bool *connected) {
