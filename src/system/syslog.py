@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 LEVELS = {0: " ", 1: "i", 2: "d", 0x10: "E", 0x11: "F"}
+WRITTEN = re.compile(rb"[^\0]")
 KINDS = {2: "活动", 3: "trace", 4: "", 6: "signpost", 7: "丢失"}
 
 
@@ -77,6 +78,26 @@ def chunks(data):
         tag, _, size = struct.unpack_from("<IIQ", data, at)
         yield tag, data[at + 16:at + 16 + size]
         at += 16 + size + 7 & ~7
+
+
+def file_chunks(data):
+    """日志文件里的各块。断电时没有写进去的部分是成片的 0，后面的块仍然完整，所以跳过去接着读。"""
+    at = 0
+    while at + 16 <= len(data):
+        tag, kind, size = struct.unpack_from("<IIQ", data, at)
+        if tag in (0x1000, 0x600b, 0x600d) and kind == 0x11 and at + 16 + size <= len(data):
+            yield tag, data[at + 16:at + 16 + size]
+            at += 16 + size + 7 & ~7
+            continue
+        written = WRITTEN.search(data, at + 8)
+        at = written.start() & ~7 if written else len(data)
+
+
+def boot_order(rows, clock):
+    """各次开机的先后。timesync 按时间顺序记录每次开机；日志文件不行，旧的一次可能只剩下排在后面的文件里。"""
+    present = dict.fromkeys(row[0] for row in rows)
+    known = [boot for boot in clock if boot in present]
+    return {boot: i for i, boot in enumerate([boot for boot in present if boot not in clock] + known)}
 
 
 def text(data, at=0):
@@ -240,7 +261,7 @@ def read_items(data, private):
 
 class Reader:
     def __init__(self, db):
-        self.db, self.files, self.clock, boot = db, {}, {}, None
+        self.db, self.files, self.clock, self.damaged, boot = db, {}, {}, 0, None
         for path in sorted((db / "diagnostics/timesync").glob("*.timesync")):
             data, at = path.read_bytes(), 0
             while at < len(data):
@@ -264,20 +285,25 @@ class Reader:
         return (wall + (ticks - base) * scale) / 1e9
 
     def strings(self, name, shared=False):
-        if name not in self.files:
+        if (name, shared) not in self.files:
             path = self.db / "uuidtext" / (f"dsc/{name}" if shared else f"{name[:2]}/{name[2:]}")
-            self.files[name] = SharedCache(path) if shared else Strings(path)
-        return self.files[name]
+            self.files[name, shared] = SharedCache(path) if shared else Strings(path)
+        return self.files[name, shared]
 
     def entries(self, path):
         boot, catalog, large = None, None, {}
-        for tag, data in chunks(path.read_bytes()):
+        for tag, data in file_chunks(path.read_bytes()):
             if tag == 0x1000:
                 boot = data[data.index(b"\x02\x61\0\0") + 8:][:16]
             elif tag == 0x600b:
                 catalog, large = Catalog(data), {}
             elif tag == 0x600d:
-                for kind, body in chunks(unpack_blocks(data)):
+                try:
+                    blocks = unpack_blocks(data)
+                except (ValueError, struct.error, IndexError):   # 块的中间有没写进去的部分
+                    self.damaged += 1
+                    continue
+                for kind, body in chunks(blocks):
                     if kind == 0x6002:
                         first, second = struct.unpack_from("<QI", body)
                         index, public, private = struct.unpack_from("<IHH", body, 24)
@@ -383,13 +409,13 @@ def names_from_launchd(db):
 
 def decode(path):
     """解码一个文件，在单独的进程里运行。返回各条记录和出错说明。"""
-    rows = []
+    rows, reader = [], Reader(path.parents[2])
     try:
-        for row in Reader(path.parents[2]).entries(path):
+        for row in reader.entries(path):
             rows.append(row)
     except (ValueError, struct.error, IndexError) as error:   # 没写完的文件
         return rows, f"{path.name}：后面的内容读不出来（{error}）"
-    return rows, None
+    return rows, f"{path.name}：有 {reader.damaged} 块损坏，已跳过" if reader.damaged else None
 
 
 def main():
@@ -402,14 +428,13 @@ def main():
     wanted = set(a.process.split(",")) if a.process else None
     paths = [path for folder in ("Persist", "Special", "HighVolume", "Signpost")
              for path in sorted((a.db / "diagnostics" / folder).glob("*.tracev3"))]
-    rows, boots = [], {}   # 开机的先后按 Persist 文件的编号，它们按时间顺序写入
+    rows = []
     with multiprocessing.Pool() as pool:
         for part, problem in pool.imap(decode, paths, chunksize=1):
-            for row in part:
-                boots.setdefault(row[0], len(boots))
             rows += part
             if problem:
                 print(problem, file=sys.stderr)
+    boots = boot_order(rows, Reader(a.db).clock)
     if a.boot is not None:
         rows = [row for row in rows if boots[row[0]] == a.boot % len(boots)]
     rows.sort(key=lambda row: (boots[row[0]], row[1]))
