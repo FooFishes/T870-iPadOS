@@ -35,7 +35,7 @@ struct encoder {
   int32_t confirmed;                             // 编码器接受了的用途，0 是默认的。请求被拒绝时它仍用着原来的
   OSStatus over;                                 // 换不了用途，这次编码到此为止。之后的每一帧都返回它
   uint32_t frames, waiting, refused, dropped;    // 送进去的；其中当时还没有输出的（正常）、被拒绝的、编码器说丢掉的
-  struct rhythm rhythm;                          // 送来之前就缺了的
+  struct rhythm rhythm;                          // 送来之前就缺了的，以及分不清是不是缺了的，见 Flow.h
   uint64_t sum, most;                            // 这一段每次调用的用时，微秒。不是一帧从送进到出来的时间
   uint32_t part;                                 // 这一段的帧数
 };
@@ -49,9 +49,9 @@ static const EncoderClass *class_of(const struct encoder *e) { return CMBaseObje
 static void show(struct encoder *e, const char *when) {
   if (!e->part && !e->over) return;              // 已经放弃的没有新的调用，但要写出一共拒绝了多少
   const uint32_t part = e->part ? e->part : 1;
-  link_log("encoder: %s, frame %u, last %u calls took %u us on average, %u at most, %u without output yet, %u refused, %u dropped, %u missing (and %u at the end), "
-           "%u us apart, usage %d", when, e->frames, e->part, (uint32_t)(e->sum / part), (uint32_t)e->most, e->waiting, e->refused, e->dropped, e->rhythm.missing,
-           rhythm_tail(&e->rhythm), (uint32_t)(e->rhythm.step / 1000), (int)e->confirmed);
+  link_log("encoder: %s, frame %u, last %u calls took %u us on average, %u at most, %u without output yet, %u refused, %u dropped, "
+           "judged by time only: %u missing, %u more at the end, %u unclear, %u came late, %u us apart, usage %d", when, e->frames, e->part, (uint32_t)(e->sum / part), (uint32_t)e->most, e->waiting, e->refused, e->dropped, e->rhythm.missing,
+           rhythm_tail(&e->rhythm), e->rhythm.unclear, e->rhythm.uneven, (uint32_t)(e->rhythm.step / 1000), (int)e->confirmed);
   e->sum = e->most = e->part = 0;
 }
 
@@ -87,6 +87,9 @@ static bool ready_for_calls(void) {
 
 static OSStatus start(CMBaseObjectRef object, void *session, uint64_t size, CFDictionaryRef attributes) {
   struct encoder *e = storage(object);
+  // 不知道系统会不会对同一个编码器再次开始。每次都从头算，否则上一次放弃了的，这一次一帧也不会送进去。用途是里面的编码器自己记着的，不清
+  show(e, "started again");
+  *e = (struct encoder){.inner = e->inner, .confirmed = e->confirmed};
   const OSStatus status = class_of(e)->start(e->inner, session, size, attributes);
   if (!status && ready_for_calls()) use(e, CALLS);           // 每次录像都重新试：上一次失败可能只是暂时的
   link_log("encoder: %ux%u in %s, process %d -> %d", (uint32_t)size, (uint32_t)(size >> 32), getprogname(), getpid(), (int)status);
@@ -203,7 +206,9 @@ static bool register_encoder(void) {
 
 // 编码失败时 CMCapture 只写日志，录像照样进行，最后得到一个空的文件。所以没有编码器时，在开始那一步就返回错误，应用会马上得知录像失败
 // （_captureSession_fileStartRecording 收到错误后发出 DidStopRecording，带着这个错误）
-// 只录声音的不需要它，照常进行：那时没有画面的设置
+// 只录声音的不需要它，照常进行：那时没有画面的设置。
+// 只在本来就编不了的时候才换掉这个函数：录像没有打开，或者软件编码器登记不上。这台平板没有别的视频编码器（见文件开头），所以那时经过 CMCapture 的录像，
+// 不论用内置还是外接的镜头，也不论是哪个应用，不拒绝也只会得到空的文件。编码器登记上了就不换，外接镜头照常录
 static int (*start_recording)(object, selector, object settings, object video, float rate, const CMTime *stop, const CMTime *after);
 static int refuse_recording(object self, selector name, object settings, object video, float rate, const CMTime *stop, const CMTime *after) {
   if (!video) return start_recording(self, name, settings, video, rate, stop, after);

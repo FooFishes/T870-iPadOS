@@ -33,8 +33,8 @@ Registers lite, phy;
 SmmuBank bank;
 IOBufferMemoryDescriptor *tableMemory;                 // 建好之后一直留着：bank 启用以后硬件随时会读它
 bool bankReady, mapped;
-unsigned bankTries;
-struct Placed { uint16_t stream, mask; unsigned entry; } placed[8];                      // 登记成功的各项，最多每个编号两项
+unsigned bankFailures;
+struct Placed { uint16_t stream, mask; unsigned entry; bool away; } placed[8];           // 登记成功的各项，最多每个编号两项。away：上次看到它指向别处
 unsigned placedCount;
 bool live;                                             // 接收端的时钟开着，可以访问它的寄存器
 bool resting = true;                                   // 写内存的部分确认停着。只有复位得到确认或者断过电才能变回真，见 receiver_rest
@@ -49,28 +49,49 @@ template <typename Test> bool until(Test test, unsigned microseconds) {
 
 // ---- 内存映射 ----
 
-bool registerOne(void *, uint16_t stream, uint16_t mask, int attempts) {
-  for (unsigned i = 0; i < bank.entries; i++)
-    if (gpu_smr_overlaps(bank.smr[i], stream, mask)) { LOG("SMMU stream %x/%x already used by entry %u: %08x %08x", stream, mask, i, bank.smr[i], bank.s2cr[i]); return false; }
+void remember(uint16_t stream, uint16_t mask, unsigned entry) {
+  if (placedCount < sizeof(placed) / sizeof(*placed)) placed[placedCount++] = {stream, mask, entry, false};
+}
+
+// context 指向一个 bool：登记表里留下了弄不清的内容，这一次不再写任何一项
+bool registerOne(void *context, uint16_t stream, uint16_t mask, int attempts) {
+  bool &stuck = *static_cast<bool *>(context);
+  if (stuck) return false;
+  const uint32_t match = gpu_smr(stream, mask);
+  // 已经有一项和我们要写的完全相同，用的也是我们的表：那就是以前写的，接着用。再加一项的话，同一个编号会匹配到两项
+  int mine = -1;
+  for (unsigned i = 0; i < bank.entries; i++) {
+    if (!gpu_smr_overlaps(bank.smr[i], stream, mask)) continue;
+    if (mine < 0 && entry_look(bank.smr[i], bank.s2cr[i], match, gpu_s2cr(bank.number)) == ENTRY_OURS) { mine = static_cast<int>(i); continue; }
+    LOG("SMMU stream %x/%x already used by entry %u: %08x %08x", stream, mask, i, bank.smr[i], bank.s2cr[i]);
+    return false;
+  }
+  if (mine >= 0) {
+    LOG("SMMU entry %d: stream %x/%x -> bank %u is there already", mine, stream, mask, bank.number);
+    remember(stream, mask, static_cast<unsigned>(mine));
+    return true;
+  }
   int tried = 0;
   for (int entry = static_cast<int>(bank.entries) - 1; entry >= 0 && tried < attempts; entry--) {
     if (bank.smr[entry] & (GPU_SMR_VALID | 0x7fff)) continue;
     tried++;
-    const uint32_t match = gpu_smr(stream, mask);
     const bool accepted = bank.attach(static_cast<unsigned>(entry), match);
     LOG("SMMU entry %d: stream %x/%x -> bank %u %s", entry, stream, mask, bank.number, accepted ? "accepted" : "refused");
     if (accepted) {
       bank.smr[entry] = match;
       bank.s2cr[entry] = gpu_s2cr(bank.number);
-      if (placedCount < sizeof(placed) / sizeof(*placed)) placed[placedCount++] = {stream, mask, static_cast<unsigned>(entry)};
+      remember(stream, mask, static_cast<unsigned>(entry));
       return true;
     }
-    // 被拒绝后要恢复成原样。没有恢复时按实际内容记下来，免得以后把它当成空的
+    // 被拒绝后要恢复成原样。没有恢复时按实际内容记下来，免得以后把它当成空的。编号没有恢复时还要马上停下：
+    // 它可能已经启用，再用另一项登记同样的编号，硬件就会匹配到两项。只有目标没有恢复时，这一项没有启用，不影响别的
     const uint32_t nowMatch = bank.smmu.read(smmuMatch + 4 * static_cast<unsigned>(entry)), nowTarget = bank.smmu.read(smmuTarget + 4 * static_cast<unsigned>(entry));
     if (nowMatch != bank.smr[entry] || nowTarget != bank.s2cr[entry]) {
       LOG("SMMU entry %d NOT restored: %08x %08x instead of %08x %08x", entry, nowMatch, nowTarget, bank.smr[entry], bank.s2cr[entry]);
+      stuck = nowMatch != bank.smr[entry];
       bank.smr[entry] = nowMatch;
       bank.s2cr[entry] = nowTarget;
+      if (stuck) return false;
     }
   }
   return false;
@@ -82,12 +103,21 @@ void logUnmatched(const char *when) {
 }
 
 // 这个 SMMU 由大家共用，登记和映射表的寄存器可能在相机关着的时候被改掉。只凭上次成功过就开始写，画面可能不经映射落到别处。
-// 所以每次打开都和刚读到的内容对照，丢了的从记录里划掉，再补上。返回是否全都还在
-bool stillPlaced() {
+// 所以每次打开都和刚读到的内容对照。编号已经不是我们的，才从记录里划掉，再补上；编号还是我们的、只是指向别处，就一直记着，每次再看：
+// 划掉的话，它恢复之后会被当成别人的，相机就再也打不开。返回是否一项也没有少，away 是指向别处的有几项
+bool stillPlaced(unsigned *away) {
   const unsigned before = placedCount;
   for (unsigned i = 0; i < placedCount;) {
     const Placed p = placed[i];
-    if (bank.smr[p.entry] == gpu_smr(p.stream, p.mask) && (bank.s2cr[p.entry] & (GPU_S2CR_TYPE | 0xff)) == gpu_s2cr(bank.number)) { i++; continue; }
+    const entry_state state = entry_look(bank.smr[p.entry], bank.s2cr[p.entry], gpu_smr(p.stream, p.mask), gpu_s2cr(bank.number));
+    if (state != ENTRY_GONE) {
+      const bool elsewhere = state == ENTRY_AWAY;
+      if (elsewhere != p.away) LOG("SMMU entry %u for stream %x/%x %s: %08x %08x", p.entry, p.stream, p.mask, elsewhere ? "points ELSEWHERE, not starting" : "is ours again",
+                                   bank.smr[p.entry], bank.s2cr[p.entry]);
+      placed[i++].away = elsewhere;
+      *away += elsewhere;
+      continue;
+    }
     LOG("SMMU entry %u for stream %x/%x is LOST: %08x %08x", p.entry, p.stream, p.mask, bank.smr[p.entry], bank.s2cr[p.entry]);
     claim_lost(claims, sizeof(claims) / sizeof(*claims), eitherHalf, p.stream, p.mask);
     placed[i] = placed[--placedCount];
@@ -103,27 +133,47 @@ bool stillOurs() {
   return false;
 }
 
-// 分两步：启用映射表；登记使用它的设备编号。登记可能只成功一部分，下次只补剩下的（v146 接受过分开的 0x840 和 0xc40）
+// 相机要用的每个编号是不是正好匹配一项，而且那一项用的是我们的表。写过的几项都对还不够：别人可能在相机关着的时候又加了一项
+bool confirmed(bool missing) {
+  uint16_t bad = 0;
+  if (streams_ours(bank.smr, bank.s2cr, bank.entries, claims, sizeof(claims) / sizeof(*claims), eitherHalf, gpu_s2cr(bank.number), missing, &bad)) return true;
+  LOG("SMMU stream %x does NOT lead only to bank %u, not starting", bad, bank.number);
+  for (unsigned i = 0; i < bank.entries; i++) if (gpu_smr_overlaps(bank.smr[i], bad, 0)) LOG("SMMU entry %u matches it: %08x %08x", i, bank.smr[i], bank.s2cr[i]);
+  return false;
+}
+
+// 分两步：启用映射表；登记使用它的设备编号。登记可能只成功一部分，下次只补剩下的（v146 接受过分开的 0x840 和 0xc40）。
+// 开始之前不管有没有改过，都按整张表确认一次；不能确认时什么也不改，相机不能用，下次打开再看
 bool openBank(const ArmSmmu4KConfig *config, const ArmSmmu4KResult *tables) {
   if (!bank.readTable()) return false;
-  if (bankReady) {
-    const bool whole = stillPlaced();
-    bankReady = stillOurs();
-    if (!bankReady && placedCount) {                                       // 还有登记指着它，另选一个会使它们用错表
-      bankReady = true;                                                    // 下次再看
-      return false;
-    }
-    if (bankReady && whole && mapped) return true;
-  }
-  if (!bankReady) {
-    if (bankTries++ >= 3) return false;                                    // 每次失败可能占掉一张表，不能一直试下去
+  unsigned away = 0;
+  const bool whole = stillPlaced(&away);
+  const mapping now = {bankReady && stillOurs(), mapped && whole, placedCount, away, bankFailures};
+  const mapping_step step = mapping_decide(&now);
+  if (step == MAPPING_READY) return confirmed(false);
+  if (step == MAPPING_REFUSE) return false;
+  if (step == MAPPING_PROGRAM) {
     bankReady = bank.program(config, tables, firstBank, addressSpaceId);
     const ArmSmmu4KProgramResult &r = bank.result;
     LOG("SMMU bank %u: status %d phase %u, sctlr %08x tcr %08x ttbr %llx", bank.number, bank.status, r.phase, r.readback.sctlr, r.readback.tcr, r.readback.ttbr0);
-    if (!bankReady) return false;
+    if (!bankReady) { bankFailures++; return false; }
   }
+  if (!confirmed(true)) return false;
   logUnmatched("before");
-  return claim_streams(claims, sizeof(claims) / sizeof(*claims), eitherHalf, registerOne, nullptr);
+  bool stuck = false;
+  if (!claim_streams(claims, sizeof(claims) / sizeof(*claims), eitherHalf, registerOne, &stuck) || stuck) return false;
+  return bank.readTable() && confirmed(false);
+}
+
+// 允许接收端写内存之前的最后一次核对，三样在同一处看：登记表、我们的映射表、有没有错误。打开时已经核对过登记，但是配置传感器用了一些时间，
+// 断流以后重新开始时更久。旧的错误刚刚清掉，接收端也刚复位，这时又有错误，说明还有别的访问在用这张表
+bool readyToWrite() {
+  gts7l_smmu_lock();
+  const bool streams = bank.readTable() && confirmed(false), ours = stillOurs();
+  const uint32_t fault = bank.fault() & SmmuBank::faultBits;
+  gts7l_smmu_unlock();
+  if (fault) LOG("SMMU bank %u has a NEW fault %08x at %llx, not starting", bank.number, fault, bank.faultAddress());
+  return streams && ours && !fault;
 }
 
 // ---- 各个部件 ----
@@ -292,7 +342,7 @@ bool receiver_start(const ReceiverInput &in, int first, int second) {
   if ((!lite.base && !lite.adopt(mapPhysical(liteBase, liteSize, 0))) || !phy.adopt(mapPhysical(phyBase + in.phy * phySize, phySize, 0))) return false;
   LOG("ife-lite version %08x, csid version %08x", lite.read(liteVersion), csid(csidVersion));
   bank.clearFault();
-  if (!resetWriter() || !resetDecoder()) return false;
+  if (!resetWriter() || !resetDecoder() || !readyToWrite()) return false;
   resting = false;
   startWriter(in, first, second);
   startDecoder(in);

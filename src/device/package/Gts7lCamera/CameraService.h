@@ -16,11 +16,13 @@ struct CameraSource {
 };
 
 bool camera_publish(const CameraSource *source);     // 一个镜头也没有时不登记，返回假。失败时什么也不留下，可以再试
-void camera_set_parts(uint32_t parts);               // 告诉插件哪些部分已经就绪，见 CameraAbi.h。要在使用者打开服务之前
+// 告诉插件哪些部分已经就绪，见 CameraAbi.h。again：有一部分读不出来，还没有结论。插件下次来问时先调用它一次，在插件自己的线程上，可以等；
+// 它再看一遍，然后重新调用 camera_set_parts。已经有结论时填空，不再看
+void camera_set_parts(uint32_t parts, void (*again)());
 
 // 画面来源用下面两个函数轮换缓冲区。next 给出可以写的那个，busy 是除此之外还不能动的（硬件已经排队的），没有时填 -1
 int camera_next_buffer(int busy);
-void camera_frame_done(uint32_t buffer, uint64_t hostTime, uint32_t exposure, uint32_t gain, uint32_t rowBytes);
+void camera_frame_done(uint32_t buffer, uint64_t hostTime, uint32_t exposure, uint32_t gain, uint32_t rowBytes, uint32_t leastNs, uint32_t mostNs);
 void camera_source_failed();                         // 不会再有画面了。使用者会收到错误，然后来停止
 // 分配 CAMERA_BUFFERS 个缓冲区。已经有的不动；不够时这次分配的都还回去
 bool camera_allocate(IOBufferMemoryDescriptor *buffers[CAMERA_BUFFERS], uint32_t bytes);

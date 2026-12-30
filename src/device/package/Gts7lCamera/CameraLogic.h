@@ -24,15 +24,20 @@ int level_index(const uint8_t *table, uint32_t length, uint32_t least);
 uint32_t bus_vote_add(uint32_t before, uint32_t ours);
 bool bus_vote_same(uint32_t a, uint32_t b);                 // 只比较内容，不看第 30 位
 // 相机借用的一份：总线带宽或供电档位。写入可能得不到确认，那时不知道硬件有没有收到。猜「有」，再打开时可能少了带宽；
-// 猜「没有」，会在残留的值上又加一次。所以把有和没有时各是什么值都记下，下次先读回来对照。两个都对不上，说明别人也改过，只能不动
+// 猜「没有」，会在残留的值上又加一次。所以把有和没有时各是什么值都记下，下次先读回来对照。两个都对不上，说明别人也改过，那就分不清
 enum loan_state { LOAN_NONE, LOAN_HELD, LOAN_UNKNOWN };
 struct loan { uint32_t without, with; uint8_t state; };
 void loan_try(struct loan *l, bool take, uint32_t now, uint32_t then);           // 马上要把 now 改成 then。写完之前算不知道
 void loan_tried(struct loan *l, bool take, bool confirmed);
-bool loan_settle(struct loan *l, bool read, uint32_t now);                       // read 为假：读不到。返回假：还是不知道，不能借也不能还
+bool loan_settle(struct loan *l, bool read, uint32_t now);                       // read 为假：读不到。返回假：还是不知道。供电档位这时不能借也不能还
 
-struct bus_share { struct loan loan; uint32_t ours; };
-enum share_step { SHARE_DONE, SHARE_WRITE, SHARE_STUCK };                       // 不用写；要写 *command，写完调用 loan_tried；不知道现状，不能写
+// 总线上的份额。「借到了」是上次的结论，每次都要再读：读不到就不知道带宽够不够，不能启动，也不能归还。
+// 读到的正好是我们留下的那个值，才知道里面有我们的一份，才能减。别的值来源不明，可能已经被重新算过，减掉的会是别人的，所以关闭时原样留着。
+// 那时我们的一份也许还在里面。每次打开都再加的话会越积越多，所以先和第一次被改之前的总数（enough）比：够了就不加，哪一项不够只补哪一项。
+// 这样最多多占一份。平板上只有相机改这几票（见 CameraPower.cpp），平时走不到这里
+struct bus_share { struct loan loan; uint32_t enough; };                        // enough 为 0：从来没有被别人改过
+// 已经是要的样子；要写 *command，写完调用 loan_tried；读不到，不能写；来源不明，关闭时不动它；来源不明，但是够用，打开时不加
+enum share_step { SHARE_DONE, SHARE_WRITE, SHARE_STUCK, SHARE_LEFT, SHARE_ENOUGH };
 enum share_step bus_share_add(struct bus_share *s, bool read, uint32_t now, uint32_t wanted, uint32_t *command);
 enum share_step bus_share_remove(struct bus_share *s, bool read, uint32_t now, uint32_t *command);
 
@@ -63,6 +68,26 @@ struct stream_claim { uint16_t stream; bool needed, lower, upper; };
 typedef bool (*claim_place)(void *context, uint16_t stream, uint16_t mask, int attempts);
 bool claim_streams(struct stream_claim *claims, unsigned count, uint16_t half, claim_place place, void *context);      // 需要的都登记好了
 void claim_lost(struct stream_claim *claims, unsigned count, uint16_t half, uint16_t stream, uint16_t mask);           // 这一项在硬件里已经不见了
+
+// 登记表里的一项还是不是我们写的。match：匹配哪些编号；target：用哪张映射表。都是寄存器里的原样
+enum entry_state { ENTRY_OURS, ENTRY_AWAY, ENTRY_GONE };         // 还是；编号还是我们的，却指向别处；编号已经不是我们的
+enum entry_state entry_look(uint32_t match, uint32_t target, uint32_t our_match, uint32_t our_target);
+// 硬件用某个编号访问内存时会走到哪里。match 和 target 是整张登记表：没有一项匹配；只有一项，用的是我们的表；只有一项，用别的表或者不经映射；不止一项
+enum stream_state { STREAM_NONE, STREAM_OURS, STREAM_ELSEWHERE, STREAM_TWICE };
+enum stream_state stream_look(const uint32_t *match, const uint32_t *target, unsigned entries, uint16_t stream, uint32_t our_target);
+// 需要的编号是不是都走到我们的表。missing：还没有登记的也可以，用在登记之前。bad：第一个不行的编号，都行时是 0
+bool streams_ours(const uint32_t *match, const uint32_t *target, unsigned entries, const struct stream_claim *claims, unsigned count, uint16_t half, uint32_t our_target,
+                  bool missing, uint16_t *bad);
+// 每次打开相机时，按刚读到的内容决定怎么做
+struct mapping {
+  bool table;                                                    // 映射表启用过，而且还是我们写的那张
+  bool complete;                                                 // 上次已经全部登记好，现在一项也没有少
+  unsigned placed, away;                                         // 还在的登记有几项，其中几项指向别处
+  unsigned failures;                                             // 启用映射表失败过几次
+};
+enum { MAPPING_FAILURES = 3 };                                   // 失败的一次可能占掉一张表，不能一直试。成功的不算，丢了可以一直重来
+enum mapping_step { MAPPING_READY, MAPPING_PLACE, MAPPING_PROGRAM, MAPPING_REFUSE };      // 什么也不用做；补登记；先启用一张表，再登记；不能开始
+enum mapping_step mapping_decide(const struct mapping *m);
 
 // ---- 检查收到的数据 ----
 // 开始前缓冲区填满 fill。每行可能连续存放，也可能补齐到 16 字节，看超出连续长度的部分有没有被写过。返回每行的字节数

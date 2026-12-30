@@ -58,27 +58,40 @@ bool loan_settle(struct loan *l, bool read, uint32_t now) {
   return l->state != LOAN_UNKNOWN;
 }
 
+// wanted 里只留下 now 还不到 enough 的几项
+static uint32_t lacking(uint32_t now, uint32_t enough, uint32_t wanted) {
+  if (!(now & voteValid)) return wanted;
+  const uint32_t peak = VOTE_FIELD, average = peak << 14;
+  return ((now & average) < (enough & average) ? wanted & average : 0) | ((now & peak) < (enough & peak) ? wanted & peak : 0);
+}
+
 enum share_step bus_share_add(struct bus_share *s, bool read, uint32_t now, uint32_t wanted, uint32_t *command) {
+  struct loan *l = &s->loan;
   now &= ~voteNow;
-  if (!loan_settle(&s->loan, read, now)) return SHARE_STUCK;
-  if (s->loan.state == LOAN_HELD) return SHARE_DONE;
   if (!read) return SHARE_STUCK;
-  *command = bus_vote_add(now, wanted);
-  s->ours = (*command & (voteValid - 1)) - (now & voteValid ? now & (voteValid - 1) : 0);  // 到了上限时实际加上的比 wanted 少，按实际的记
-  loan_try(&s->loan, true, now, *command & ~voteNow);
+  if (loan_settle(l, read, now) && l->state == LOAN_HELD && now == l->with) return SHARE_DONE;
+  if (l->state != LOAN_NONE && !s->enough) s->enough = l->with;
+  const uint32_t ours = s->enough ? lacking(now, s->enough, wanted) : wanted;
+  if (!ours) return SHARE_ENOUGH;
+  *command = bus_vote_add(now, ours);
+  loan_try(l, true, now, *command & ~voteNow);
   return SHARE_WRITE;
 }
 
 enum share_step bus_share_remove(struct bus_share *s, bool read, uint32_t now, uint32_t *command) {
+  struct loan *l = &s->loan;
   now &= ~voteNow;
-  if (s->loan.state == LOAN_NONE) return SHARE_DONE;
-  if (!read || !loan_settle(&s->loan, read, now)) return SHARE_STUCK;
-  if (!(now & voteValid)) s->loan.state = LOAN_NONE;                                       // 整张票都没有了
-  if (s->loan.state == LOAN_NONE) return SHARE_DONE;
-  const uint32_t average = now >> 14 & VOTE_FIELD, peak = now & VOTE_FIELD, ourAverage = s->ours >> 14 & VOTE_FIELD, ourPeak = s->ours & VOTE_FIELD;
-  const uint32_t rest = (average > ourAverage ? average - ourAverage : 0) << 14 | (peak > ourPeak ? peak - ourPeak : 0);
-  *command = rest ? voteNow | voteValid | rest : voteNow;
-  loan_try(&s->loan, false, now, *command & ~voteNow);
+  if (l->state == LOAN_NONE) return SHARE_DONE;
+  if (!read) return SHARE_STUCK;
+  loan_settle(l, read, now);
+  if (l->state == LOAN_NONE) return SHARE_DONE;
+  if (now != l->with) {
+    if (!s->enough) s->enough = l->with;
+    return SHARE_LEFT;
+  }
+  const uint32_t before = l->without & voteValid ? voteValid | (l->without & (voteValid - 1)) : 0;                     // 原来的票无效时，它的内容不算
+  *command = voteNow | before;
+  loan_try(l, false, now, before);
   return SHARE_WRITE;
 }
 
@@ -138,6 +151,39 @@ void claim_lost(struct stream_claim *claims, unsigned count, uint16_t half, uint
     if (stream == c->stream) c->lower = false;
     if (stream == (c->stream | half) || (stream == c->stream && mask)) c->upper = false;
   }
+}
+
+enum { kindAndBank = 3u << 16 | 0xff };                                                    // S2CR 里其余的位由平板的固件决定
+enum entry_state entry_look(uint32_t match, uint32_t target, uint32_t our_match, uint32_t our_target) {
+  return match != our_match ? ENTRY_GONE : (target & kindAndBank) != (our_target & kindAndBank) ? ENTRY_AWAY : ENTRY_OURS;
+}
+
+enum stream_state stream_look(const uint32_t *match, const uint32_t *target, unsigned entries, uint16_t stream, uint32_t our_target) {
+  enum stream_state state = STREAM_NONE;
+  for (unsigned i = 0; i < entries; i++) {
+    // 最高位是启用；低 15 位是编号，16 位起的 15 位是不用比较的位
+    if (!(match[i] >> 31) || ((match[i] ^ stream) & ~(match[i] >> 16) & 0x7fff)) continue;
+    if (state != STREAM_NONE) return STREAM_TWICE;
+    state = (target[i] ^ our_target) & kindAndBank ? STREAM_ELSEWHERE : STREAM_OURS;
+  }
+  return state;
+}
+bool streams_ours(const uint32_t *match, const uint32_t *target, unsigned entries, const struct stream_claim *claims, unsigned count, uint16_t half, uint32_t our_target,
+                  bool missing, uint16_t *bad) {
+  for (unsigned i = 0; i < 2 * count; i++) {
+    const uint16_t stream = (uint16_t)(claims[i / 2].stream | (i & 1 ? half : 0));
+    if (!claims[i / 2].needed) continue;
+    const enum stream_state state = stream_look(match, target, entries, stream, our_target);
+    if (state != STREAM_OURS && !(missing && state == STREAM_NONE)) { *bad = stream; return false; }
+  }
+  *bad = 0;
+  return true;
+}
+enum mapping_step mapping_decide(const struct mapping *m) {
+  if (m->away) return MAPPING_REFUSE;                                                      // 不知道是谁改的，不能覆盖，等它恢复
+  if (m->table) return m->complete ? MAPPING_READY : MAPPING_PLACE;
+  if (m->placed) return MAPPING_REFUSE;                                                    // 登记还指着那张表，另选一张会使它们用错
+  return m->failures < MAPPING_FAILURES ? MAPPING_PROGRAM : MAPPING_REFUSE;
 }
 
 uint32_t received_row(const uint8_t *data, uint32_t width, uint32_t height, uint8_t fill) {

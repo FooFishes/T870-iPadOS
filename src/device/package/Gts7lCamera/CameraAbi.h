@@ -5,7 +5,7 @@
 #pragma once
 #include <stdint.h>
 
-enum { CAMERA_ABI = 5, CAMERA_BUFFERS = 4, CAMERA_STREAMS = 3, CAMERA_LOG_BYTES = 480 };
+enum { CAMERA_ABI = 6, CAMERA_BUFFERS = 4, CAMERA_STREAMS = 3, CAMERA_LOG_BYTES = 480 };
 
 // IOConnectCallMethod 的编号
 // CAMERA_START 给出这次采集的编号，之后的调用都带上它：两个镜头共用一个连接，只看是谁打开的，迟到的停止会停掉下一次采集
@@ -57,4 +57,5 @@ struct camera_frame {
   uint32_t exposure, gain;            // 这一帧实际使用的值
   uint32_t dropped;                   // 到现在为止丢了多少帧
   uint32_t row_bytes;                 // 这一帧每行的字节数。硬件是否把行补齐，要收到画面才知道
+  uint32_t least_ns, most_ns;         // 传感器拍一帧用多久。写入的值从第几帧起生效没有把握，所以给出最近几帧里最短和最长的，通常相同
 };

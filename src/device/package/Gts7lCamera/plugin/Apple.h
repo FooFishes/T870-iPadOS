@@ -102,6 +102,7 @@ unsigned long FigCaptureDeviceGetClassID(void);
 unsigned long FigCaptureStreamGetClassID(void);
 
 CMClockRef CMClockGetHostTimeClock(void);
+CMTime CMClockGetTime(CMClockRef);
 CMTime CMClockMakeHostTimeFromSystemUnits(uint64_t);
 CMTime CMTimeMakeFromDictionary(CFDictionaryRef);
 void CMSetAttachment(CFTypeRef target, CFStringRef key, CFTypeRef value, uint32_t mode);

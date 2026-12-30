@@ -52,6 +52,11 @@ static int drop(void *c, const char *path) {
   return 0;
 }
 
+// 核对时读不出来：前 bad 次失败
+static int reads, pauses;
+static int flaky(void *c, const char *path, const struct wanted_file *f) { (void)path; (void)f; return reads++ < *(const int *)c ? 5 : f->size ? 0 : FILE_DIFFERENT; }
+static void wait_a_little(void) { pauses++; }
+
 int main(void) {
   static const char path[] = "/folder/settings.plist";
   uint8_t old[138], fresh[192], stale[250];
@@ -86,6 +91,19 @@ int main(void) {
     const struct wanted_file f = {longer, fresh, 10, 0600, 0};
     const int result = file_replace(&(struct file_steps){&d, same, put, move, drop}, &f);
     CHECK(result == (n + 5 <= FILE_PATH ? FILE_REPLACED : 63), "%d characters: %d", n, result);
+  }
+  for (int size = 0; size < 2; size++) for (int broken = 0; broken < 8; broken++) {
+    const struct wanted_file f = {path, fresh, (size_t)size, 0600, 0};
+    reads = pauses = 0;
+    const int result = file_check(&(struct file_steps){&broken, flaky, NULL, NULL, NULL}, &f, 5, wait_a_little);
+    CHECK(result == (broken >= 5 ? 5 : size ? 0 : FILE_DIFFERENT), "%d broken: %d", broken, result);      // 一直读不出来，不能说是相同
+    CHECK(reads == (broken >= 5 ? 5 : broken + 1) && pauses == reads - 1, "%d reads, %d pauses", reads, pauses);
+  }
+  // 以后再核对时只读一次，不等
+  for (int broken = 0; broken < 2; broken++) {
+    int left = broken;
+    reads = 0;
+    CHECK(file_check(&(struct file_steps){&left, flaky, NULL, NULL, NULL}, &(struct wanted_file){path, fresh, 1, 0600, 0}, 1, NULL) == (broken ? 5 : 0) && reads == 1, "%d reads", reads);
   }
   puts(failures ? "FAILED" : "all checks passed");
   return failures != 0;

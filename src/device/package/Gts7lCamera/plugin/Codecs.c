@@ -22,7 +22,7 @@ static bool built_in(CFDictionaryRef source) {
 // 换成副本再改：原来的字典可能来自系统的缓存，也可能不允许修改
 static CFTypeRef copy_without(CFDictionaryRef source, CFIndex *removed) {
   const CFStringRef unusable[] = {CFSTR("HEVC"), CFSTR("PrefersHEVC"), CFSTR("HEIF")};
-  const unsigned count = link_info()->parts & CAMERA_PART_JPEG ? 3 : 2;
+  const unsigned count = link_parts(false) & CAMERA_PART_JPEG ? 3 : 2;
   CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, source);
   CFDictionaryRef old = CFDictionaryGetValue(source, CFSTR("Attributes"));
   CFMutableDictionaryRef attributes = copy ? CFDictionaryCreateMutableCopy(NULL, 0, old) : NULL;
@@ -53,7 +53,7 @@ static uintptr_t add_usable_sources(object self, selector name, CFArrayRef sourc
   }
   link_log("%ld sources, %ld of them our cameras, %ld HEVC and HEIF entries removed", (long)count, (long)own, (long)removed);
   if (failed) link_error("%ld cameras could NOT be changed and were left out", (long)failed);
-  if (!(link_info()->parts & CAMERA_PART_JPEG)) link_error("photos will FAIL: Settings > Camera > Formats is not Most Compatible");
+  if (!(link_parts(false) & CAMERA_PART_JPEG)) link_error("photos will FAIL: Settings > Camera > Formats is not Most Compatible");
   const uintptr_t result = add_sources(self, name, usable);
   CFRelease(usable);
   return result;

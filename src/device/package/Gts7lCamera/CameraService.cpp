@@ -12,6 +12,7 @@ namespace {
 const CameraSource *source;
 camera_info info;
 uint32_t usableParts;                 // 见 camera_info 的 parts。挂载分区的线程写，可能早于也可能晚于公布服务，所以不放在 info 里
+void (*partsUnknown)();               // 其中有读不出来的，下次有人问时再看一次。见 camera_set_parts
 IOLock *frameLock;                        // 保护下面的状态。等画面的线程在 latest 上睡眠
 IOBufferMemoryDescriptor *buffers[CAMERA_BUFFERS];
 camera_frame latest;                 // sequence 为 0 表示还没有
@@ -87,7 +88,9 @@ IOReturn stop(OSObject *client, uint32_t number) {
   if (answer != TURN_GO) return kIOReturnSuccess;
   source->stop();
   IOLockLock(frameLock);
-  LOG("camera stopped after %u frames, %u dropped, number %u", latest.sequence, dropped, turn.number);
+  // dropped 里也有最后一次读取之后又被盖掉的，分开写：前面的是插件来不及读，后面的只是因为停止
+  const uint32_t after = latest.sequence - taken, before = dropped - (after ? after - 1 : 0);
+  LOG("camera stopped after %u frames: %u read, %u replaced before they were read, %u after the last one read, number %u", latest.sequence, taken - before, before, after, turn.number);
   turn_stopped(&turn);
   changed();
   IOLockUnlock(frameLock);
@@ -147,10 +150,10 @@ int camera_next_buffer(int busy) {
   return found;                      // 四个缓冲区最多占用三个，总能找到
 }
 
-void camera_frame_done(uint32_t buffer, uint64_t hostTime, uint32_t exposure, uint32_t gain, uint32_t rowBytes) {
+void camera_frame_done(uint32_t buffer, uint64_t hostTime, uint32_t exposure, uint32_t gain, uint32_t rowBytes, uint32_t leastNs, uint32_t mostNs) {
   IOLockLock(frameLock);
   if (latest.sequence != taken) dropped++;
-  latest = {hostTime, latest.sequence + 1, buffer, exposure, gain, 0, rowBytes};
+  latest = {hostTime, latest.sequence + 1, buffer, exposure, gain, 0, rowBytes, leastNs, mostNs};
   IOLockWakeup(frameLock, &latest, false);
   IOLockUnlock(frameLock);
 }
@@ -197,6 +200,8 @@ public:
     }
     case CAMERA_INFO: {
       if (!a->structureOutput || a->structureOutputSize != sizeof(info)) return kIOReturnBadArgument;
+      // 换成空的再调用，所以几个连接同时来问时只有一个去看，别的先得到现在的答案
+      if (auto *again = __atomic_exchange_n(&partsUnknown, nullptr, __ATOMIC_ACQ_REL)) again();
       camera_info now = info;
       now.parts = __atomic_load_n(&usableParts, __ATOMIC_ACQUIRE);
       memcpy(a->structureOutput, &now, sizeof(now));
@@ -298,7 +303,10 @@ static void nameChip() {
   OSSafeReleaseNULL(bus);
 }
 
-void camera_set_parts(uint32_t parts) { __atomic_store_n(&usableParts, parts, __ATOMIC_RELEASE); }
+void camera_set_parts(uint32_t parts, void (*again)()) {
+  __atomic_store_n(&usableParts, parts, __ATOMIC_RELEASE);
+  __atomic_store_n(&partsUnknown, again, __ATOMIC_RELEASE);
+}
 
 // 服务和锁都准备好之后才公布 source 和设备树里的记录，那以后不会再失败
 bool camera_publish(const CameraSource *wanted) {

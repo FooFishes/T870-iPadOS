@@ -89,26 +89,86 @@ static void check_shares(void) {
       for (unsigned step = 0; step < 6; step++) {
         const enum share_step answer = change(&b, !(step & 1), true, fates >> 2 * step & 3);
         CHECK(answer != SHARE_STUCK && (b.value == none || b.value == one));
-        CHECK(change(&b, true, false, WRITTEN) != SHARE_WRITE);              // 读不到时什么也不写
+        CHECK(change(&b, true, false, WRITTEN) == SHARE_STUCK);              // 读不到时什么也不写，也不能说带宽够了
       }
       CHECK(change(&b, true, true, WRITTEN) != SHARE_STUCK && b.value == one);
       CHECK(change(&b, true, true, WRITTEN) == SHARE_DONE && b.value == one);
       CHECK(change(&b, false, true, WRITTEN) != SHARE_STUCK && b.value == none);
       CHECK(change(&b, false, true, WRITTEN) == SHARE_DONE && b.value == none);
     }
-  // 报告里的情况：撤回其实写进去了，只是没有收到应答。再打开时要补上，不能当成还在
-  struct bus b = {0x60004002 & ~(1u << 30), {{0}, 0}};
+  // 份额借着的时候，票变成了别的：说明不了里面有没有我们的。关闭时原样留着，不从来源不明的总量里减。再打开时，够用就不加，
+  // 哪一项比以前的总数少才补哪一项，关闭时只减去这次补的
+  const uint32_t later[] = {0, 0x20008003, 0x20100050, valid | 31u << 14 | 200, valid | 40u << 14 | 63, 33u << 14 | 66, valid | 0x3fffu << 14 | 0x3fff};
+  for (unsigned i = 0; i < sizeof(start) / sizeof(*start); i++)
+    for (unsigned j = 0; j < sizeof(later) / sizeof(*later); j++)
+      for (unsigned fates = 0; fates < 64; fates++) {
+        struct bus b = {start[i] & ~(1u << 30), {{0}, 0}};
+        change(&b, true, true, fates >> 4);                                  // 借的时候就可能没有得到确认
+        CHECK(change(&b, true, false, WRITTEN) == SHARE_STUCK);
+        if (later[j] == b.s.loan.with || later[j] == b.s.loan.without) continue;       // 正好是我们留下的或者原来的，就不算变成了别的
+        struct bus closed = b;
+        b.value = closed.value = later[j];
+        if (b.s.loan.state == LOAN_NONE) continue;                           // 第一次就没有写进去，手上什么也没有
+        CHECK(change(&closed, false, true, WRITTEN) == SHARE_LEFT && closed.value == later[j]);
+        CHECK(change(&closed, false, true, WRITTEN) == SHARE_LEFT && closed.value == later[j]);
+        const uint32_t had = later[j] & valid ? later[j] : 0, with = b.s.loan.with, half = 0x3fffu << 14, low = 0x3fff;
+        const uint32_t ours = ((had & half) < (with & half) || !had ? share & half : 0) | ((had & low) < (with & low) || !had ? share & low : 0);
+        const uint32_t one = ours ? bus_vote_add(later[j], ours) & ~(1u << 30) : later[j];
+        const enum share_step step = change(&b, true, true, fates & 3);
+        CHECK(step == (ours ? SHARE_WRITE : SHARE_ENOUGH) && (b.value == later[j] || b.value == one));
+        CHECK(change(&b, true, true, WRITTEN) != SHARE_STUCK && b.value == one);
+        change(&b, false, true, fates >> 2 & 3);
+        change(&b, false, true, WRITTEN);
+        CHECK((b.value & (valid - 1)) == (had & (valid - 1)) && (ours || b.value == later[j]));
+        CHECK(change(&closed, true, true, WRITTEN) == step && closed.value == one);                   // 关闭时留下过，也一样
+      }
+  // 撤回其实写进去了，只是没有收到应答。再打开时要补上，不能当成还在
+  struct bus b = {0x20004002, {{0}, 0}};
   change(&b, true, true, WRITTEN);
-  CHECK(b.value == (0x6000c042u - 0x40000000u + (31u - 1) * 0x4000));         // 平均 1 + 32，峰值 2 + 64
+  CHECK(b.value == (valid | 33u << 14 | 66));                                // 平均 1 + 32，峰值 2 + 64
   change(&b, false, true, WRITTEN_SILENTLY);
   CHECK(b.s.loan.state == LOAN_UNKNOWN && change(&b, true, true, WRITTEN) == SHARE_WRITE && b.value == (valid | 33u << 14 | 66));
-  // 屏幕在这期间改了自己的份额：只减去相机的
+  // 变了又变回来：接着用原来的记录
   b.value += 5u << 14 | 7;
-  CHECK(change(&b, false, true, WRITTEN) == SHARE_WRITE && b.value == (valid | 6u << 14 | 9));
-  // 不知道自己的在不在，屏幕又改了：两个值都对不上，不能写，也不能启动
-  change(&b, true, true, WRITTEN_SILENTLY);
-  b.value += 1;
-  CHECK(change(&b, true, true, WRITTEN) == SHARE_STUCK && change(&b, false, true, WRITTEN) == SHARE_STUCK && b.value == (valid | 38u << 14 | 74));
+  CHECK(change(&b, false, true, WRITTEN) == SHARE_LEFT && b.value == (valid | 38u << 14 | 73));
+  b.value -= 5u << 14 | 7;
+  CHECK(change(&b, false, true, WRITTEN) == SHARE_WRITE && b.value == 0x20004002);
+
+  // 审查里的模拟：每次打开之后，别人又加上 0x4001。以前十次以后积了十份。现在只有第一次的一份留着，别人的一点也没有少
+  b = (struct bus){0x20008003, {{0}, 0}};
+  for (int i = 0; i < 10; i++) {
+    CHECK(change(&b, true, true, WRITTEN) == (i ? SHARE_ENOUGH : SHARE_WRITE));
+    b.value += 0x4001;
+    CHECK(change(&b, false, true, WRITTEN) == SHARE_LEFT);
+  }
+  CHECK(b.value == (valid | (12u + 32) << 14 | (13 + 64)));
+  // 反过来每次减一点，或者只减平均，也不会越积越多
+  for (uint32_t less = 0x4000; less <= 0x4001; less++) {
+    b = (struct bus){valid | 3000u << 14 | 3000, {{0}, 0}};
+    for (int i = 0; i < 1000; i++) { change(&b, true, true, WRITTEN); b.value -= less; change(&b, false, true, WRITTEN); }
+    CHECK((b.value >> 14 & 0x3fff) <= 3000 + 2 * 32 && (b.value & 0x3fff) <= 3000 + 2 * 64);
+  }
+  // 别人任意地加减，或者重新算过、把我们的漏掉。票里的总比他们要的多，多出来的不超过第一次的总数再加一份
+  for (int run = 0; run < 2000; run++) {
+    uint32_t average = 2000 + (uint32_t)rand() % 50, peak = 2000 + (uint32_t)rand() % 50;
+    const uint32_t most = average + 2 * 32, highest = peak + 2 * 64;
+    b = (struct bus){valid | average << 14 | peak, {{0}, 0}};
+    for (int i = 0; i < 60; i++) {
+      change(&b, true, rand() % 8, (enum fate)(rand() % 4));
+      if (rand() % 2) {
+        const uint32_t more = (uint32_t)rand() % 40, less = (uint32_t)rand() % 40, before = b.value;
+        const uint32_t nowAverage = average + more - less, nowPeak = peak + less - more;
+        uint32_t next = valid | nowAverage << 14 | nowPeak;
+        if (rand() % 4) next = b.value + ((nowAverage - average) << 14) + nowPeak - peak;               // 加减；否则重新算过
+        if (next == b.s.loan.with || next == b.s.loan.without) next = before;                             // 碰巧一样时分辨不了
+        else average = nowAverage, peak = nowPeak;
+        b.value = next;
+      }
+      change(&b, false, rand() % 8, (enum fate)(rand() % 4));
+      const uint32_t a = b.value >> 14 & 0x3fff, p = b.value & 0x3fff;
+      CHECK(a >= average && p >= peak && (a <= average || a - average <= most) && (p <= peak || p - peak <= highest));
+    }
+  }
 
   // 供电档位用同一份记录：升高没有得到确认，读回来已经升了，要当成借到的，之后才会还
   struct loan l = {0};
@@ -207,8 +267,59 @@ static void check_claims(void) {
     }
 }
 
+// 登记表里的一项，和每次打开时的取舍
+static void check_mapping(void) {
+  // 某个编号会走到哪里：看整张表，不是只看自己写的那一项
+  {
+    enum { ours = 12, valid = 1u << 31, either = 0x400u << 16 };
+    const struct stream_claim c[] = {{0x800, true, true, true}, {0x840, true, true, true}, {0x801, false, false, false}};
+    uint32_t match[6] = {valid | either | 0x800, valid | either | 0x840, 0, 0, 0, 0}, target[6] = {ours, ours, 0, 0, 0, 0};
+    uint16_t bad = 1;
+    CHECK(stream_look(match, target, 6, 0x800, ours) == STREAM_OURS && stream_look(match, target, 6, 0xc40, ours) == STREAM_OURS && stream_look(match, target, 6, 0x801, ours) == STREAM_NONE);
+    CHECK(streams_ours(match, target, 6, c, 3, 0x400, ours, false, &bad) && !bad);
+    // 回滚不完整：0x800 和 0xc00 各匹配两项，不管多出来的一项指向哪里
+    match[4] = valid | either | 0x800;
+    for (target[4] = 0; target[4] <= ours; target[4] += ours) {
+      CHECK(stream_look(match, target, 6, 0x800, ours) == STREAM_TWICE && stream_look(match, target, 6, 0xc00, ours) == STREAM_TWICE && stream_look(match, target, 6, 0x840, ours) == STREAM_OURS);
+      CHECK(!streams_ours(match, target, 6, c, 3, 0x400, ours, false, &bad) && bad == 0x800 && !streams_ours(match, target, 6, c, 3, 0x400, ours, true, &bad));
+    }
+    // 别人加的一项只匹配 0x800，另一半和另一个编号不受影响
+    match[4] = valid | 0x800; target[4] = 3;
+    CHECK(stream_look(match, target, 6, 0x800, ours) == STREAM_TWICE && stream_look(match, target, 6, 0xc00, ours) == STREAM_OURS);
+    match[4] = valid | 0xc40;
+    CHECK(!streams_ours(match, target, 6, c, 3, 0x400, ours, false, &bad) && bad == 0xc40);
+    match[4] &= ~valid;                                          // 没有启用的一项不算
+    CHECK(streams_ours(match, target, 6, c, 3, 0x400, ours, false, &bad));
+    // 不需要的编号被别人用着，不妨碍
+    match[4] = valid | 0x801;
+    CHECK(streams_ours(match, target, 6, c, 3, 0x400, ours, false, &bad) && stream_look(match, target, 6, 0x801, ours) == STREAM_ELSEWHERE);
+    match[4] = 0;
+    // 只有一项，但不经映射、出错，或者用别的表
+    for (unsigned kind = 0; kind < 4; kind++) {
+      target[1] = kind << 16 | (kind ? ours : 3);
+      CHECK(stream_look(match, target, 6, 0x840, ours) == STREAM_ELSEWHERE && !streams_ours(match, target, 6, c, 3, 0x400, ours, true, &bad) && bad == 0x840);
+    }
+    // 还缺的：登记之前可以，开始写之前不行
+    match[1] = 0;
+    CHECK(streams_ours(match, target, 6, c, 3, 0x400, ours, true, &bad) && !streams_ours(match, target, 6, c, 3, 0x400, ours, false, &bad) && bad == 0x840);
+  }
+  const uint32_t match = 1u << 31 | 0x400u << 16 | 0x800, target = 5;
+  CHECK(entry_look(match, target, match, target) == ENTRY_OURS && entry_look(match, target | 0x3f00ff00, match, target) == ENTRY_OURS);
+  CHECK(entry_look(match, 6, match, target) == ENTRY_AWAY && entry_look(match, target | 1u << 16, match, target) == ENTRY_AWAY && entry_look(match, target | 2u << 16, match, target) == ENTRY_AWAY);
+  CHECK(entry_look(0, target, match, target) == ENTRY_GONE && entry_look(match & ~(1u << 31), 6, match, target) == ENTRY_GONE && entry_look(match + 1, target, match, target) == ENTRY_GONE);
+  for (unsigned table = 0; table < 2; table++) for (unsigned complete = 0; complete < 2; complete++) for (unsigned placed = 0; placed < 5; placed++)
+    for (unsigned away = 0; away <= placed; away++) for (unsigned failures = 0; failures < 5; failures++) {
+      const struct mapping m = {table, complete, placed, away, failures};
+      const enum mapping_step step = mapping_decide(&m);
+      CHECK((step == MAPPING_READY) == (table && complete && !away));        // 只有全部核对无误才直接用
+      CHECK(step != MAPPING_PLACE || (table && !away));
+      CHECK((step == MAPPING_PROGRAM) == (!table && !placed && failures < 3));        // 失败过几次不影响已经启用的表
+    }
+}
+
 int main(void) {
   check_shares();
+  check_mapping();
   check_recovery();
   check_claims();
   uint32_t w[CCI_WORDS] = {0};

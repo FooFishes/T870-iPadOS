@@ -19,6 +19,8 @@ struct file_steps {
 enum { FILE_DIFFERENT = -2, FILE_REPLACED = -1, FILE_UNCHANGED = 0, FILE_PATH = 256 };
 // 返回 FILE_UNCHANGED（本来就相同）、FILE_REPLACED 或错误码。返回错误码时原来的文件没有动过
 int file_replace(const struct file_steps *steps, const struct wanted_file *f);
+// 只核对，不改动：0、FILE_DIFFERENT 或错误码。读不出来时先等一等（pause）再试，一共最多 tries 次
+int file_check(const struct file_steps *steps, const struct wanted_file *f, unsigned tries, void (*pause)(void));
 #ifdef __cplusplus
 }
 #endif

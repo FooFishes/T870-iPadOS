@@ -54,8 +54,8 @@ __attribute__((visibility("default"))) OSStatus H13ISPCaptureDeviceCreate(CFAllo
   *out = NULL;
   if (!link_open()) return kCMBaseObjectError_ValueNotAvailable;
   const struct camera_info *info = link_info();
-  // 系统按格式表认镜头。表不是我们的时，继续下去只会得到对不上的配置，所以在这里就说没有相机
-  if (!(info->parts & CAMERA_PART_FORMATS)) { link_error("device NOT created: iPadOS does not see our list of formats"); return kCMBaseObjectError_ValueNotAvailable; }
+  // 系统按格式表认镜头。表不是我们的时，继续下去只会得到对不上的配置，所以在这里就说没有相机。记住的结果可能是内核检查之前的，先再问一次
+  if (!(link_parts(false) & CAMERA_PART_FORMATS) && !(link_parts(true) & CAMERA_PART_FORMATS)) { link_error("device NOT created: iPadOS does not see our list of formats"); return kCMBaseObjectError_ValueNotAvailable; }
   watch_start();
   char text[200];
   text_of(options, text, sizeof(text));

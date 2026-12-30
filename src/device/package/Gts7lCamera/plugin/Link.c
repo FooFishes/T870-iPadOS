@@ -5,6 +5,13 @@ static uint32_t connection;
 static struct camera_info info;
 static uint64_t buffers[CAMERA_BUFFERS];
 static bool ready;
+static uint32_t parts;
+
+static bool ask(struct camera_info *answer) {
+  size_t size = sizeof(*answer);
+  return !IOConnectCallMethod(connection, CAMERA_INFO, NULL, 0, NULL, 0, NULL, NULL, answer, &size) && size == sizeof(*answer) && answer->abi == CAMERA_ABI &&
+         answer->streams <= CAMERA_STREAMS;
+}
 
 static bool open_service(void) {
   const io_object_t service = IOServiceGetMatchingService(0, IOServiceMatching("AppleH13CamIn"));
@@ -12,12 +19,11 @@ static bool open_service(void) {
   const int error = IOServiceOpen(service, mach_task_self_, 0, &connection);
   IOObjectRelease(service);
   if (error) return false;
-  size_t size = sizeof(info);
-  if (IOConnectCallMethod(connection, CAMERA_INFO, NULL, 0, NULL, 0, NULL, NULL, &info, &size) || size != sizeof(info) || info.abi != CAMERA_ABI ||
-      info.streams > CAMERA_STREAMS) {
+  if (!ask(&info)) {
     IOServiceClose(connection);
     return false;
   }
+  __atomic_store_n(&parts, info.parts, __ATOMIC_RELAXED);
   return true;
 }
 
@@ -31,6 +37,14 @@ bool link_open(void) {
 }
 
 const struct camera_info *link_info(void) { return &info; }
+
+uint32_t link_parts(bool again) {
+  struct camera_info now;
+  pthread_mutex_lock(&lock);
+  if (again && ready && ask(&now)) __atomic_store_n(&parts, now.parts, __ATOMIC_RELAXED);
+  pthread_mutex_unlock(&lock);
+  return __atomic_load_n(&parts, __ATOMIC_RELAXED);
+}
 
 // 这一行最近出现了多少次。只记住最近的 128 种
 static uint32_t repeats(const char *text) {

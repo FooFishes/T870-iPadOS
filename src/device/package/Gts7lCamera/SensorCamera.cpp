@@ -11,8 +11,9 @@ namespace {
 constexpr uint8_t untouched = 0xee;                    // 开始前写进缓冲区的内容，用来看出硬件写了哪些地方
 IOLock *lock;                                          // 保护下面几项
 bool running, finished = true;
-uint32_t wantedLines, wantedGain, wantedRate;          // wantedRate：每千秒多少帧
+struct Setting { uint32_t lines, gain, rate; } wanted; // 使用者要的。三个值属于同一次设置，要在锁里一起写、一起取。rate：每千秒多少帧
 const sensor *active;
+struct Written { uint32_t lines, gain, frame; } initial; // 启动时写进传感器的，接收画面的线程从它开始。frame：一帧的总行数
 ReceiverInput input;
 uint32_t rowBytes, bufferBytes;
 enum Stage : uint8_t { powered = 1, onBus = 2, supplied = 4, receiving = 8, streaming = 16 };
@@ -47,10 +48,13 @@ bool setExposure(const sensor &s, uint32_t lines, uint32_t gain, uint32_t frame)
   return sensor_write_register(s, SENSOR_HOLD, 0, 1) && written;
 }
 
+Setting usual(const sensor &s) { return {s.frame_lines_30 / 4u, 64, 30000}; }          // 使用者还没有要求时
 bool configure(const sensor &s, unsigned pattern) {
+  const Setting first = usual(s);
+  initial = {first.lines, first.gain, frameLines(s, first.lines, first.rate)};
   return sensor_write_table(s, s.setup, s.setup_count) && sensor_write_table(s, s.mode, s.mode_count) &&
          sensor_write_register(s, SENSOR_TEST_PATTERN, static_cast<uint16_t>(pattern), 2) &&
-         setExposure(s, wantedLines, wantedGain, frameLines(s, wantedLines, wantedRate));
+         setExposure(s, initial.lines, initial.gain, initial.frame);
 }
 
 void clearBuffers() {
@@ -59,13 +63,14 @@ void clearBuffers() {
 
 // 从断电到画面开始。s 为空时用 CSID 自带的测试数据。每一步都先登记再做，因为做到一半失败也要撤销
 bool begin(const sensor *s, uint32_t width, uint32_t height, unsigned pattern) {
-  if (!receiver_memory(memory, CAMERA_BUFFERS)) { LOG("no memory the camera can reach"); return false; }
   if (!power_open()) return false;                       // 失败时它自己撤销
   stages = powered | onBus;
   if (!cci_open()) return false;
   if (!power_memory_ready()) { LOG("no path to memory, not receiving"); return false; }
   input = {width, height, s ? s->phy : 0u, s ? s->lanes : 4u, s ? s->settle : 0u, !s};
-  if (!receiver_rest(input.phy)) return false;           // 上次可能没有停下，还在写缓冲区，所以不能清空它们
+  // 上次可能没有停下，还在写缓冲区。确认停下之前，不能改它用的映射，也不能清空缓冲区。复位要先有供电和时钟，所以排在这里
+  if (!receiver_rest(input.phy)) return false;
+  if (!receiver_memory(memory, CAMERA_BUFFERS)) { LOG("no memory the camera can reach"); return false; }
   clearBuffers();
   rowBytes = 0;
   frameMs = 40;
@@ -125,9 +130,9 @@ uint64_t nanoseconds() {
 void receive(void *, wait_result_t) {
   const sensor &s = *active;
   frame_queue queue = {0, 1};
-  struct { uint32_t lines, gain, frame; } history[3];                      // 写入的曝光要两帧之后才出现在画面里。frame：一帧的总行数
-  uint32_t lines = wantedLines, gain = wantedGain, frame = frameLines(s, lines, wantedRate), count = 0, restarts = 0;
-  for (auto &h : history) h = {lines, gain, frame};
+  // 传感器里现在的，不是使用者要的：本线程轮到之前可能已经有了新的设置，当成写过的话就丢了
+  Written written = initial, history[3] = {written, written, written};     // 写入的曝光要两帧之后才出现在画面里
+  uint32_t count = 0, restarts = 0;
   uint64_t readoutTicks;
   nanoseconds_to_absolutetime(static_cast<uint64_t>(s.line_ns) * s.height, &readoutTicks);
   recovery state = {};
@@ -140,12 +145,13 @@ void receive(void *, wait_result_t) {
     IOLockSleepDeadline(lock, &running, wake, THREAD_UNINT);
     if (!running) break;
     if (over) continue;
-    const uint32_t newLines = exposure_limit(wantedLines, min(2u * s.frame_lines_30, 0xffffu), s.margin), newGain = max(32u, min(wantedGain, static_cast<uint32_t>(s.gain_max)));
-    const uint32_t newFrame = frameLines(s, newLines, wantedRate);
+    const Setting asked = wanted;
     IOLockUnlock(lock);
+    const uint32_t lines = exposure_limit(asked.lines, min(2u * s.frame_lines_30, 0xffffu), s.margin), gain = max(32u, min(asked.gain, static_cast<uint32_t>(s.gain_max)));
+    const Written next = {lines, gain, frameLines(s, lines, asked.rate)};
     const uint64_t now = mach_absolute_time(), nowNs = nanoseconds();
-    uint32_t longest = frame;                                              // 刚写入的值何时生效不确定，按最近几帧里最长的算
-    for (const auto &h : history) longest = max(longest, h.frame);
+    uint32_t longest = written.frame, shortest = written.frame;            // 刚写入的值何时生效不确定，等待时按最近几帧里最长的算
+    for (const auto &h : history) { longest = max(longest, h.frame); shortest = min(shortest, h.frame); }
     const uint64_t period = static_cast<uint64_t>(s.line_ns) * longest, waited = nowNs - state.last;
     frameMs = static_cast<unsigned>(period / NSEC_PER_MSEC) + 8;
     const bool done = receiver_frame_done();
@@ -158,14 +164,14 @@ void receive(void *, wait_result_t) {
           rowBytes = received_row(bytes(buffer), s.width, s.height, untouched);
           LOG("%s: rows of %u bytes", s.name, rowBytes);
         }
-        camera_frame_done(static_cast<uint32_t>(buffer), now - readoutTicks, history[0].lines, history[0].gain, rowBytes);
+        camera_frame_done(static_cast<uint32_t>(buffer), now - readoutTicks, history[0].lines, history[0].gain, rowBytes, s.line_ns * shortest, s.line_ns * longest);
       }
       queue.next = static_cast<int8_t>(camera_next_buffer(queue.writing));
       receiver_queue(queue.next);
       history[0] = history[1];
       history[1] = history[2];
-      if ((newLines != lines || newGain != gain || newFrame != frame) && setExposure(s, newLines, newGain, newFrame)) { lines = newLines; gain = newGain; frame = newFrame; }
-      history[2] = {lines, gain, frame};
+      if ((next.lines != written.lines || next.gain != written.gain || next.frame != written.frame) && setExposure(s, next.lines, next.gain, next.frame)) written = next;
+      history[2] = written;
       if (++count == 30) receiver_log("30 frames");
     } else if (step != RECOVERY_WAIT) {
       LOG("%s after %llu ms, period %llu ms, %u frames, restart %u", done ? "a frame came late" : "no frame", waited / NSEC_PER_MSEC, period / NSEC_PER_MSEC, count, state.tries);
@@ -179,7 +185,7 @@ void receive(void *, wait_result_t) {
       } else {
         restarts++;
         if (result == notStarted) LOG("the receiver does NOT restart");
-        for (auto &h : history) h = {lines, gain, frame};
+        for (auto &h : history) h = written;
         recovery_started(&state, nanoseconds(), result == restarted);
       }
     }
@@ -191,6 +197,13 @@ void receive(void *, wait_result_t) {
   IOLockUnlock(lock);
 }
 
+void exposure(uint32_t lines, uint32_t gain, uint32_t rate) {
+  if (!lock) return;
+  IOLockLock(lock);
+  wanted = {lines, gain, rate};
+  IOLockUnlock(lock);
+}
+
 IOReturn start(uint32_t stream, IOBufferMemoryDescriptor *const buffers[CAMERA_BUFFERS]) {
   memory = buffers;
   camera_info info = {};
@@ -199,9 +212,8 @@ IOReturn start(uint32_t stream, IOBufferMemoryDescriptor *const buffers[CAMERA_B
   if (!lock && !(lock = IOLockAlloc())) return kIOReturnNoMemory;
   unsigned pattern = 0;
   PE_parse_boot_argn("gts7l-camera-pattern", &pattern, sizeof(pattern));   // 1 到 4：传感器自带的测试图
-  wantedLines = active->frame_lines_30 / 4;
-  wantedGain = 64;
-  wantedRate = 30000;
+  const Setting first = usual(*active);
+  exposure(first.lines, first.gain, first.rate);                           // 不沿用上一次采集的
   if (!begin(active, active->width, active->height, pattern)) { end(active); return kIOReturnIOError; }
   running = true;
   finished = false;
@@ -221,23 +233,11 @@ void stop() {
   end(active);
 }
 
-void exposure(uint32_t lines, uint32_t gain, uint32_t rate) {
-  if (!lock) return;
-  IOLockLock(lock);
-  wantedLines = lines;
-  wantedGain = gain;
-  wantedRate = rate;
-  IOLockUnlock(lock);
-}
-
 // ---- 逐级检查 ----
 
 // 收几帧，打印内容的摘要。count 帧之后停止。
 // 真实的画面只留在内存里：日志里只有统计数字，没有像素，看完就清掉，也不写进任何文件
 void tryReceive(const char *name, const sensor *s, uint32_t width, uint32_t height, unsigned pattern, unsigned count) {
-  wantedLines = s ? s->frame_lines_30 / 4u : 0;
-  wantedGain = 64;
-  wantedRate = 30000;
   const bool started = begin(s, width, height, pattern);
   unsigned frames = 0;
   uint64_t first = 0, last = 0;

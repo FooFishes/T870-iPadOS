@@ -84,24 +84,172 @@ static size_t open_file(uint8_t *data, size_t size, struct file *f, size_t *entr
 }
 static size_t id_at(const struct file *f, size_t ids, size_t i) { return (size_t)number(f->data + ids + i * f->id_bytes, f->id_bytes); }
 
-// 一个字节的整数，不是这样时返回 SETTINGS_OTHER
-static int small(const struct file *f, size_t at) { return at && at + 1 < f->table && f->data[at] == 0x10 && f->data[at + 1] < 128 ? f->data[at + 1] : SETTINGS_OTHER; }
+// 一个字节的整数，不是这样时返回 -1
+static int small(const struct file *f, size_t at) { return at && at + 1 < f->table && f->data[at] == 0x10 && f->data[at + 1] < 128 ? f->data[at + 1] : -1; }
 
-int settings_get(const uint8_t *data, size_t size, const char *key) {
+static bool same_value(const struct settings_value *a, const struct settings_value *b) {
+  bool same = a->kind == b->kind && a->size == b->size;
+  for (size_t i = 0; same && i < a->size; i++) same = a->raw[i] == b->raw[i];
+  return same;
+}
+static bool starts(const char *text, size_t size, const char *with) {
+  size_t i = 0;
+  while (with[i]) { if (i == size || text[i] != with[i]) return false; i++; }
+  return true;
+}
+
+// 占几个字节：空、是、否（0、8、9），整数（1），小数（2），日期（3）。其他种类都可能很长，返回 0
+static size_t scalar(const struct file *f, size_t at) {
+  if (!at) return 0;
+  const uint8_t kind = f->data[at] >> 4, more = f->data[at] & 15;
+  const size_t size = !kind ? 1 : kind <= 3 && more <= 4 ? 1 + ((size_t)1 << more) : 0;
+  return size && size <= f->table - at ? size : 0;
+}
+
+bool settings_get(const uint8_t *data, size_t size, const char *key, struct settings_value *value) {
   struct file f;
   size_t entries;
   const size_t ids = open_file((uint8_t *)(uintptr_t)data, size, &f, &entries), length = length_of(key);
-  int value = ids ? SETTINGS_ABSENT : SETTINGS_UNKNOWN;
+  *value = (struct settings_value){.kind = ids ? VALUE_ABSENT : VALUE_OTHER};
   for (size_t i = 0; ids && i < entries; i++) {
     if (!matches(&f, place(&f, id_at(&f, ids, i)), key, length)) continue;
-    const int one = small(&f, place(&f, id_at(&f, ids, entries + i)));
-    value = value == SETTINGS_ABSENT || value == one ? one : SETTINGS_OTHER;
+    const size_t at = place(&f, id_at(&f, ids, entries + i));
+    struct settings_value one = {.kind = VALUE_OTHER, .size = (uint8_t)scalar(&f, at)};
+    if (one.size) one.kind = VALUE_RAW;
+    for (size_t k = 0; k < one.size; k++) one.raw[k] = f.data[at + k];
+    if (value->kind == VALUE_ABSENT) *value = one;
+    else if (!same_value(value, &one)) *value = (struct settings_value){.kind = VALUE_OTHER};
   }
-  return value;
+  return ids;
 }
 
-enum settings_step settings_decide(int now, bool recorded, uint8_t wanted) {
-  return now == wanted ? SETTINGS_KEEP : recorded && now != SETTINGS_ABSENT ? SETTINGS_CHOSEN : SETTINGS_CHANGE;
+bool settings_is(const struct settings_value *value, uint8_t wanted) {
+  if (value->kind != VALUE_RAW) return false;
+  if (value->size == 1) return (value->raw[0] == 8 && !wanted) || (value->raw[0] == 9 && wanted == 1);
+  if (value->raw[0] >> 4 != 1) return false;
+  for (size_t i = 1; i + 1 < value->size; i++) if (value->raw[i]) return false;
+  return value->raw[value->size - 1] == wanted;
+}
+
+// ---- 记录 ----
+static size_t append(char *text, size_t at, const char *more) { while (*more) text[at++] = *more++; return at; }
+size_t settings_text(const struct settings_value *value, char text[40]) {
+  size_t at = 0;
+  if (value->kind == VALUE_RAW && value->raw[0] == 0x10) {
+    const uint8_t n = value->raw[1];
+    if (n > 99) text[at++] = (char)('0' + n / 100);
+    if (n > 9) text[at++] = (char)('0' + n / 10 % 10);
+    text[at++] = (char)('0' + n % 10);
+  } else if (value->kind == VALUE_RAW) {
+    at = append(text, at, "raw ");
+    for (size_t i = 0; i < value->size; i++) for (int shift = 4; shift >= 0; shift -= 4) text[at++] = "0123456789abcdef"[value->raw[i] >> shift & 15];
+  } else at = append(text, at, value->kind == VALUE_ABSENT ? "not set" : "other");
+  text[at] = 0;
+  return at;
+}
+static struct settings_value value_of(const char *text, size_t size) {
+  struct settings_value v = {.kind = VALUE_OTHER};
+  if (starts(text, size, "not set") && size == 7) v.kind = VALUE_ABSENT;
+  else if (starts(text, size, "raw ")) {
+    const size_t digits = size - 4;
+    if (!digits || digits % 2 || digits > 2 * sizeof(v.raw)) return v;
+    for (size_t i = 0; i < digits; i++) {
+      const char c = text[4 + i];
+      const int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+      if (digit < 0) return (struct settings_value){.kind = VALUE_OTHER};
+      v.raw[i / 2] = (uint8_t)(v.raw[i / 2] << 4 | digit);
+    }
+    v.kind = VALUE_RAW;
+    v.size = (uint8_t)(digits / 2);
+  } else if (size && size <= 3) {
+    unsigned n = 0;
+    for (size_t i = 0; i < size; i++) { if (text[i] < '0' || text[i] > '9') return v; n = 10 * n + (unsigned)(text[i] - '0'); }
+    if (n < 256) v = (struct settings_value){VALUE_RAW, 2, {0x10, (uint8_t)n}};
+  }
+  return v;
+}
+
+static const char stateLine[] = "state: ", *const beforeLine[SETTINGS_KEYS] = {"format before: ", "upgrade before: "};
+size_t settings_record_write(const struct settings_record *r, char text[SETTINGS_RECORD]) {
+  size_t at = append(text, append(text, 0, stateLine), r->finished ? "finished\n" : "started\n");
+  for (int i = 0; i < SETTINGS_KEYS; i++) {
+    at = append(text, at, beforeLine[i]);
+    at += settings_text(&r->before[i], text + at);
+    text[at++] = '\n';
+  }
+  text[at] = 0;
+  return at;
+}
+void settings_record_read(const char *text, size_t size, struct settings_record *r) {
+  *r = (struct settings_record){.finished = true, .before = {{.kind = VALUE_OTHER}, {.kind = VALUE_OTHER}}};
+  for (size_t at = 0; at < size;) {
+    size_t end = at;
+    while (end < size && text[end] != '\n') end++;
+    const char *line = text + at;
+    const size_t length = end - at;
+    if (length == 14 && starts(line, length, "state: started")) r->finished = false;
+    for (int i = 0; i < SETTINGS_KEYS; i++) {
+      const size_t name = length_of(beforeLine[i]);
+      if (starts(line, length, beforeLine[i])) r->before[i] = value_of(line + name, length - name);
+    }
+    at = end + 1;
+  }
+}
+
+static int save(const struct settings_steps *steps, const struct settings_record *r) {
+  char text[SETTINGS_RECORD];
+  const size_t size = settings_record_write(r, text);
+  return steps->save_record(steps->context, text, size);
+}
+enum settings_step settings_apply(const struct settings_steps *steps, struct settings_job *job) {
+  enum { Missing = 2, TooBig = 27, Unknown = 79 };     // ENOENT、EFBIG、EFTYPE
+  struct settings_value *now = job->now;
+  bool known = true, wanted[SETTINGS_KEYS], all = true;
+  for (int i = 0; i < SETTINGS_KEYS; i++) {
+    known &= settings_get(job->data, job->size, job->keys[i], &now[i]);
+    all &= wanted[i] = settings_is(&now[i], job->wanted);
+  }
+  job->on = wanted[0];
+  job->error = job->unfinished = 0;
+  if (job->record_error && job->record_error != Missing) return SETTINGS_WAIT;
+  if (!known) { job->error = Unknown; return SETTINGS_FAILED; }
+  const bool first = job->record_error;
+  struct settings_record r = {.finished = true};
+  if (first) for (int i = 0; i < SETTINGS_KEYS; i++) r.before[i] = now[i];
+  else settings_record_read(job->record, job->record_size, &r);
+
+  if (!first && !wanted[0] && now[0].kind != VALUE_ABSENT) {
+    const bool untouched = !r.finished && same_value(&now[0], &r.before[0]) && !(wanted[1] && r.before[1].kind != VALUE_OTHER && !settings_is(&r.before[1], job->wanted));
+    if (!untouched) {                                  // 用户选的。记录还停在半路时补完，以后就不用再分辨
+      if (!r.finished) { r.finished = true; job->unfinished = save(steps, &r); }
+      return SETTINGS_CHOSEN;
+    }
+  }
+  if (!all) {
+    // 还没有记下的，现在的就是原来的。记不下来时不能改
+    for (int i = 0; i < SETTINGS_KEYS; i++) {
+      if (wanted[i]) continue;
+      if (now[i].kind == VALUE_OTHER) return SETTINGS_LEFT;
+      if (r.before[i].kind == VALUE_OTHER) r.before[i] = now[i];
+    }
+    size_t changed = job->size;
+    for (int i = 0; i < SETTINGS_KEYS && changed; i++) if (!wanted[i]) changed = settings_put(job->data, changed, job->room, job->keys[i], job->wanted);
+    // 写之前再读一遍：每一项都要能找到，而且已经是要的值
+    for (int i = 0; i < SETTINGS_KEYS && changed; i++) {
+      struct settings_value v;
+      if (!settings_get(job->data, changed, job->keys[i], &v) || !settings_is(&v, job->wanted)) changed = 0;
+    }
+    job->error = !changed ? Unknown : changed > job->most ? TooBig : 0;
+    r.finished = false;
+    if (!job->error) job->error = save(steps, &r);
+    if (!job->error) job->error = steps->save_settings(steps->context, job->data, changed);
+    if (job->error) return SETTINGS_FAILED;            // 已经写了 started 也没有关系：值还是原来的，下次接着改
+    job->on = true;
+  }
+  if (all && !first && r.finished) return SETTINGS_KEEP;
+  r.finished = true;
+  job->unfinished = save(steps, &r);
+  return all ? SETTINGS_KEEP : SETTINGS_CHANGED;
 }
 
 size_t settings_put(uint8_t *data, size_t size, size_t room, const char *key, uint8_t value) {
