@@ -396,7 +396,7 @@ void measure(const char *what, const struct codec_write *change, uint32_t count)
 // 录 10 秒，前 2 秒主麦克风的供电保持原样，然后打开：主麦克风应当从没有声音变成有声音。
 // 接着做几项不需要有人出声的检查：
 //   主麦克风仍然没有声音时，改听时钟的另一个边沿，排除左右接反；
-//   增益从 18 dB 降到 1 dB，底噪应当小到七分之一，说明数据确实来自解调器；
+//   增益从 6 dB 降到 1 dB，底噪应当小到一半左右，说明数据确实来自解调器；
 //   依次停掉两只麦克风的时钟，停掉的那一路应当几乎没有声音，另一路不变，说明声音确实来自那只麦克风
 void rehearse() {
   if (!advance(MIC_RUN)) return;
@@ -420,7 +420,7 @@ void rehearse() {
       measure("main clock edge again", &mic_codec_main_edge, 1);
     }
     measure("gain 1 dB", mic_codec_stock_gain, 2);
-    measure("gain 18 dB again", mic_codec_gain, 2);
+    measure("gain 6 dB again", mic_codec_gain, 2);
     measure("sub microphone stopped", &mic_codec_silence[1], 1);
     measure("both microphones stopped", &mic_codec_silence[0], 1);
   }
