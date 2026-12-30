@@ -40,7 +40,7 @@ void shutdown_settle_begin(struct shutdown_settle *s, uint64_t now, uint64_t com
 enum shutdown_settled shutdown_settle(struct shutdown_settle *s, uint64_t now, uint64_t commands, uint32_t waiting, bool synced, bool storage);
 
 // 这一轮没有写完，要不要再同步一次、再等一轮。已经等了 rounds 轮。闪存还在工作才有用；
-// urgent 表示电池快没电了：等下去会在写入途中断电，不如现在就收尾
+// urgent 表示电池快没电了：等下去会在写入途中断电，不如现在就收尾。它要在这一轮结束以后再看，等的时候也会变
 bool shutdown_wait_more(enum shutdown_settled result, unsigned rounds, bool urgent);
 
 // 可写的卷是否都已卸载。看不到可写的卷还不够：正在卸载的卷不会出现在遍历里，它可能正停在那里。

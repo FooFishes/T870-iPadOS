@@ -72,6 +72,7 @@ int main(void) {
   CHECK(VOLUMES(1, 0, 4, 3, 0) == SHUTDOWN_UNKNOWN);   // 数据卷正停在卸载里，遍历跳过了它
   CHECK(VOLUMES(1, 0, 3, 3, 0) == SHUTDOWN_UNKNOWN);   // 不见了，但是没有报告成功
   CHECK(VOLUMES(1, 1, 3, 1, 0) == SHUTDOWN_UNKNOWN);   // 遍历只到 devfs 就结束了
+  CHECK(VOLUMES(1, 1, 1, 2, 0) == SHUTDOWN_UNKNOWN);   // 最后一轮以后又多出来一个
   const uint64_t never = UINT64_MAX;
   CHECK(finish(LIMIT, 3000, never) == LIMIT);                    // 早就停住了，到期限收尾
   CHECK(finish(LIMIT, 44000, never) == 49000);                   // 刚刚还有进展，等它静下来

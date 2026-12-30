@@ -48,5 +48,5 @@ void shutdown_count_released(struct shutdown_count *c, uint64_t id) {
 enum shutdown_volumes shutdown_volumes(const struct shutdown_count *c) {
   if (c->writable) return SHUTDOWN_MOUNTED;
   const bool all = c->before && c->before <= SHUTDOWN_VOLUMES && c->released == (1u << c->before) - 1;
-  return all && c->listed >= 0 && c->total && c->total >= (unsigned)c->listed ? SHUTDOWN_UNMOUNTED : SHUTDOWN_UNKNOWN;
+  return all && c->listed >= 0 && c->total && c->total == (unsigned)c->listed ? SHUTDOWN_UNMOUNTED : SHUTDOWN_UNKNOWN;
 }

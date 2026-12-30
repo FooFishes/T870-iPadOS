@@ -107,6 +107,13 @@ int main(void) {
     for (uint32_t second = 0; second <= 600; second += 10) requests += battery_must_stop(&h, 0, second, false);
     CHECK(requests == 17);
   }
+  // 关机停住时电池还撑不撑得住
+  {
+    const struct battery_state low = {.percent = 2, .milliamps = -500}, held = {.percent = 1, .milliamps = 0}, full = {.percent = 3, .milliamps = -2000};
+    CHECK(battery_supply(&low, false, 0) == SUPPLY_ENDING && battery_supply(&low, false, SUPPLY_OLD) == SUPPLY_ENDING && battery_supply(&full, false, 5) == SUPPLY_FINE);
+    CHECK(battery_supply(&low, true, 5) == SUPPLY_ENDING && battery_supply(&held, true, 5) == SUPPLY_FINE && battery_supply(&held, false, 5) == SUPPLY_ENDING);
+    CHECK(battery_supply(&low, false, -1) == SUPPLY_UNKNOWN && battery_supply(&full, true, SUPPLY_OLD + 1) == SUPPLY_UNKNOWN);      // 读不到时不能用旧的数值
+  }
   // 模拟器用的放电过程：每步变 1%，中间接电三步，最后停在 0
   {
     int last = 22, lowest = 21;

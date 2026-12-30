@@ -33,7 +33,7 @@ extern "C" {
 int         sync_internal (void);                        // 不返回结果
 void        gts7l_gpu_stop (void);                       // package/Gts7lGpu
 bool        gts7l_health_stop (unsigned milliseconds);   // package/Gts7lPower
-bool        gts7l_battery_urgent (void);
+int         gts7l_battery_supply (void);                  // 0 不知道，1 够用，2 快没电了
 void        gts7l_power_off (bool halt, bool user, bool complete);
 const char  *gts7l_ufs_close (unsigned milliseconds);    // package/Gts7lUfs
 bool        gts7l_ufs_progress (uint64_t *commands, uint32_t *accepted);
@@ -184,12 +184,17 @@ void watch (void *, wait_result_t)
   const bool  restart = shutdown_restarts (stage != nullptr, rebootHowto);
   LOG ("shutdown not finished after %llu ms, stopped at: %s, last progress %llu ms ago, storage %s; will %s", milliseconds () - began,
        stage ? stage : "stopping programs", milliseconds () - timer.moved, storage ? "working" : "NOT working", restart ? "restart" : "power off");
-  bool  urgent = gts7l_battery_urgent ();
-  for (unsigned rounds = 1; shutdown_wait_more (settle (), rounds, urgent) && !__atomic_load_n (&finishing, __ATOMIC_SEQ_CST); rounds++) {
-    urgent = gts7l_battery_urgent ();
-  }
+  static const char *const  supplies[] = {"; battery unknown", "", "; battery nearly empty"};
+  int                       supply;
+  bool                      more;
+  unsigned                  rounds = 0;
+  do {
+    const enum shutdown_settled  result = settle ();
+    supply = gts7l_battery_supply ();
+    more = shutdown_wait_more (result, ++rounds, supply == 2);
+  } while (more && !__atomic_load_n (&finishing, __ATOMIC_SEQ_CST));
   snprintf (forced, sizeof (forced), "the time limit, %llu s after the shutdown began, stopped at: %s%s", (milliseconds () - began) / 1000,
-            stage ? stage : "stopping programs", urgent ? "; battery nearly empty" : "");
+            stage ? stage : "stopping programs", supplies[supply]);
   if (__atomic_load_n (&finishing, __ATOMIC_SEQ_CST)) { return; }
   gts7l_gpu_stop ();
   gts7l_finish (restart ? kPERestartCPU : kPEHaltCPU, FINISH_LIMIT);

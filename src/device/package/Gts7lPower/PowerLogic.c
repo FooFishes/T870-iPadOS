@@ -37,6 +37,12 @@ bool battery_must_stop(struct battery_guard *g, int percent, uint32_t second, bo
   return true;
 }
 
+enum battery_supply battery_supply(const struct battery_state *s, bool powered, int read) {
+  if (read < 0 || read > SUPPLY_OLD) return SUPPLY_UNKNOWN;
+  // 接着电源、电池也没有在放电，就不会突然断电
+  return s->percent > SUPPLY_LOW || (powered && s->milliamps >= 0) ? SUPPLY_FINE : SUPPLY_ENDING;
+}
+
 void battery_script(unsigned step, struct battery_state *state, bool *connected) {
   enum { START = 21, PLUG = 9, UNPLUG = 12 };     // 第 9 步接上，第 12 步拔掉
   *connected = step >= PLUG && step < UNPLUG;
