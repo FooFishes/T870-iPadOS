@@ -140,17 +140,20 @@ static enum ufs_status write_blocks(uint32_t lba, uint32_t blocks, uint8_t value
   ufs_port_end(&port);
   return status;
 }
-static enum ufs_status write_record(uint8_t value) {
+static void (*paused)(void);     // 取得 1 号槽以后、发出命令之前停在这里
+static enum ufs_status write_record_as(uint8_t value, bool last) {
   struct ufs_command c;
   struct ufs_result r = {0};
-  if (!ufs_record_begin(&port)) return UFS_HOST_ERROR;
+  if (!ufs_record_begin(&port, last)) return UFS_HOST_ERROR;
   memset(data1, value, sizeof data1);
+  if (paused) { void (*run)(void) = paused; paused = 0; run(); }
   CHECK(ufs_cmd_write(&c, RECORD_FIRST, RECORD_BLOCKS, BLOCK, DISK));
   enum ufs_status status = ufs_record_send(&port, &c, 0, TIMEOUT, &r);
   if (status == UFS_OK) { ufs_cmd_synchronize_cache(&c); status = ufs_record_send(&port, &c, 0, TIMEOUT, &r); }
   ufs_record_end(&port);
   return status;
 }
+static enum ufs_status write_record(uint8_t value) { return write_record_as(value, false); }
 
 static void test_normal(void) {
   struct ufs_command c;
@@ -249,7 +252,7 @@ static void test_record(void) {
   ufs_port_end(&port);
   // 两个槽各自的可写范围
   struct ufs_command c; struct ufs_result r;
-  CHECK(ufs_record_begin(&port) && !ufs_record_begin(&port));
+  CHECK(ufs_record_begin(&port, false) && !ufs_record_begin(&port, false));
   ufs_cmd_write(&c, 200, 1, BLOCK, DISK); CHECK(ufs_record_send(&port, &c, 0, TIMEOUT, &r) == UFS_HOST_ERROR);
   ufs_cmd_write(&c, RECORD_FIRST + 63, 2, BLOCK, DISK); CHECK(ufs_record_send(&port, &c, 0, TIMEOUT, &r) == UFS_HOST_ERROR);
   ufs_record_end(&port);
@@ -260,7 +263,24 @@ static void test_record(void) {
   CHECK(write_record(0x7b) == UFS_HOST_ERROR && data1[0] == 0x7a && !m.violations);
   // 控制器只有一个槽时不启用
   fresh(); port.record.state = UFS_PORT_OFF; m.regs[UFS_REG_CAP / 4] = 0;
-  CHECK(!ufs_record_open(&port) && !ufs_record_begin(&port));
+  CHECK(!ufs_record_open(&port) && !ufs_record_begin(&port, false));
+}
+
+// 清空旧记录的一方可能停在任何一处，这时最后的记录来了。无论怎样，留在盘上的都是最后的记录
+static void last_meanwhile(void) { inner = write_record_as(0x99, true); }
+static void test_last_record(void) {
+  fresh();                                        // 还没有取得槽：之后不能再开始
+  CHECK(write_record_as(0x99, true) == UFS_OK && write_record(0) == UFS_HOST_ERROR && disk[RECORD_FIRST][0] == 0x99);
+  CHECK(write_record_as(0x9a, true) == UFS_OK && disk[RECORD_FIRST][0] == 0x9a);
+  fresh();                                        // 取得了槽，还没有发出：最后的记录要等，但旧的也不能再发出
+  paused = last_meanwhile;
+  CHECK(write_record(0) == UFS_NOT_SENT && inner == UFS_HOST_ERROR && !m.rings[1]);
+  CHECK(write_record_as(0x99, true) == UFS_OK && disk[RECORD_FIRST][0] == 0x99 && write_record(0) == UFS_HOST_ERROR);
+  fresh();                                        // 已经发出：等它做完，最后的记录写在它后面
+  m.delay = 5000;
+  m.hook = last_meanwhile;
+  CHECK(write_record(1) == UFS_NOT_SENT && inner == UFS_HOST_ERROR && disk[RECORD_FIRST][0] == 1 && m.rings[1] == 1);
+  CHECK(write_record_as(0x99, true) == UFS_OK && disk[RECORD_FIRST][0] == 0x99 && !m.violations);
 }
 
 static void test_closing(void) {
@@ -385,7 +405,7 @@ static void test_gpt_exclusive(void) {
 }
 
 int main(void) {
-  test_normal(); test_timeout_keeps_memory(); test_no_result(); test_answers(); test_record(); test_closing(); test_gpt_exclusive(); test_threads();
+  test_normal(); test_timeout_keeps_memory(); test_no_result(); test_answers(); test_record(); test_last_record(); test_closing(); test_gpt_exclusive(); test_threads();
   printf("%s：%d 项检查，%d 项失败\n", failures ? "FAIL" : "PASS", checks, failures);
   return failures != 0;
 }

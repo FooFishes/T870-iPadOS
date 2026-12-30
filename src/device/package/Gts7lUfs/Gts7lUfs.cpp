@@ -146,7 +146,7 @@ public:
   // 重启记录。read 和 write 都是整个区域。write 在 panic 时也能用：不睡眠、不加锁、不分配内存，取不到就放弃
   size_t recordSize() const { return port.record.state == UFS_PORT_OFF ? 0 : recordBlocks * dataCapacity.block_size; }
   bool readRecord(void *bytes);
-  bool writeRecord(void (*fill)(uint8_t *bytes, size_t length), bool panicked);
+  bool writeRecord(void (*fill)(uint8_t *bytes, size_t length), bool last, bool panicked);
   bool isOnline() const { return ufs_port_usable(&port); }
   void progress(uint64_t *commands, uint32_t *accepted) const { *commands = port.count.commands; *accepted = port.accepted; }
   // 第 partition 个分区受校验时返回对应的记录
@@ -587,8 +587,8 @@ bool Gts7lUfsController::readRecord(void *bytes) {
   return done;
 }
 
-bool Gts7lUfsController::writeRecord(void (*fill)(uint8_t *bytes, size_t length), bool panicked) {
-  if (!recordSize() || !ufs_record_begin(&port)) return false;
+bool Gts7lUfsController::writeRecord(void (*fill)(uint8_t *bytes, size_t length), bool last, bool panicked) {
+  if (!recordSize() || !ufs_record_begin(&port, last)) return false;
   spinning = panicked;
   struct ufs_command c;
   struct ufs_result r = {};
@@ -860,7 +860,7 @@ void Gts7lUfsController::free() {
 // 给 Gts7lPlatform 的 LastLog.cpp 和 Shutdown.cpp 使用
 extern "C" size_t gts7l_ufs_record_size(void) { return storage ? storage->recordSize() : 0; }
 extern "C" bool gts7l_ufs_record_read(void *bytes) { return storage && storage->readRecord(bytes); }
-extern "C" bool gts7l_ufs_record_write(void (*fill)(uint8_t *bytes, size_t length), bool panicked) { return storage && storage->writeRecord(fill, panicked); }
+extern "C" bool gts7l_ufs_record_write(void (*fill)(uint8_t *bytes, size_t length), bool last, bool panicked) { return storage && storage->writeRecord(fill, last, panicked); }
 extern "C" const char *gts7l_ufs_close(unsigned milliseconds) { return storage ? storage->close(milliseconds) : nullptr; }
 extern "C" bool gts7l_ufs_progress(uint64_t *commands, uint32_t *accepted) {
   *commands = 0; *accepted = 0;

@@ -44,6 +44,8 @@ struct ufs_port {
   struct ufs_slot normal, record;
   uint32_t accepted;         // 已经接受、还没有完成的请求
   uint32_t closing;          // 不再接受新的请求
+  uint32_t sealed;           // 1 号槽只留给最后的记录，之前得到的许可作废
+  bool     last;             // 1 号槽现在的持有者写的是不是最后的记录
   uint64_t deadline;         // 收尾时，正在等待的请求最迟等到这一刻（至少 1 秒），之后也不再发出新的命令。0 表示没有
   // 请求没有等到结果时，停下队列之前的寄存器
   struct { uint32_t doorbell, interrupts, status, errors[5]; } fault;
@@ -75,9 +77,11 @@ bool ufs_port_closing(const struct ufs_port *p);
 bool ufs_port_drained(const struct ufs_port *p);
 void ufs_port_close(struct ufs_port *p);
 
-// 1 号槽。open 在 record 的地址填好之后调用。begin 不等待：取不到就放弃，宁可没有记录
+// 1 号槽。open 在 record 的地址填好之后调用。begin 不等待，取不到时返回 false。
+// last 表示要写最后的记录：从这时起别的写入不能再开始，begin 和每次发出命令之前都会检查。已经发出的那一条要等它结束，
+// 这段时间 begin 一直返回 false，请调用者稍后再来。这样旧的写入不会落在最后的记录后面
 bool ufs_record_open(struct ufs_port *p);
-bool ufs_record_begin(struct ufs_port *p);
+bool ufs_record_begin(struct ufs_port *p, bool last);
 void ufs_record_end(struct ufs_port *p);
 enum ufs_status ufs_record_send(struct ufs_port *p, const struct ufs_command *c, uint64_t offset, uint32_t timeout_us, struct ufs_result *r);
 

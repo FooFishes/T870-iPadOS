@@ -152,13 +152,17 @@ bool ufs_record_open(struct ufs_port *p) {
   p->record.index = 1;
   return change(&p->record.state, UFS_PORT_OFF, UFS_PORT_IDLE);
 }
-bool ufs_record_begin(struct ufs_port *p) {
+bool ufs_record_begin(struct ufs_port *p, bool last) {
+  // 先封住再取槽，另一方先取槽再看有没有封住：总有一边看得到对方
+  if (last) set(&p->sealed, 1);
   if (ufs_port_lost(p) || !change(&p->record.state, UFS_PORT_IDLE, UFS_PORT_HELD)) return false;
-  if ((reg(p, UFS_REG_UTRLRSR) & 1) && !(reg(p, UFS_REG_UTRLDBR) & 1u << p->record.index)) return true;
+  p->last = last;
+  if ((last || !get(&p->sealed)) && (reg(p, UFS_REG_UTRLRSR) & 1) && !(reg(p, UFS_REG_UTRLDBR) & 1u << p->record.index)) return true;
   ufs_record_end(p);
   return false;
 }
 void ufs_record_end(struct ufs_port *p) { change(&p->record.state, UFS_PORT_HELD, UFS_PORT_IDLE); }
 enum ufs_status ufs_record_send(struct ufs_port *p, const struct ufs_command *c, uint64_t offset, uint32_t timeout_us, struct ufs_result *r) {
+  if (!p->last && get(&p->sealed)) return UFS_NOT_SENT; // 取得槽以后停了很久，最后的记录已经在等
   return send(p, &p->record, c, p->record.window.lun, p->record.data_pa + offset, timeout_us, r);
 }

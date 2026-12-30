@@ -23,7 +23,7 @@ vm_offset_t ml_io_map_wcomb (vm_offset_t physical, vm_size_t size);
 extern char  *debug_buf_base, *debug_buf_ptr;  // osfmk/kern/debug.h，panic 信息
 size_t gts7l_ufs_record_size (void);
 bool   gts7l_ufs_record_read (void *bytes);
-bool   gts7l_ufs_record_write (void (*fill)(uint8_t *bytes, size_t length), bool panicked);
+bool   gts7l_ufs_record_write (void (*fill)(uint8_t *bytes, size_t length), bool last, bool panicked);
 }
 
 #define LOG(format, ...) IOLog ("Gts7lPlatform: " format "\n", ##__VA_ARGS__)
@@ -72,7 +72,7 @@ bool save (const uint8_t *bytes, size_t length)
 
 const uint8_t  *source;
 void copySource (uint8_t *bytes, size_t length) { memcpy (bytes, source, length); }
-bool put (const uint8_t *bytes) { source = bytes; return gts7l_ufs_record_write (copySource, false); }
+bool put (const uint8_t *bytes) { source = bytes; return gts7l_ufs_record_write (copySource, false, false); }
 
 void prepare (void *mode, wait_result_t)
 {
@@ -109,12 +109,13 @@ void prepare (void *mode, wait_result_t)
 // 前一半若还有上一次的记录，原样留着：这块内存只有这里和 copySource 会改
 void fill (uint8_t *bytes, size_t length)
 {
-  if (unsaved) { bytes += length / 2; length /= 2; }
+  const bool  later = unsaved;                // 只读一次：清空的一方这时可能刚好做完
+  if (later) { bytes += length / 2; length /= 2; }
   char    *text = reinterpret_cast<char *> (bytes);
   char    name[33] = {};
   size_t  used = 0;
   proc_selfname (name, sizeof (name));
-  used += scnprintf (text, length, "%s%u after %u s, process %s, called from", unsaved ? LAST_LATER : LAST_FIRST, restartType, seconds (), name);
+  used += scnprintf (text, length, "%s%u after %u s, process %s, called from", later ? LAST_LATER : LAST_FIRST, restartType, seconds (), name);
   for (uintptr_t caller : callers) { used += scnprintf (text + used, length - used, " %lx", caller); }
   used += scnprintf (text + used, length - used, "\nstorage: %s\nvolumes: %s\n---- panic\n", storageProblem ? storageProblem : "everything written", volumeState);
 
@@ -153,8 +154,10 @@ extern "C" void gts7l_last_write (unsigned type, const char *problem, const char
     if (next <= frame) { break; }
     frame = next;
   }
-  // 刚开机时 prepare 可能正在用这条路，稍等再试
-  for (int attempt = 0; !gts7l_ufs_record_write (fill, panicked) && !panicked && attempt < 5; attempt++) { IOSleep (20); }
+  // 第一次调用就作废了 prepare 和清空的写入许可。它们已经发出的那一条要等做完，几毫秒的事；等不到就没有这条记录
+  for (int attempt = 0; !gts7l_ufs_record_write (fill, true, panicked) && attempt < 200; attempt++) {
+    if (panicked) { IODelay (1000); } else { IOSleep (5); }
+  }
 }
 
 extern "C" void gts7l_last_start (void)
