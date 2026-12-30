@@ -15,6 +15,7 @@ static char password[65]; static size_t password_length;
 static struct { uint32_t code; uint8_t data[64]; size_t length; } events[16];
 static int event_count;
 static int held, unlocked;                                           // 正拿着锁、没有拿锁就改变状态的次数
+static void reported(void);
 
 int nw_wifi_scan(const uint8_t *ssid, size_t length) { scans++; scan_length = length; if (length) memcpy(scan_name, ssid, length); return refuse; }
 int nw_wifi_bss_get(int index, struct nw_bss_info *out) { if (index < 0 || index >= found) return -2; *out = air[index]; return 0; }
@@ -44,6 +45,7 @@ void wifi_system_event(uint32_t code, const void *data, size_t length) {
   events[event_count].code = code; events[event_count].length = length;
   if (length) memcpy(events[event_count].data, data, length);
   event_count++;
+  if (code == 9) reported();
 }
 
 // 缓冲区按请求的长度分配，越界由检查工具发现
@@ -212,9 +214,28 @@ static void order(void) {
   // 密码错误时先报告被断开，再报告确切的原因
   begin();
   wifi_system_joined(NW_RES_REJECTED);
-  CHECK(event_count == 1 && events[0].code == 9 && result_now() == 5);
+  CHECK(event_count == 0);
   wifi_system_joined(NW_RES_BAD_KEY);
-  CHECK(event_count == 2 && events[1].code == 9 && result_now() == 21);
+  CHECK(event_count == 1 && events[0].code == 9 && result_now() == 21);
+  // 每个请求只有一个结果，之后的都不算
+  wifi_system_check(); wifi_system_joined(NW_RES_REJECTED); wifi_system_check();
+  status.state = NW_STA_UP; wifi_system_joined(NW_RES_OK); status.state = NW_STA_IDLE;
+  CHECK(event_count == 1 && !link_up && result_now() == 21);
+  // 没有更确切的原因，处理完以后照样报告
+  CHECK(ask(1, 20, join, 856) == 0);
+  begin(); event_count = 0;
+  wifi_system_joined(NW_RES_REJECTED);
+  CHECK(event_count == 0 && !wifi_system_check() && event_count == 1 && events[0].code == 9 && result_now() == 5);
+  // 还没有报告，系统就换了网络、取消或者关闭：不必再说
+  for (int i = 0; i < 3; i++) {
+    CHECK(ask(1, 20, join, 856) == 0);
+    begin();
+    wifi_system_joined(NW_RES_REJECTED);
+    CHECK(i == 0 ? !ask(1, 20, join, 856) : i == 1 ? !ask(1, 22, NULL, 0) : !ask(1, 19, off, 24) && !ask(1, 19, on, 24));
+    status.state = NW_STA_IDLE; event_count = 0;
+    wifi_system_check(); wifi_system_joined(NW_RES_BAD_KEY);
+    CHECK(event_count == 0);
+  }
   // 之后仍能加入
   CHECK(ask(1, 20, join, 856) == 0);
   begin();
@@ -232,12 +253,27 @@ static void order(void) {
   wifi_system_lost(3); wifi_system_joined(NW_RES_FAILED);
   CHECK(event_count == 3);
 
-  // 一直没有开始处理，组件自己的期限到了：要告诉系统，否则它会一直等
+  // 一直没有开始处理，组件自己的期限到了：要告诉系统，否则它会一直等。只报告一次，之后的成功不算
   CHECK(ask(1, 20, join, 856) == 0);
   status.state = NW_STA_IDLE; event_count = 0;
-  wifi_system_joined(NW_RES_TIMEOUT);
+  wifi_system_timing(1); wifi_system_joined(NW_RES_TIMEOUT); wifi_system_timing(0);
   CHECK(!link_up && event_count == 1 && events[0].code == 9 && result_now() == 9);
   begin();
+  status.state = NW_STA_UP; wifi_system_joined(NW_RES_OK); status.state = NW_STA_IDLE;
+  CHECK(!link_up && event_count == 1);
+  // 组件认为前一次超时了，消息送到之前，系统又要求加入同一个网络，还没有开始处理：超时说的是前一次，新的还会成功
+  CHECK(ask(1, 20, join, 856) == 0);
+  begin(); event_count = 0;
+  wifi_system_timing(1);
+  CHECK(ask(1, 20, join, 856) == 0);
+  wifi_system_joined(NW_RES_TIMEOUT); wifi_system_timing(0);
+  wifi_system_joined(NW_RES_TIMEOUT);                                  // 连接过程自己的超时，说的也是前一次
+  CHECK(event_count == 0);
+  begin();
+  status.state = NW_STA_UP; wifi_system_joined(NW_RES_OK);
+  CHECK(link_up && event_count == 4 && result_now() == 1);
+  status.state = NW_STA_IDLE; wifi_system_lost(3);
+  CHECK(!link_up);
 
   // 关闭以后才送到的成功和失败，不管组件的状态有没有来得及改变
   for (int late = 0; late < 2; late++) {
@@ -284,6 +320,86 @@ static void order(void) {
   event_count = 0;
 }
 
+// 连续加入同名的网络。组件按 nw_mainline.c 的次序模仿：接受请求时开始计时，工作线程稍后取走，再由连接过程处理；
+// 每次决定和送出消息之间，系统都可能提出新的请求。每个没有被取代的请求正好得到一个结果，而且是它自己的
+enum { NOTHING, JOIN, LEAVE };
+static struct {
+  int queued, sent, busy, waiting, precise;                            // 等待取走的请求；已经取走、连接过程还没有收到；正在处理；在计时；下一步有更确切的原因
+  int honest;                                                          // 组件接受请求时就改变状态。为 0 时一直显示空闲，只能靠编号
+  unsigned clock, limit, latest, about, expected, same;                // latest 是系统最近的请求，0 表示没有；about 是组件正在说的
+  unsigned results;                                                    // latest 得到了几个结果
+} model;
+static void reported(void) { if (model.latest) { CHECK(model.about == model.latest); model.results++; } }
+static void system_acts(unsigned odds) {
+  static unsigned requests;
+  static uint32_t off[6] = {1, 1, 0}, on[6] = {1, 1, 1};
+  uint8_t wanted[856] = {0};
+  if ((unsigned)rand() % odds) return;
+  event_count = 0;
+  const int kind = rand() % 8;
+  model.waiting = 0; model.results = 0; model.latest = 0;
+  if (kind == 0) { CHECK(!ask(1, 22, NULL, 0)); model.queued = LEAVE; return; }
+  if (kind == 1) { CHECK(!ask(1, 19, off, 24) && !ask(1, 19, on, 24)); model.queued = NOTHING; model.busy = model.sent = 0; status.state = NW_STA_IDLE; return; }
+  wanted[6] = 1; wanted[0xc] = 4; memcpy(wanted + 0x10, "Home", 4);
+  CHECK(!ask(1, 20, wanted, 856));
+  // 内容相同的请求，组件分不出是不是正在取走的那个，会当成同一个
+  model.same = rand() & 1;
+  model.queued = JOIN; model.waiting = 1; model.limit = model.clock + 30; model.latest = ++requests;
+  status.state = model.honest ? NW_STA_AUTH : NW_STA_IDLE;
+}
+static void component_says(int result, unsigned state) {
+  static const uint8_t meanings[] = {[NW_RES_OK] = 1, [NW_RES_NOT_FOUND] = 2, [NW_RES_TIMEOUT] = 9, [NW_RES_REJECTED] = 5, [NW_RES_BAD_KEY] = 21};
+  if (model.queued) return;                                            // 有新的请求在排队，以前的消息都不送
+  status.state = state; model.waiting = 0; model.about = model.latest; model.expected = meanings[result];
+  system_acts(6);
+  wifi_system_joined(result);
+}
+static void component_step(unsigned odds) {
+  model.clock += (unsigned)rand() % 8;
+  if (model.sent) { model.sent = 0; model.busy = 1; wifi_system_began(); }
+  system_acts(odds);
+  if (model.busy && model.precise) { model.precise = 0; model.busy = 0; component_says(NW_RES_BAD_KEY, NW_STA_IDLE); }
+  else if (model.busy && rand() % 4 == 0) {
+    static const int failures[] = {NW_RES_NOT_FOUND, NW_RES_TIMEOUT, NW_RES_REJECTED, NW_RES_REJECTED};
+    const int way = rand() % 6;
+    model.precise = way == 3; model.busy = model.precise;
+    if (way < 4) component_says(failures[way], NW_STA_IDLE); else component_says(NW_RES_OK, NW_STA_UP);
+  }
+  system_acts(odds);
+  wifi_system_timing(1);
+  system_acts(odds);
+  if (model.waiting && model.clock >= model.limit) {
+    const unsigned about = model.latest;
+    model.waiting = model.busy = 0; model.queued = LEAVE; status.state = NW_STA_IDLE;
+    model.about = about; model.expected = 9;
+    system_acts(2);
+    wifi_system_joined(NW_RES_TIMEOUT);
+  }
+  if (model.queued && rand() % 3) {
+    const int taken = model.queued;
+    const unsigned before = model.latest;
+    system_acts(odds);
+    model.sent = taken == JOIN; model.busy = model.precise = 0;
+    if (model.queued == taken && (model.latest == before || model.same)) { model.queued = NOTHING; if (taken == JOIN) status.state = NW_STA_AUTH; }
+  }
+  wifi_system_timing(0);
+  if (!model.queued && !model.sent && !model.precise) wifi_system_check();
+  event_count = 0;
+}
+static void switching(void) {
+  for (int run = 0; run < 20000 && failures < 20; run++) {
+    memset(&model, 0, sizeof(model)); model.honest = run & 1; status.state = NW_STA_IDLE;
+    system_acts(1);
+    for (int i = 0; i < 40; i++) component_step(12);
+    for (int i = 0; i < 40; i++) component_step(1000000000);
+    CHECK(model.results == (model.latest != 0));
+    if (model.latest) CHECK(result_now() == model.expected);
+    CHECK(ask(1, 22, NULL, 0) == 0);
+    event_count = 0;
+  }
+  memset(&model, 0, sizeof(model)); status.state = NW_STA_IDLE;
+}
+
 static void one_network(void) {
   uint8_t join[856] = {0};
   const int before = joins;
@@ -326,7 +442,7 @@ static void other(void) {
 }
 
 int main(void) {
-  networks(); scanning(); joining(); order(); one_network(); other(); channel_table();
+  networks(); scanning(); joining(); order(); switching(); one_network(); other(); channel_table();
   free(box);
   printf("wifi_system_test：%d 项检查，%d 项失败\n", checks, failures);
   return failures != 0;

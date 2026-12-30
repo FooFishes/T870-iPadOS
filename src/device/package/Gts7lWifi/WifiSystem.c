@@ -78,11 +78,13 @@ static uint32_t join_result = 1;                                          // 动
 // 以下几项一起改变，改变和报告都要拿着锁（wifi_system_lock）。
 // 网卡的消息来自另一个线程，发出以后、送到之前，系统可能已经换了网络或关了 Wi-Fi。没有锁，迟到的“连接成功”会在关闭之后才报告，系统以为还连着
 static int powered = 1;                                               // 系统要求的
-static enum { JOIN_NONE, JOIN_WAITING, JOIN_DONE } attempt;           // 系统最近一次要求加入网络，进行到哪里。失败以后仍是 WAITING：组件会先报告被断开，再报告确切的原因
+static enum { JOIN_NONE, JOIN_WAITING, JOIN_DONE } attempt;           // 系统最近一次要求加入网络，进行到哪里。报告失败以后是 NONE：每次只报告一个结果
 static int linked;                                                    // 已经告诉系统的
 // 连接的序号。系统每次要求加入、离开或开关 Wi-Fi，wanted 加一；网卡开始处理加入请求时把它记在 serving 里。
-// 两者不同，说明网卡的消息说的是以前的连接，系统已经不关心了。同一次加入的几个消息序号相同，所以后到的、更确切的原因照样报告
-static uint32_t wanted_connection, serving_connection;
+// 两者不同，说明网卡的消息说的是以前的连接，系统已经不关心了。同一次加入的几个消息序号相同，所以后到的、更确切的原因也认得出。
+// timed 是组件检查期限之前的 wanted：期限从系统提出请求时算起，超时的那一次可能还没有开始处理，这时 serving 还是更早的。0 表示没有在检查
+static uint32_t wanted_connection, serving_connection, timed_connection;
+static int refused;                                                   // 这一次加入已经失败，在等更确切的原因，见 joined
 static int off_reported;                                              // 这一次打开失败已经告诉系统
 static unsigned off_count;                                            // 连续几次打开失败
 static struct { int own; uint8_t bytes[6]; } address = {.own = 1};    // 现在使用的网卡地址，own 表示网卡原来的
@@ -269,6 +271,9 @@ static void lose(int reason) {
   wifi_system_event(WIFI_EVENT_LINK, &link, sizeof(link));
 }
 
+// 系统有了新的要求，以前的加入请求不再需要结果
+static void replace(int joining) { attempt = joining ? JOIN_WAITING : JOIN_NONE; wanted_connection++; refused = 0; }
+
 static int join(const struct join *wanted) {
   if (!wanted->ssid_length || wanted->ssid_length > 32 || !allowed(wanted->ssid, wanted->ssid_length)) return E_INVALID;
   if (!powered) return E_DOWN;
@@ -298,7 +303,7 @@ static int join(const struct join *wanted) {
   address.own = !private;
   if (private) memcpy(address.bytes, private, sizeof(address.bytes));
   wifi_system_address_changed(private);
-  attempt = JOIN_WAITING; wanted_connection++;
+  replace(1);
   return 0;
 }
 
@@ -318,7 +323,8 @@ static int set(struct wifi_request *request) {
     const int on = power[2] != 0;
     nw_wifi_status_get(&status);
     if (on == powered && on == radio_on(&status)) return 0;           // 上次没有打开成功时，再要求一次就再试一次
-    powered = on; next_network = 0; attempt = JOIN_NONE; wanted_connection++; off_reported = 0;
+    powered = on; next_network = 0; off_reported = 0;
+    replace(0);
     nw_wifi_power(on);
     lose(0);
     wifi_system_event(WIFI_EVENT_POWER, NULL, 0);
@@ -336,7 +342,7 @@ static int set(struct wifi_request *request) {
     return nw_wifi_scan(ssid, length) ? E_BUSY : 0;
   }
   case ASSOCIATE: return request->data && request->length >= sizeof(struct join) ? join((const struct join *)request->data) : E_INVALID;
-  case DISASSOCIATE: attempt = JOIN_NONE; wanted_connection++; nw_wifi_disconnect(); lose(0); return 0;
+  case DISASSOCIATE: replace(0); nw_wifi_disconnect(); lose(0); return 0;
   case ABORT_SCAN: case SCANCACHE_CLEAR: return 0;                    // 扫描很快会自己结束，结果每次都是新的
   }
   return E_UNSUPPORTED;
@@ -356,29 +362,34 @@ void wifi_system_scanned(void) {
   wifi_system_event(WIFI_EVENT_SCANNED, &status, sizeof(status));
 }
 
-// 组件报告加入网络的结果。它发出消息以后，系统可能已经提出了别的请求，用序号和组件的状态认出过期的消息
-static void joined(int result) {
+// 告诉系统加入网络的结果，每次请求只有一个
+static void finish(int result, const struct nw_wifi_status *status) {
   static const uint8_t meanings[] = {
     [NW_RES_OK] = 1, [NW_RES_NOT_FOUND] = 2, [NW_RES_TIMEOUT] = 9, [NW_RES_REJECTED] = 5, [NW_RES_BAD_KEY] = 21, [NW_RES_UNSUPPORTED] = 3, [NW_RES_FAILED] = 2,
   };
-  struct nw_wifi_status status;
-  const int up = connected(&status), trying = status.state == NW_STA_AUTH || status.state == NW_STA_ASSOC || status.state == NW_STA_KEYS;
-  if (result == NW_RES_OK ? !up : up || trying) return;
-  // 组件自己从系统提出请求时开始计时，超时的那一次可能还没有开始处理
-  if (serving_connection != wanted_connection && result != NW_RES_TIMEOUT) return;
-  // 连接以后更换密钥失败时，组件不报告断开，只报告一次失败
-  if (attempt == JOIN_DONE && result != NW_RES_OK) return lose(1);
-  if (attempt != JOIN_WAITING) return;
+  refused = 0;
   join_result = result >= 0 && result <= NW_RES_FAILED ? meanings[result] : 2;
   if (result == NW_RES_OK) {
-    const struct link link = {.rssi = status.signal_dbm};
+    const struct link link = {.rssi = status->signal_dbm};
     attempt = JOIN_DONE; linked = 1;
     wifi_system_link(1);
     wifi_system_event(WIFI_EVENT_SSID, NULL, 0);
     wifi_system_event(WIFI_EVENT_BSSID, NULL, 0);
     wifi_system_event(WIFI_EVENT_JOINED, NULL, 0);                   // 不带数据，动态库会来读 ASSOCIATE_RESULT
     wifi_system_event(WIFI_EVENT_LINK, &link, sizeof(link));
-  } else wifi_system_event(WIFI_EVENT_JOINED, NULL, 0);
+  } else { attempt = JOIN_NONE; wifi_system_event(WIFI_EVENT_JOINED, NULL, 0); }
+}
+// 组件报告加入网络的结果。它发出消息以后，系统可能已经提出了别的请求，用序号和组件的状态认出过期的消息
+static void joined(int result) {
+  struct nw_wifi_status status;
+  const int up = connected(&status), trying = status.state == NW_STA_AUTH || status.state == NW_STA_ASSOC || status.state == NW_STA_KEYS;
+  if (result == NW_RES_OK ? !up : up || trying) return;
+  if ((result == NW_RES_TIMEOUT && timed_connection ? timed_connection : serving_connection) != wanted_connection) return;
+  // 连接以后更换密钥失败时，组件不报告断开，只报告一次失败
+  if (attempt == JOIN_DONE && result != NW_RES_OK) return lose(1);
+  if (attempt != JOIN_WAITING) return;
+  // 被断开时，组件马上报告失败，连接过程随后才说出原因，例如密码不对。先记下，消息都处理完以后还没有别的原因，再由 wifi_system_check 报告
+  if (result == NW_RES_REJECTED) refused = 1; else finish(result, &status);
 }
 // 组件先改变状态再报告断开。状态仍是连着的，说明断开的是以前的连接，现在的这个是后来建立的
 static void lost(int reason) {
@@ -392,6 +403,7 @@ int wifi_system_check(void) {
   struct nw_wifi_status status;
   wifi_system_lock();
   nw_wifi_status_get(&status);
+  if (refused) finish(NW_RES_REJECTED, &status);
   const int failed = powered && status.state == NW_STA_OFF && !off_reported;
   if (status.state == NW_STA_SCANNING || status.state == NW_STA_UP) off_count = 0;
   if (failed) {
@@ -403,5 +415,6 @@ int wifi_system_check(void) {
   return failed;
 }
 void wifi_system_began(void) { wifi_system_lock(); serving_connection = wanted_connection; wifi_system_unlock(); }
+void wifi_system_timing(int on) { wifi_system_lock(); timed_connection = on ? wanted_connection : 0; wifi_system_unlock(); }
 void wifi_system_joined(int result) { wifi_system_lock(); joined(result); wifi_system_unlock(); }
 void wifi_system_lost(int reason) { wifi_system_lock(); lost(reason); wifi_system_unlock(); }

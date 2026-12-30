@@ -203,7 +203,9 @@ void nw_wifi_stop(void) {
 // 返回非零表示还有事情在进行，应当马上再调用
 int nw_wifi_step(void) {
   static unsigned seen;
-  nw_wifi_control_poll(); lx_pump(); nw_mainline_run(); crash_report();
+  nw_wifi_control_poll(); lx_pump();
+  wifi_system_timing(1); nw_mainline_run(); wifi_system_timing(0);     // 加入请求的期限在 nw_mainline_run 里检查
+  crash_report();
   const unsigned frames = nw_wifi_stats.frames;
   const int moved = frames != seen;
   seen = frames;
