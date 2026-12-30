@@ -85,6 +85,26 @@ static void test_missing_samples(uint32_t start) {
   menu_start(&m, 3, 1, now, 5000);
   for (int i = 0; i < 249; i++) CHECK(FEED(N) == MENU_WAIT);
   CHECK(FEED(N, N) == MENU_TIMEOUT && m.selected == 1);
+  // 两次都读到按下，但隔了很久：可能是两次抖动，不能合成一次按键。紧接着再读到一次才算
+  static const uint8_t key[] = {P, D};
+  for (unsigned i = 0; i < 2; i++) {
+    menu_start(&m, 3, 1, now, 5000);
+    CHECK(FEED(0, 0, 0) == MENU_WAIT);
+    CHECK(menu_step(&m, key[i], now) == MENU_WAIT);
+    CHECK(menu_step(&m, key[i], now += MENU_GAP_MS + 1) == MENU_WAIT && m.selected == 1 && !m.touched);
+    CHECK(menu_step(&m, key[i], now += MENU_GAP_MS) == (key[i] == P ? MENU_CONFIRMED : MENU_WAIT) && m.selected == (key[i] == P ? 1 : 2));
+    now += 20;
+  }
+  // 中间一直读不到也一样
+  menu_start(&m, 3, 1, now, 5000);
+  CHECK(FEED(0, 0, P, N, N, N, N, N, N, P) == MENU_WAIT);
+  CHECK(FEED(P) == MENU_CONFIRMED);
+  // 松开也要两次相近的读数：很久以后偶然读到一次松开，按着的电源键不会因此变成“又按了一次”
+  menu_start(&m, 3, 1, now, 5000);
+  CHECK(FEED(P, P, P, 0, N, N, N, N, N, N, 0, P, P, P) == MENU_WAIT);
+  // 开机后的第一次读数前面没有别的可以比，单独一次不能当成“松开着”
+  menu_start(&m, 3, 1, now, 5000);
+  CHECK(FEED(0, P, P, P) == MENU_WAIT);
 #undef FEED
 }
 

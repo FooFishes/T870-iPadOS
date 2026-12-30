@@ -7,11 +7,15 @@
 enum { BUTTON_UP = 1, BUTTON_DOWN = 2, BUTTON_POWER = 4 };
 // 有人动过按键以后不再短时间倒计时；但也不能永远停着，屏幕会一直亮
 #define MENU_IDLE_MS 60000u
+// 去抖用的两次读数最多相隔这么久，平时每 20 毫秒读一次。相隔更久时中间发生了什么不知道，不能合成一次按键
+#define MENU_GAP_MS 100u
 
 struct menu {
   uint8_t count, standard;  // 项数；默认项，倒计时结束时启动它
   uint8_t selected;         // 当前高亮
   uint8_t sample, stable;   // 去抖：连续两次相同才算数
+  bool sampled;             // sample 有内容
+  uint32_t when;            // 读到 sample 的时刻
   bool primed;              // 已经取得第一次读数
   bool touched;             // 有人按过键
   uint32_t deadline;        // 倒计时结束的时刻
