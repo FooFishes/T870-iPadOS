@@ -171,7 +171,15 @@ void cpufreqRequest (unsigned domain, unsigned row)
 
 unsigned cpufreqRunning (unsigned domain)
 {
-  return cpufreqSimulated () ? mTables[domain].Table[mSimulated[domain]] : (mRegisters[domain].read (State) & 0xff) * 192 / 10;
+  if (cpufreqSimulated ()) { return mTables[domain].Table[mSimulated[domain]]; }
+  return Adopt (domain) ? (mRegisters[domain].read (State) & 0xff) * 192 / 10 : 0;
+}
+
+// 先读大块，跟随负载时频率在这期间升上去
+void cpufreqMemorySpeed (uint64_t *cache, uint64_t *memory)
+{
+  *memory = Latency (32 << 20);
+  *cache  = Latency (1 << 20);
 }
 
 extern "C" void gts7l_cpufreq_log (void);

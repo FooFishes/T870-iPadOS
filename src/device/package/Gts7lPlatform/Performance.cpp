@@ -4,6 +4,7 @@
 //
 // 启动参数
 //   gts7l-cpufreq=4 到 6（模拟 14 到 16）  频率跟随负载，见 CpuFrequency.cpp；决策在 CpuGovernor.c
+//   gts7l-cpufreq-climb=N  从 4 或 5 开始，每 N 秒升一级，直到 6。一次启动就能试完三级
 //   gts7l-placement=N  每 N 秒记录各类线程在大小核上占用的时间、等待的时间，以及频率
 //   gts7l-sched=1      小核都忙时，后台线程可以用空闲的大核。小核空出来后内核自己把它们移回去
 //   gts7l-sched-test=N 两种设置交替各测 N 次，每次约 7 秒，见 SchedulerTest.cpp
@@ -87,7 +88,7 @@ void memoryDue(timer_call_param_t, timer_call_param_t) { if (wantsMemory() != me
 
 // 域的档位变了以后，缓存取三个域里最高的需要，内存看大核。需要变快时立刻申请，变慢时等 200 毫秒
 void follow(unsigned index, unsigned mhz, uint64_t now) {
-  if (cacheRows) {
+  if (__atomic_load_n(&cacheRows, __ATOMIC_ACQUIRE)) {
     const IOInterruptState state = IOSimpleLockLockDisableInterrupt(cacheLock);
     // 停在最低档的域没有什么负载，不替它要缓存
     cacheWanted[index] = mhz == governed[index].state.mhz[0] ? 0 : governor_cache_mhz(index != 0, mhz);
@@ -95,7 +96,7 @@ void follow(unsigned index, unsigned mhz, uint64_t now) {
     if (row != cacheRow) { cacheRow = row; cacheChanges++; cpufreqRequest(cacheDomain, row); }
     IOSimpleLockUnlockEnableInterrupt(cacheLock, state);
   }
-  if (memoryFollows && index != 0 && governor_wants_memory(mhz) != memoryWanted[index]) {
+  if (__atomic_load_n(&memoryFollows, __ATOMIC_ACQUIRE) && index != 0 && governor_wants_memory(mhz) != memoryWanted[index]) {
     __atomic_store_n(&memoryWanted[index], !memoryWanted[index], __ATOMIC_SEQ_CST);
     const bool fast = wantsMemory();
     timer_call_enter(&memoryTimer, now + (fast ? 0 : 200 * millisecond), fast ? TIMER_CALL_SYS_CRITICAL : TIMER_CALL_SYS_BACKGROUND);
@@ -129,6 +130,23 @@ void due(timer_call_param_t parameter, timer_call_param_t) {
   update(index, now, [&](struct governor_domain &state) { governed[index].armed = 0; return governor_check(&state, now); });
 }
 
+// 三级缓存从第 5 级、内存从第 6 级开始跟随。在这之前它们一直是最高，所以运行中也能打开。只在启动线程里调用
+void enableLevel(unsigned level) {
+  if (level >= 5 && !cacheRows && cacheLock) {
+    const unsigned rows = cpufreqTable(cacheDomain, cacheTable);
+    cacheRow = rows ? rows - 1 : 0;
+    if (rows) cpufreqRequest(cacheDomain, cacheRow);
+    __atomic_store_n(&cacheRows, rows, __ATOMIC_RELEASE);
+  }
+  if (level >= 6 && !memoryFollows && memoryCall) __atomic_store_n(&memoryFollows, cpufreqSimulated() || gts7l_memory_vote(true), __ATOMIC_RELEASE);
+  for (unsigned d = 0; d < domains; d++) {
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(governed[d].lock);
+    follow(d, governed[d].state.mhz[governed[d].state.row], mach_absolute_time());
+    IOSimpleLockUnlockEnableInterrupt(governed[d].lock, state);
+  }
+  LOG("level %u: cores follow the load%s, cache %s, memory %s", level, cpufreqSimulated() ? " (simulated)" : "", cacheRows ? "follows" : "fixed", memoryFollows ? "follows" : "fixed");
+}
+
 bool startGovernor() {
   if (cpufreqMode() < 4) return false;
   cpufreqExamine();
@@ -146,13 +164,28 @@ bool startGovernor() {
     cpufreqRequest(d, rows - 1);
   }
   cacheLock = IOSimpleLockAlloc();
-  if (cpufreqMode() >= 5 && cacheLock) { cacheRows = cpufreqTable(cacheDomain, cacheTable); cacheRow = cacheRows ? cacheRows - 1 : 0; }
   memoryCall = thread_call_allocate(voteMemory, nullptr);
   timer_call_setup(&memoryTimer, memoryDue, nullptr);
   memoryWanted[1] = memoryWanted[2] = true;
-  memoryFollows = cpufreqMode() >= 6 && memoryCall && (cpufreqSimulated() || gts7l_memory_vote(true));
-  LOG("cores follow the load%s, cache %s, memory %s", cpufreqSimulated() ? " (simulated)" : "", cacheRows ? "follows" : "fixed", memoryFollows ? "follows" : "fixed");
+  enableLevel(cpufreqMode());
   return true;
+}
+
+// 每一级结束时量一次有负载时读内存的速度，和第 4 级相同说明缓存和内存升得够快。
+// 升级之前先写日志，整机停住时能看出停在哪一步
+void climb() {
+  uint32_t seconds = 0;
+  if (!governing || !PE_parse_boot_argn("gts7l-cpufreq-climb", &seconds, sizeof(seconds)) || !seconds) return;
+  for (unsigned level = cpufreqMode();; level++) {
+    uint64_t cache, memory;
+    IOSleep(seconds * 1000);
+    cpufreqMemorySpeed(&cache, &memory);
+    LOG("level %u under load on cpu %d: 1 MiB %llu ps, 32 MiB %llu ps per read, cache runs at %u MHz, memory %s", level, cpu_number(), cache, memory, cpufreqRunning(cacheDomain),
+        memoryFast ? "fast" : "slow");
+    if (level >= 6) return;
+    LOG("level %u starts now", level + 1);
+    enableLevel(level + 1);
+  }
 }
 
 // ---- 统计 ----
@@ -405,4 +438,5 @@ extern "C" void gts7l_performance_start(void) {
   thread_t thread;
   if (period && kernel_thread_start(report, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
   shareCores();
+  climb();
 }
