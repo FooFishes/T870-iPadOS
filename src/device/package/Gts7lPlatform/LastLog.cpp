@@ -26,6 +26,8 @@ bool   gts7l_ufs_record_read (void *bytes);
 bool   gts7l_ufs_record_write (void (*fill)(uint8_t *bytes, size_t length), bool panicked);
 }
 
+#define LOG(format, ...) IOLog ("Gts7lPlatform: " format "\n", ##__VA_ARGS__)
+
 namespace {
 struct Console {  // 与 patches/xnu/ramoops-console.patch 相同
   uint32_t  signature, start, size;
@@ -34,7 +36,7 @@ struct Console {  // 与 patches/xnu/ramoops-console.patch 相同
 
 const volatile Console  *console;
 uint32_t                capacity;
-uint32_t                armed;
+struct last_gate        turn;
 bool                    unsaved;          // 前一半还放着上一次的记录，没有存成文件
 unsigned                restartType;
 const char              *storageProblem, *volumeState;
@@ -64,7 +66,7 @@ bool save (const uint8_t *bytes, size_t length)
     if (!error) { break; }
     failures += error > 0;
   }
-  IOLog ("Gts7lPlatform: last record of the previous start %s, %lu bytes (%d)\n", error ? "NOT saved, it stays in the flash" : "saved", length, error);
+  LOG ("last record of the previous start %s, %lu bytes (%d)", error ? "NOT saved, it stays in the flash" : "saved", length, error);
   return !error;
 }
 
@@ -75,10 +77,11 @@ bool put (const uint8_t *bytes) { source = bytes; return gts7l_ufs_record_write 
 void prepare (void *mode, wait_result_t)
 {
   const size_t  size = gts7l_ufs_record_size ();
-  auto          *const memory = size ? static_cast<uint8_t *> (IOMallocData (3 * size)) : nullptr;
-  uint8_t       *const bytes = memory, *const area = memory + size, *const check = area + size;
+  auto          *const bytes = size ? static_cast<uint8_t *> (IOMallocData (3 * size)) : nullptr;
+  if (!bytes) { LOG ("last record unavailable, %s", size ? "no memory" : "no place in the flash"); return; }
+  uint8_t       *const area = bytes + size, *const check = area + size;
   bool          good = false, previous = false;
-  if (memory && gts7l_ufs_record_read (bytes)) {
+  if (gts7l_ufs_record_read (bytes)) {
     previous = last_newest (bytes, size) < size;
     memcpy (area, bytes, size);
     // 用将来写记录的同一条路写一次，再从平时的路读回来核对。上一次的记录存成文件之前不能清掉，缩到前一半；
@@ -88,13 +91,15 @@ void prepare (void *mode, wait_result_t)
     good = put (area) && gts7l_ufs_record_read (check) && memcmp (check, area, size) == 0;
   }
   unsaved = previous;
-  __atomic_store_n (&armed, good, __ATOMIC_SEQ_CST);
-  IOLog ("Gts7lPlatform: last record %s, previous start %s\n", good ? "ready" : "unavailable", previous ? "left one" : "left none");
-  if (previous && save (bytes, size) && good) {
+  if (good) { last_ready (&turn); }
+  LOG ("last record %s, previous start %s", good ? "ready" : "unavailable", previous ? "left one" : "left none");
+  // 存文件时随时可能重启。从这里到清空之间已经写了新的，就不能再清
+  if (previous && save (bytes, size) && last_clear_begin (&turn)) {
     empty (area, size);
     if (put (area)) { unsaved = false; }
+    last_clear_end (&turn);
   }
-  if (memory) { IOFreeData (memory, 3 * size); }
+  IOFreeData (bytes, 3 * size);
   if (mode && good) {
     IOSleep (10000);
     panic ("gts7l-last=2: test");
@@ -131,7 +136,12 @@ void fill (uint8_t *bytes, size_t length)
 // 切断电源之前调用，之后不再返回到系统。problem 是闪存没有写完的原因，volumes 是各个卷的情况，panicked 时没有收尾，也不能睡眠
 extern "C" void gts7l_last_write (unsigned type, const char *problem, const char *volumes, bool panicked)
 {
-  if (!__atomic_exchange_n (&armed, 0, __ATOMIC_SEQ_CST)) { return; }
+  // 清空只有一次写入，等它做完。等 200 毫秒还没有做完，多半是那个核心已经停住了
+  enum last_state  mine;
+  for (int waited = 0; (mine = last_take (&turn, waited >= 200)) == LAST_CLEARING; waited++) {
+    if (panicked) { IODelay (1000); } else { IOSleep (1); }
+  }
+  if (mine != LAST_TAKEN) { return; }
   restartType = type;
   storageProblem = panicked ? "not closed, the kernel stopped by itself" : problem;
   volumeState = volumes;

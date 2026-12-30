@@ -30,8 +30,9 @@ extern "C" int gts7l_file_write (const char *path, const void *bytes, size_t len
                      IO_NODELOCKED | IO_SYNC, vfs_context_ucred (context), &left, vfs_context_proc (context));
   }
   if (!error && left) { error = ENOSPC; }
-  // 连同闪存自己的缓存一起写下去
-  if (!error && VNOP_IOCTL (file, F_FULLFSYNC, nullptr, 0, context)) { error = VNOP_FSYNC (file, MNT_WAIT, context); }
+  // 连同闪存自己的缓存一起写下去。只有文件系统不支持时才退一步；写盘出错就是没有写成，不能换个办法把它盖过去
+  if (!error) { error = VNOP_IOCTL (file, F_FULLFSYNC, nullptr, 0, context); }
+  if (error == ENOTTY || error == ENOTSUP) { error = VNOP_FSYNC (file, MNT_WAIT, context); }
   const int  closed = vnode_close (file, FWRITE, context);
   return error ? error : closed;
 }

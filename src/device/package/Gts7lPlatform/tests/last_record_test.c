@@ -54,6 +54,20 @@ int main(void) {
   memset(area, 'x', SIZE); memcpy(area, LAST_FIRST, sizeof LAST_FIRST - 1);
   last_keep(area, SIZE); CHECK(area[HALF - 1] == 'x' && area[HALF] == '\n' && area[SIZE - 1] == '\n');
   memset(area, '\n', SIZE); CHECK(last_length(area, SIZE) == 1);
+  // 清空旧记录和重启赶在一起。没有准备好时不能写；接手以后不能再清空；正在清空时先等，等不到才强行接手
+  struct last_gate g = {0};
+  CHECK(last_take(&g, false) == LAST_OFF && last_take(&g, true) == LAST_OFF && !last_clear_begin(&g));
+  last_ready(&g);
+  CHECK(last_take(&g, false) == LAST_TAKEN && !last_clear_begin(&g) && last_take(&g, true) == LAST_OFF);
+  g.state = LAST_OFF; last_ready(&g);
+  CHECK(last_clear_begin(&g) && last_take(&g, false) == LAST_CLEARING);
+  last_clear_end(&g);
+  CHECK(last_take(&g, false) == LAST_TAKEN);
+  last_clear_end(&g); last_ready(&g);
+  CHECK(last_take(&g, false) == LAST_OFF);
+  g.state = LAST_OFF; last_ready(&g); last_clear_begin(&g);
+  CHECK(last_take(&g, true) == LAST_TAKEN);
+  last_clear_end(&g); CHECK(last_take(&g, true) == LAST_OFF && !last_clear_begin(&g));
   printf("%s：%d 项检查，%d 项失败\n", failures ? "FAIL" : "PASS", checks, failures);
   return failures != 0;
 }
