@@ -18,7 +18,7 @@ struct File { const char *path; const uint8_t *start, *end; };
 const File files[] = {
   {"/private/var/ngpu/camera/plugin/H13ISP.mediacapture", gts7l_camera_plugin_start, gts7l_camera_plugin_end},
   {"/private/var/ngpu/camera/profile/AVCaptureSession.plist", gts7l_camera_profile_start, gts7l_camera_profile_end},
-  {"/private/var/ngpu/camera/check/familynotificationd", gts7l_camera_check_start, gts7l_camera_check_end},
+  {"/private/var/ngpu/camera/check/sleepd", gts7l_camera_check_start, gts7l_camera_check_end},
 };
 // CMCapture 把相机列表存在这里，只要系统版本不变就一直用旧的，里面没有我们的相机。换成空表，它会重新生成
 const char cache[] = "/private/var/mobile/Library/Preferences/com.apple.cameracapture.volatile.plist";
@@ -83,7 +83,7 @@ extern "C" const char *gts7l_camera_folder(unsigned number, const char **point) 
     {"/private/var/ngpu/camera", nullptr},
     {"/private/var/ngpu/camera/plugin", "/System/Library/MediaCapture"},
     {"/private/var/ngpu/camera/profile", "/System/Library/PrivateFrameworks/CMCapture.framework/J120"},
-    {"/private/var/ngpu/camera/check", "/System/Library/PrivateFrameworks/FamilyNotification.framework"},
+    {"/private/var/ngpu/camera/check", "/System/Library/PrivateFrameworks/SleepDaemon.framework"},
   };
   constexpr unsigned count = sizeof(folders) / sizeof(*folders);
   if (number >= count || !enabled("gts7l-camera") || (number == count - 1 && !enabled(checkArgument))) return nullptr;

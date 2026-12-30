@@ -3,6 +3,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
 
 extern "C" void proc_selfname(char *buffer, int size);
 
@@ -188,7 +189,7 @@ static void describeHardware() {
   bool placed = false;
   if (node && node->init()) {
     const uint32_t one = 1;
-    node->setName("isp", gIODTPlane);
+    node->setName("isp");   // 总的名字和设备树里的名字都是 isp。系统的 front-facing-camera 仍然是 0，原因还没查清；rear-facing-camera 是 1
     node->setProperty("name", const_cast<char *>("isp"), 4);
     for (uint32_t i = 0; i < info.streams; i++)
       node->setProperty(info.stream[i].position == CAMERA_FRONT ? "camera-front" : "camera-rear", const_cast<uint32_t *>(&one), sizeof(one));
@@ -210,7 +211,10 @@ bool camera_publish(const CameraSource *wanted) {
   source->describe(&info);
   if (info.streams) describeHardware();
   // 沙盒只允许 mediaserverd 打开苹果的相机服务，这个名字的服务在它的名单之外（IOUserClient.cpp 的 native_sandbox_grant）
-  service->setProperty("NativeSandboxGrantProcess", "mediaserverd");
+  // 测试程序（check/Check.c）也要打开它，用来写日志
+  unsigned check = 0;
+  PE_parse_boot_argn("gts7l-camera-check", &check, sizeof(check));
+  service->setProperty("NativeSandboxGrantProcess", check ? "mediaserverd,sleepd" : "mediaserverd");
   service->setProperty("FirmwareLoaded", kOSBooleanTrue);
   if (!service->attach(IOService::getResourceService()) || !service->start(IOService::getResourceService())) return false;
   service->registerService();

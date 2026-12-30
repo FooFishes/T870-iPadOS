@@ -1,7 +1,8 @@
 // 测试程序：像普通应用那样用 AVFoundation 打开相机、取视频画面、拍一张照片，把每一步的结果写进内核日志。
 //
 // 模拟器没有显卡，画不出主屏幕，不能点开「相机」。启动参数 gts7l-camera-check=1 时，它代替一个与相机无关的后台程序
-// （familynotificationd）由 launchd 启动，见 PluginFiles.cpp。平时不使用
+// （sleepd，前台优先级，否则在很忙的模拟器里轮不到它运行）由 launchd 启动，见 PluginFiles.cpp。平时不使用。
+// iPadOS 只允许系统卷里的程序作为后台服务启动，所以还需要 no-lc=1；它对所有程序都关闭这项检查，只适合在模拟器里用
 #include "../plugin/Link.h"
 
 typedef void *id;
@@ -60,7 +61,7 @@ static void frame(id self, SEL name, id output, CMSampleBufferRef sample, id fro
   for (int i = 0; base && i < 8; i++) v[i] = base[row * (height / 4) + pixel * (width * (2 * (size_t)i + 1) / 16) + (planes ? 0 : 1)];
   CVPixelBufferUnlockBaseAddress(picture, 1);
   link_log("check: frame %u, %zux%zu %08x, lock %d, across %u %u %u %u %u %u %u %u, %llu ms after the first", n, width, height, format, error, v[0], v[1], v[2],
-           v[3], v[4], v[5], v[6], v[7], (mach_absolute_time() - firstTime) / 24000);
+           v[3], v[4], v[5], v[6], v[7], microseconds(mach_absolute_time() - firstTime) / 1000);
 }
 static void dropped(id self, SEL name, id output, CMSampleBufferRef sample, id from) {
   (void)self; (void)name; (void)output; (void)sample; (void)from;
