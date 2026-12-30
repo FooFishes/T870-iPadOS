@@ -28,6 +28,26 @@ uint16_t cci_value(uint32_t word, unsigned bytes) {
 
 uint32_t source_config(unsigned source, unsigned half_divider) { return source << 8 | (half_divider - 1); }
 
+int level_index(const uint8_t *table, uint32_t length, uint32_t least) {
+  for (uint32_t i = 0; i < length / 2; i++) {
+    const uint32_t level = table[2 * i] | (uint32_t)table[2 * i + 1] << 8;
+    if (i && !level) break;
+    if (level >= least) return (int)i;
+  }
+  return -1;
+}
+
+enum { VOTE_FIELD = 0x3fff };
+static const uint32_t voteNow = 1u << 30, voteValid = 1u << 29;
+uint32_t bus_vote_again(uint32_t before) { return before & voteValid ? (before & (voteValid - 1)) | voteValid | voteNow : voteNow; }
+uint32_t bus_vote_add(uint32_t before, uint32_t ours) {
+  if (!(before & voteValid)) before = 0;
+  uint32_t average = (before >> 14 & VOTE_FIELD) + (ours >> 14 & VOTE_FIELD), peak = (before & VOTE_FIELD) + (ours & VOTE_FIELD);
+  if (average > VOTE_FIELD) average = VOTE_FIELD;
+  if (peak > VOTE_FIELD) peak = VOTE_FIELD;
+  return voteNow | voteValid | average << 14 | peak;
+}
+
 uint32_t csid_receiver(unsigned lanes, unsigned phy) { return (lanes - 1) | 0x3210u << 4 | phy << 20; }
 
 uint32_t csid_stream(unsigned data_type) {

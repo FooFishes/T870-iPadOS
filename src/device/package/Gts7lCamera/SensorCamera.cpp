@@ -55,7 +55,7 @@ void clearBuffers() {
 // 从断电到画面开始。s 为空时用 CSID 自带的测试数据
 bool begin(const sensor *s, uint32_t width, uint32_t height, unsigned pattern) {
   if (!receiver_memory(memory, CAMERA_BUFFERS)) { LOG("no memory the camera can reach"); return false; }
-  if (!power_open() || !cci_open()) return false;
+  if (!power_open() || !cci_open() || !power_memory(true)) return false;
   clearBuffers();
   rowBytes = 0;
   input = {width, height, s ? s->phy : 0u, s ? s->lanes : 4u, s ? s->settle : 0u, !s};
@@ -67,6 +67,7 @@ void end(const sensor *s) {
   receiver_stop(input);
   if (s) sensor_supply(*s, false);
   cci_close();
+  power_memory(false);
   power_close();
 }
 

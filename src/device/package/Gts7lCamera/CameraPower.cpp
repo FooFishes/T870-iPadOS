@@ -123,13 +123,59 @@ bool startRpmh() {
   static bool started;
   return started || (started = rpmh.start());
 }
+
+// 时钟越快，需要的电压档位越高。数值来自安卓内核 camcc-kona.c 的 rate_max：PLL 到 1200 MHz 要 mx 不低于 192，
+// 400 MHz 的总线时钟要 mmcx 不低于 128。mx 要先升后降，它不能低于 mmcx。其他部分也在用这两路，所以只升不降，用完恢复
+struct Level { const char *name; uint32_t least, address, before; bool raised; };
+Level levels[] = {{"mx.lvl", 192, 0, 0, false}, {"mmcx.lvl", 128, 0, 0, false}};
+
+void lookLevel(const Level &level) {
+  command_entry entry;
+  uint32_t now = 0;
+  if (!rpmh.find(level.name, &entry)) return LOG("%s is not in the command database", level.name);
+  const bool answered = rpmh.read(entry.address, &now);
+  char table[96] = "";
+  for (uint32_t i = 0, used = 0; i < entry.length / 2 && used < sizeof(table) - 8; i++)
+    used += static_cast<uint32_t>(snprintf(table + used, sizeof(table) - used, " %u", entry.data[2 * i] | entry.data[2 * i + 1] << 8));
+  LOG("%s at %05x: %snumber %u of%s", level.name, entry.address, answered ? "" : "no answer ", now, table);
+}
+
+void lowerLevels() {
+  for (unsigned i = sizeof(levels) / sizeof(*levels); i--;) {
+    Level &level = levels[i];
+    const RpmhCommand command = {level.address, level.before};
+    if (level.raised && !rpmh.write(&command, 1)) LOG("%s does not go back", level.name);
+    level.raised = false;
+  }
+}
+bool raiseLevels() {
+  for (Level &level : levels) {
+    command_entry entry;
+    if (level.raised) continue;
+    const int wanted = rpmh.find(level.name, &entry) ? level_index(entry.data, entry.length, level.least) : -1;
+    if (wanted < 0 || !rpmh.read(entry.address, &level.before)) { LOG("%s: no level %u", level.name, level.least); lowerLevels(); return false; }
+    level.address = entry.address;
+    const RpmhCommand command = {entry.address, max(level.before, static_cast<uint32_t>(wanted))};
+    level.raised = rpmh.write(&command, 1);
+    LOG("%s: number %u, now %u %s", level.name, level.before, command.value, level.raised ? "accepted" : "NOT confirmed");
+    if (!level.raised) { lowerLevels(); return false; }
+  }
+  return true;
+}
+
+// 相机写内存经过的几段总线。MM0 和 MM1 上有屏幕的票。每段宽 32 字节，单位 KB/s，按 3264×2448、30 帧的两倍申请
+struct Path { const char *name; uint32_t address, before; bool added; };
+Path paths[] = {{"MM0", 0, 0, false}, {"MM1", 0, 0, false}, {"MM2", 0, 0, false}, {"MM3", 0, 0, false}};
 }  // namespace
 
 void power_look() {
   if (!map()) return LOG("cannot map the clock registers");
   LOG("main clocks: ahb %08x, axi %08x, crystal %08x", main.read(mainAhb), main.read(mainAxi), main.read(mainCrystal));
-  constexpr const char *supplies[] = {"mmcx.lvl", "MM0", "MM1", "ldoa5", "ldoa9"};
-  if (startRpmh()) for (const char *name : supplies) lookSupply(name);
+  constexpr const char *supplies[] = {"MM0", "MM1", "MM2", "MM3", "ldoa5", "ldoa9"};
+  if (startRpmh()) {
+    for (const Level &level : levels) lookLevel(level);
+    for (const char *name : supplies) lookSupply(name);
+  }
   for (unsigned pin = 101; pin <= 108; pin++) lookPin(pin, "camera i2c");
   lookPin(37, "io supply");
   for (unsigned i = 0; i < camera_sensor_count; i++) {
@@ -151,9 +197,10 @@ bool power_open() {
     const RpmhCommand supply[] = {{entry.address, rail.millivolts}, {entry.address + 4, 1}};
     if (!rpmh.write(supply, 2)) { LOG("%s not confirmed", rail.name); return false; }
   }
+  if (!raiseLevels()) return false;
   // 先开总线时钟，否则读相机时钟控制器会使整个系统停住
   bool ok = enable(main, mainAhb, "main ahb") && enable(main, mainCrystal, "main crystal") && enable(main, mainAxi, "main axi");
-  if (!ok) return false;
+  if (!ok) { lowerLevels(); return false; }
   opened = true;                                       // 从这里起可以访问相机的时钟控制器，出错时由 power_close 收尾
   LOG("before: power %08x %08x, PLL mode %08x user %08x", camera.read(powerSwitch), camera.read(powerSwitch + 4), camera.read(pllMode), camera.read(pllUser));
   ok = enable(camera, powerSwitchClock, "power switch") && startPll() && switchPower(true);
@@ -174,6 +221,24 @@ void power_close() {
   switchPower(false);
   stopPll();
   enable(main, mainAxi, "", false);
+  lowerLevels();
+}
+
+bool power_memory(bool on) {
+  constexpr uint32_t width = 32, average = 600000, peak = 1200000;
+  bool ok = true;
+  for (Path &path : paths) {
+    if (on == path.added) continue;
+    command_entry entry;
+    if (on && (!rpmh.find(path.name, &entry) || !rpmh.read(entry.address, &path.before))) { LOG("bus %s cannot be read", path.name); ok = false; break; }
+    if (on) path.address = entry.address;
+    const uint32_t ours = on ? bus_vote(&entry, width, average, peak) : 0;
+    const RpmhCommand command = {path.address, on ? bus_vote_add(path.before, ours) : bus_vote_again(path.before)};
+    const bool accepted = (!on || ours) && rpmh.write(&command, 1);
+    if (on || !accepted) LOG("bus %s: %08x, now %08x %s", path.name, path.before, command.value, accepted ? "accepted" : "NOT confirmed");
+    if (on) { path.added = accepted; ok &= accepted; } else path.added = false;
+  }
+  return ok;
 }
 
 bool receiver_clocks(unsigned phy, bool on) {

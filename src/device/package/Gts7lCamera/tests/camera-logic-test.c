@@ -19,6 +19,14 @@ int main(void) {
   CHECK(cci_value(0x00ab485a, 2) == 0x48ab && cci_value(0x00ab485a, 1) == 0x48);
   // 与 Linux 的 F(频率, 来源, 分频) 算出的数值对照
   CHECK(source_config(0, 2) == 0x001 && source_config(3, 2) == 0x301 && source_config(2, 32) == 0x21f && source_config(2, 4) == 0x203 && source_config(2, 15) == 0x20e);
+  const uint8_t levels[] = {0, 0, 16, 0, 48, 0, 64, 0, 128, 0, 192, 0, 0, 1, 0, 0, 0, 0};
+  CHECK(level_index(levels, sizeof(levels), 128) == 4 && level_index(levels, sizeof(levels), 100) == 4 && level_index(levels, sizeof(levels), 192) == 5);
+  CHECK(level_index(levels, sizeof(levels), 256) == 6 && level_index(levels, sizeof(levels), 257) == -1 && level_index(levels, 0, 1) == -1);
+  // 0x243092b1 是平板上 MM0 的实际数值：平均 4290，峰值 4785
+  CHECK(bus_vote_add(0x243092b1, 1u << 30 | 1u << 29 | 10 << 14 | 20) == (1u << 30 | 1u << 29 | 4300u << 14 | 4805));
+  CHECK(bus_vote_add(0, 1u << 30 | 1u << 29 | 10 << 14 | 20) == (1u << 30 | 1u << 29 | 10u << 14 | 20));
+  CHECK(bus_vote_add(1u << 29 | 0x3fffu << 14 | 0x3fff, 1u << 14 | 1) == 0x6fffffff);
+  CHECK(bus_vote_again(0x243092b1) == 0x643092b1 && bus_vote_again(0) == 1u << 30);
   CHECK(csid_receiver(4, 3) == 0x332103 && csid_receiver(2, 2) == 0x232101);
   CHECK(csid_stream(CSI_RAW10) == 0x002bf007);
   struct frame_queue q = {0, 1};

@@ -16,6 +16,13 @@ uint16_t cci_value(uint32_t word, unsigned bytes);          // 读到的第一�
 // ---- 时钟：half_divider 是分频数的两倍，2 表示不分频 ----
 uint32_t source_config(unsigned source, unsigned half_divider);
 
+// ---- 供电档位和总线带宽 ----
+// RPMh 的档位表每项 2 字节，从低到高，末尾用 0 补齐。返回第一个不低于 least 的序号，没有时返回 -1
+int level_index(const uint8_t *table, uint32_t length, uint32_t least);
+// 总线上已经有屏幕的票，相机的加在上面，不能取代它。每一项最多 14 位；第 30 位立刻生效，第 29 位有效
+uint32_t bus_vote_add(uint32_t before, uint32_t ours);
+uint32_t bus_vote_again(uint32_t before);                   // 恢复成 before
+
 // ---- CSID ----
 enum { CSI_RAW10 = 0x2b };
 uint32_t csid_receiver(unsigned lanes, unsigned phy);       // 各条数据线按顺序接
