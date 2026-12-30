@@ -52,13 +52,13 @@ static void spin (unsigned milliseconds)
 
 extern "C" void gts7l_last_write (unsigned type);  // LastLog.cpp
 extern "C" void gts7l_last_start (void);
-extern "C" void gts7l_power_off_show (void);  // package/Gts7lPower
+extern "C" void gts7l_power_off (void);  // package/Gts7lPower
 
 static int haltRestart (unsigned int type)
 {
   const bool restart = type == kPERestartCPU || type == kPEPanicRestartCPU;
   if (!restart && type != kPEHaltCPU) { return 0; }
-  if (!restart) { gts7l_power_off_show (); }
+  if (!restart) { gts7l_power_off (); }
   gts7l_last_write (type);
   __asm__ volatile ("dsb sy");
   if (restart && psHold) {
