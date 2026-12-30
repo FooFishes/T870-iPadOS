@@ -89,13 +89,33 @@ static void check_shares(void) {
       for (unsigned step = 0; step < 6; step++) {
         const enum share_step answer = change(&b, !(step & 1), true, fates >> 2 * step & 3);
         CHECK(answer != SHARE_STUCK && (b.value == none || b.value == one));
-        CHECK(change(&b, true, false, WRITTEN) != SHARE_WRITE);              // 读不到时什么也不写
+        CHECK(change(&b, true, false, WRITTEN) == SHARE_STUCK);              // 读不到时什么也不写，也不能说带宽够了
       }
       CHECK(change(&b, true, true, WRITTEN) != SHARE_STUCK && b.value == one);
       CHECK(change(&b, true, true, WRITTEN) == SHARE_DONE && b.value == one);
       CHECK(change(&b, false, true, WRITTEN) != SHARE_STUCK && b.value == none);
       CHECK(change(&b, false, true, WRITTEN) == SHARE_DONE && b.value == none);
     }
+  // 关闭时读不到，份额还记着。再打开之前票又变了：读不到就不启动；变成 0 或比我们的份额还小，就是已经没有了，重新加，关闭后还给别人原样
+  const uint32_t later[] = {0, 0x60008003 & ~(1u << 30), valid | 31u << 14 | 200, valid | 40u << 14 | 63, 33u << 14 | 66};
+  for (unsigned i = 0; i < sizeof(start) / sizeof(*start); i++)
+    for (unsigned j = 0; j < sizeof(later) / sizeof(*later); j++)
+      for (unsigned fates = 0; fates < 16; fates++) {
+        struct bus b = {0x60004002 & ~(1u << 30), {{0}, 0}};
+        if (i) b.value = start[i] & ~(1u << 30);
+        CHECK(change(&b, true, true, WRITTEN) == SHARE_WRITE);
+        CHECK(change(&b, false, false, WRITTEN) == SHARE_STUCK && change(&b, true, false, WRITTEN) == SHARE_STUCK);
+        if (i == 3) continue;                                                // 加到上限时份额很小，后面的值分不出来
+        struct bus closed = b;
+        b.value = closed.value = later[j];
+        const uint32_t one = bus_vote_add(later[j], share) & ~(1u << 30);
+        CHECK(change(&closed, false, true, WRITTEN) == SHARE_DONE && closed.value == later[j]);       // 不从别人的票里减
+        change(&b, true, true, fates & 3);
+        CHECK(b.value == later[j] || b.value == one);
+        CHECK(change(&b, true, true, WRITTEN) != SHARE_STUCK && b.value == one);
+        change(&b, false, true, fates >> 2);
+        CHECK(change(&b, false, true, WRITTEN) != SHARE_STUCK && (b.value & (valid - 1)) == (later[j] & valid ? later[j] & (valid - 1) : 0));
+      }
   // 报告里的情况：撤回其实写进去了，只是没有收到应答。再打开时要补上，不能当成还在
   struct bus b = {0x60004002 & ~(1u << 30), {{0}, 0}};
   change(&b, true, true, WRITTEN);
@@ -207,8 +227,25 @@ static void check_claims(void) {
     }
 }
 
+// 登记表里的一项，和每次打开时的取舍
+static void check_mapping(void) {
+  const uint32_t match = 1u << 31 | 0x400u << 16 | 0x800, target = 5;
+  CHECK(entry_look(match, target, match, target) == ENTRY_OURS && entry_look(match, target | 0x3f00ff00, match, target) == ENTRY_OURS);
+  CHECK(entry_look(match, 6, match, target) == ENTRY_AWAY && entry_look(match, target | 1u << 16, match, target) == ENTRY_AWAY && entry_look(match, target | 2u << 16, match, target) == ENTRY_AWAY);
+  CHECK(entry_look(0, target, match, target) == ENTRY_GONE && entry_look(match & ~(1u << 31), 6, match, target) == ENTRY_GONE && entry_look(match + 1, target, match, target) == ENTRY_GONE);
+  for (unsigned table = 0; table < 2; table++) for (unsigned complete = 0; complete < 2; complete++) for (unsigned placed = 0; placed < 5; placed++)
+    for (unsigned away = 0; away <= placed; away++) for (unsigned failures = 0; failures < 5; failures++) {
+      const struct mapping m = {table, complete, placed, away, failures};
+      const enum mapping_step step = mapping_decide(&m);
+      CHECK((step == MAPPING_READY) == (table && complete && !away));        // 只有全部核对无误才直接用
+      CHECK(step != MAPPING_PLACE || (table && !away));
+      CHECK((step == MAPPING_PROGRAM) == (!table && !placed && failures < 3));        // 失败过几次不影响已经启用的表
+    }
+}
+
 int main(void) {
   check_shares();
+  check_mapping();
   check_recovery();
   check_claims();
   uint32_t w[CCI_WORDS] = {0};
@@ -227,25 +264,8 @@ int main(void) {
   CHECK(bus_vote_add(0x243092b1, 1u << 30 | 1u << 29 | 10 << 14 | 20) == (1u << 30 | 1u << 29 | 4300u << 14 | 4805));
   CHECK(bus_vote_add(0, 1u << 30 | 1u << 29 | 10 << 14 | 20) == (1u << 30 | 1u << 29 | 10u << 14 | 20));
   CHECK(bus_vote_add(1u << 29 | 0x3fffu << 14 | 0x3fff, 1u << 14 | 1) == 0x6fffffff);
-// 登记表里的一项，和每次打开时的取舍
-static void check_mapping(void) {
-  const uint32_t match = 1u << 31 | 0x400u << 16 | 0x800, target = 5;
-  CHECK(entry_look(match, target, match, target) == ENTRY_OURS && entry_look(match, target | 0x3f00ff00, match, target) == ENTRY_OURS);
-  CHECK(entry_look(match, 6, match, target) == ENTRY_AWAY && entry_look(match, target | 1u << 16, match, target) == ENTRY_AWAY && entry_look(match, target | 2u << 16, match, target) == ENTRY_AWAY);
-  CHECK(entry_look(0, target, match, target) == ENTRY_GONE && entry_look(match & ~(1u << 31), 6, match, target) == ENTRY_GONE && entry_look(match + 1, target, match, target) == ENTRY_GONE);
-  for (unsigned table = 0; table < 2; table++) for (unsigned complete = 0; complete < 2; complete++) for (unsigned placed = 0; placed < 5; placed++)
-    for (unsigned away = 0; away <= placed; away++) for (unsigned failures = 0; failures < 5; failures++) {
-      const struct mapping m = {table, complete, placed, away, failures};
-      const enum mapping_step step = mapping_decide(&m);
-      CHECK((step == MAPPING_READY) == (table && complete && !away));        // 只有全部核对无误才直接用
-      CHECK(step != MAPPING_PLACE || (table && !away));
-      CHECK((step == MAPPING_PROGRAM) == (!table && !placed && failures < 3));        // 失败过几次不影响已经启用的表
-    }
-}
-
   CHECK(csid_receiver(4, 3) == 0x332103 && csid_receiver(2, 2) == 0x232101);
   CHECK(csid_stream(CSI_RAW10) == 0x002bf007);
-  check_mapping();
   struct frame_queue q = {0, 1};
   CHECK(frame_done(&q) == 0 && q.writing == 1 && q.next == -1);
   q.next = 3;

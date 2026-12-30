@@ -58,11 +58,17 @@ bool loan_settle(struct loan *l, bool read, uint32_t now) {
   return l->state != LOAN_UNKNOWN;
 }
 
+// 读到的票里肯定没有我们的份额。两个值都对不上、但仍然够大时，还是分不清
+static void share_gone(struct bus_share *s, uint32_t now) {
+  if (!(now & voteValid) || (now >> 14 & VOTE_FIELD) < (s->ours >> 14 & VOTE_FIELD) || (now & VOTE_FIELD) < (s->ours & VOTE_FIELD)) s->loan.state = LOAN_NONE;
+}
+
 enum share_step bus_share_add(struct bus_share *s, bool read, uint32_t now, uint32_t wanted, uint32_t *command) {
   now &= ~voteNow;
+  if (!read) return SHARE_STUCK;
+  share_gone(s, now);
   if (!loan_settle(&s->loan, read, now)) return SHARE_STUCK;
   if (s->loan.state == LOAN_HELD) return SHARE_DONE;
-  if (!read) return SHARE_STUCK;
   *command = bus_vote_add(now, wanted);
   s->ours = (*command & (voteValid - 1)) - (now & voteValid ? now & (voteValid - 1) : 0);  // 到了上限时实际加上的比 wanted 少，按实际的记
   loan_try(&s->loan, true, now, *command & ~voteNow);
@@ -72,8 +78,9 @@ enum share_step bus_share_add(struct bus_share *s, bool read, uint32_t now, uint
 enum share_step bus_share_remove(struct bus_share *s, bool read, uint32_t now, uint32_t *command) {
   now &= ~voteNow;
   if (s->loan.state == LOAN_NONE) return SHARE_DONE;
-  if (!read || !loan_settle(&s->loan, read, now)) return SHARE_STUCK;
-  if (!(now & voteValid)) s->loan.state = LOAN_NONE;                                       // 整张票都没有了
+  if (!read) return SHARE_STUCK;
+  share_gone(s, now);
+  if (!loan_settle(&s->loan, read, now)) return SHARE_STUCK;
   if (s->loan.state == LOAN_NONE) return SHARE_DONE;
   const uint32_t average = now >> 14 & VOTE_FIELD, peak = now & VOTE_FIELD, ourAverage = s->ours >> 14 & VOTE_FIELD, ourPeak = s->ours & VOTE_FIELD;
   const uint32_t rest = (average > ourAverage ? average - ourAverage : 0) << 14 | (peak > ourPeak ? peak - ourPeak : 0);
@@ -140,13 +147,6 @@ void claim_lost(struct stream_claim *claims, unsigned count, uint16_t half, uint
   }
 }
 
-uint32_t received_row(const uint8_t *data, uint32_t width, uint32_t height, uint8_t fill) {
-  const uint32_t plain = width / 4 * 5, padded = (plain + 15) & ~15u;
-  for (uint32_t at = plain * height; at < padded * height; at++)
-    if (data[at] != fill) return padded;
-  return plain;
-}
-
 enum entry_state entry_look(uint32_t match, uint32_t target, uint32_t our_match, uint32_t our_target) {
   enum { kindAndBank = 3u << 16 | 0xff };                                                  // 其余的位由平板的固件决定
   return match != our_match ? ENTRY_GONE : (target & kindAndBank) != (our_target & kindAndBank) ? ENTRY_AWAY : ENTRY_OURS;
@@ -157,6 +157,13 @@ enum mapping_step mapping_decide(const struct mapping *m) {
   if (m->table) return m->complete ? MAPPING_READY : MAPPING_PLACE;
   if (m->placed) return MAPPING_REFUSE;                                                    // 登记还指着那张表，另选一张会使它们用错
   return m->failures < MAPPING_FAILURES ? MAPPING_PROGRAM : MAPPING_REFUSE;
+}
+
+uint32_t received_row(const uint8_t *data, uint32_t width, uint32_t height, uint8_t fill) {
+  const uint32_t plain = width / 4 * 5, padded = (plain + 15) & ~15u;
+  for (uint32_t at = plain * height; at < padded * height; at++)
+    if (data[at] != fill) return padded;
+  return plain;
 }
 
 struct raw_summary raw_look(const uint8_t *data, uint32_t width, uint32_t height, uint32_t row) {

@@ -31,6 +31,8 @@ void loan_try(struct loan *l, bool take, uint32_t now, uint32_t then);          
 void loan_tried(struct loan *l, bool take, bool confirmed);
 bool loan_settle(struct loan *l, bool read, uint32_t now);                       // read 为假：读不到。返回假：还是不知道，不能借也不能还
 
+// 「借到了」是上次的结论，每次都要再读：读不到就不知道带宽够不够，不能启动，也不能做减法；读到的整张票无效，或者有一项比我们的份额还小，
+// 里面就肯定没有我们的了，当作没有借过，否则归还时会从别人的票里减
 struct bus_share { struct loan loan; uint32_t ours; };
 enum share_step { SHARE_DONE, SHARE_WRITE, SHARE_STUCK };                       // 不用写；要写 *command，写完调用 loan_tried；不知道现状，不能写
 enum share_step bus_share_add(struct bus_share *s, bool read, uint32_t now, uint32_t wanted, uint32_t *command);
@@ -64,8 +66,6 @@ typedef bool (*claim_place)(void *context, uint16_t stream, uint16_t mask, int a
 bool claim_streams(struct stream_claim *claims, unsigned count, uint16_t half, claim_place place, void *context);      // 需要的都登记好了
 void claim_lost(struct stream_claim *claims, unsigned count, uint16_t half, uint16_t stream, uint16_t mask);           // 这一项在硬件里已经不见了
 
-// ---- 检查收到的数据 ----
-// 开始前缓冲区填满 fill。每行可能连续存放，也可能补齐到 16 字节，看超出连续长度的部分有没有被写过。返回每行的字节数
 // 登记表里的一项还是不是我们写的。match：匹配哪些编号；target：用哪张映射表。都是寄存器里的原样
 enum entry_state { ENTRY_OURS, ENTRY_AWAY, ENTRY_GONE };         // 还是；编号还是我们的，却指向别处；编号已经不是我们的
 enum entry_state entry_look(uint32_t match, uint32_t target, uint32_t our_match, uint32_t our_target);
@@ -80,6 +80,8 @@ enum { MAPPING_FAILURES = 3 };                                   // 失败的一
 enum mapping_step { MAPPING_READY, MAPPING_PLACE, MAPPING_PROGRAM, MAPPING_REFUSE };      // 什么也不用做；补登记；先启用一张表，再登记；不能开始
 enum mapping_step mapping_decide(const struct mapping *m);
 
+// ---- 检查收到的数据 ----
+// 开始前缓冲区填满 fill。每行可能连续存放，也可能补齐到 16 字节，看超出连续长度的部分有没有被写过。返回每行的字节数
 uint32_t received_row(const uint8_t *data, uint32_t width, uint32_t height, uint8_t fill);
 // mean：2×2 里四个位置各自的平均值，10 位。detail：同色的左右两个像素平均差多少，单位是十分之一，画面越清晰、噪点越多就越大
 struct raw_summary { uint16_t mean[4], low, high, detail; };

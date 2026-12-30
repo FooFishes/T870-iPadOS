@@ -214,7 +214,8 @@ bool power_memory(bool on) {
     const share_step step = on ? bus_share_add(&path.share, read, now, wanted, &command.value) : bus_share_remove(&path.share, read, now, &command.value);
     if (step == SHARE_DONE) continue;
     if (step == SHARE_STUCK) {
-      LOG("bus %s: %s%08x, neither %08x nor %08x, NOT changed", path.name, read ? "" : "no answer ", now, path.share.loan.with, path.share.loan.without);
+      if (read) LOG("bus %s: %08x, neither %08x nor %08x, NOT changed", path.name, now, path.share.loan.with, path.share.loan.without);
+      else LOG("bus %s: the vote cannot be read, NOT changed", path.name);
       ok = false;
       if (on) break;
       continue;
