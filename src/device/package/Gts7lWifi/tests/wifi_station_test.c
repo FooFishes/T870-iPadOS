@@ -5,6 +5,7 @@
 #include <string.h>
 #include "WifiKeys.h"
 #include "WifiStation.h"
+#include "nw_abi.h"
 #include "nw_control.h"
 
 // wpa_supplicant 的函数
@@ -39,7 +40,9 @@ static void say(int level, const char *format, ...) {
   va_list arguments;
   va_start(arguments, format); printf("  [%d] ", level); vprintf(format, arguments); printf("\n"); va_end(arguments);
 }
-static const struct station_port port = {request, randomBytes, say};
+static struct nw_bss_info picked;
+static void chosen(const struct nw_bss_info *network) { picked = *network; }
+static const struct station_port port = {request, randomBytes, say, chosen};
 
 static unsigned operation(unsigned n) { return n < sentCount ? sent[n].view.header.operation : 0; }
 static const uint8_t *part(unsigned n, unsigned attribute, size_t *length) { return n < sentCount ? nw_control_get(&sent[n].view, attribute, length) : NULL; }
@@ -98,6 +101,8 @@ static void reach_handshake(const char *password) {
   answer(0, NW_CONTROL_NOT_FOUND); deliver();
   const uint8_t *ap = part(0, NW_CONTROL_ATTR_BSSID, &length);
   CHECK(sentCount == 1 && operation(0) == NW_CONTROL_AUTHENTICATE && ap && !memcmp(ap, near, 6) && number(0, NW_CONTROL_ATTR_FREQUENCY) == 5180);
+  CHECK(!memcmp(picked.bssid, near, 6) && picked.ssid_len == strlen(name) && !memcmp(picked.ssid, name, strlen(name)) && picked.signal_dbm == -50 && picked.freq_mhz == 5180);
+  CHECK(picked.ie_len == 2 + strlen(name) + sizeof(rsn) && !memcmp(picked.ie + 2 + strlen(name), rsn, sizeof(rsn)) && picked.caps == 0x11);
   uint8_t frame[30] = {0xb0};
   memcpy(frame + 4, own, 6); memcpy(frame + 10, near, 6); memcpy(frame + 16, near, 6);
   event(NW_CONTROL_AUTH_FRAME); nw_control_put(&b, NW_CONTROL_ATTR_FRAME, frame, sizeof(frame)); deliver();

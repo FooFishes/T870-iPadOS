@@ -74,6 +74,7 @@ AT(join, ssid, 0x10); AT(join, bssid, 0x30); AT(join, key, 0x48); AT(join, ie, 0
 static int next_network;                                              // 系统一项一项地取扫描结果，这是下一项
 static uint32_t join_result = 1;                                          // 动态库按这个数字查表得到错误，1 是成功
 static int powered = 1, linked;
+static struct nw_bss_info chosen;                                     // 正在使用的接入点，见 CURRENT_NETWORK
 static char only[33];                                                 // 见 wifi_system_only
 
 void wifi_system_only(const char *name) {
@@ -217,13 +218,15 @@ int wifi_system_get(struct wifi_request *request) {
     struct nw_bss_info found;
     if (request->length < sizeof(struct network) || !request->data) return E_INVALID;
     if (!up) return E_NOT_CONNECTED;
-    for (int i = 0; !nw_wifi_bss_get(i, &found); i++) {
-      if (memcmp(found.bssid, status.bssid, 6)) continue;
-      describe(&found, (struct network *)request->data);
-      request->length = sizeof(struct network);
-      return 0;
-    }
-    return E_NOT_CONNECTED;
+    // 扫描列表是扫描结束时的快照，之后才收到的接入点不在里面，连接时却可能选中它。
+    // 系统在连上的瞬间查不到当前网络，会丢弃这次连接，一直显示没有联网
+    int i = 0;
+    while (!nw_wifi_bss_get(i, &found) && memcmp(found.bssid, status.bssid, 6)) i++;
+    if (nw_wifi_bss_get(i, &found)) found = chosen;
+    if (memcmp(found.bssid, status.bssid, 6)) return E_NOT_CONNECTED;
+    describe(&found, (struct network *)request->data);
+    request->length = sizeof(struct network);
+    return 0;
   }
   case ASSOCIATE_RESULT: return value(request, join_result);
   case SUPPORTED_CHANNELS: case HW_SUPPORTED_CHANNELS: return channels(request);
@@ -288,6 +291,8 @@ int wifi_system_set(struct wifi_request *request) {
   }
   return E_UNSUPPORTED;
 }
+
+void wifi_system_chosen(const struct nw_bss_info *network) { chosen = *network; }
 
 void wifi_system_scanned(void) {
   const uint32_t status = 0;

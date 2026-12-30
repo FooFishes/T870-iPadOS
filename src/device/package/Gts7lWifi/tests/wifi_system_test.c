@@ -130,6 +130,15 @@ static void joining(void) {
   CHECK(ask(0, 8, NULL, 0) == 0 && request.value == 866);
   CHECK(ask(0, 13, NULL, 8) == 0 && word(box, 4) == 4);
   CHECK(ask(0, 103, NULL, 1228) == 0 && box[0x60] == 4);
+  // 连接的接入点不在扫描列表里
+  struct nw_bss_info late = air[0];
+  late.bssid[5] ^= 0x55; late.freq_mhz = 2412; late.signal_dbm = -53;
+  memcpy(status.bssid, late.bssid, 6);
+  CHECK(ask(0, 103, NULL, 1228) == 57);
+  wifi_system_chosen(&late);
+  CHECK(ask(0, 103, NULL, 1228) == 0 && box[0x60] == 4 && word(box, 8) == 1 && !memcmp(((const char *)box) + 0x61, "Home", 4));
+  memcpy(status.bssid, air[0].bssid, 6);
+  CHECK(ask(0, 103, NULL, 1228) == 0 && word(box, 8) == 36);
   event_count = 0;
   wifi_system_lost(7);
   CHECK(!link_up && event_count == 3 && events[2].code == 4 && events[2].data[0] == 1 && events[2].data[0x10] == 1 && word(events[2].data, 0x14) == 7);

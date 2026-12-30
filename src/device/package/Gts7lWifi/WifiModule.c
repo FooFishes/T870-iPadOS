@@ -100,7 +100,7 @@ static int open_channel(void) {
   return nw_wifi_control_transport_set(&transport);
 }
 static int start_station(void) {
-  static const struct station_port port = {.request = station_request, .random = station_random, .log = lx_log};
+  static const struct station_port port = {.request = station_request, .random = station_random, .log = lx_log, .chosen = wifi_system_chosen};
   const int result = nw_wifi_control_attach(&session);
   if (!result) station_start(&port, session);
   return result;

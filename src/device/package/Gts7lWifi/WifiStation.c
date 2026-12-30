@@ -2,6 +2,7 @@
 #include "WifiStation.h"
 #include <string.h>
 #include "WifiKeys.h"
+#include "nw_abi.h"
 #include "nw_control.h"
 
 enum { suitePairwise = 0x000fac04, suiteTkip = 0x000fac02, suitePsk = 0x000fac02 };
@@ -25,6 +26,7 @@ static struct {
   int found, signal, unsupported;
   uint8_t ap[6], apSecurity[128], apSecurityLength, own[6];
   uint32_t frequency, group;
+  struct nw_bss_info network;
   uint8_t security[22];                                      // 我们在关联和握手里声明的加密方式
 
   // 握手
@@ -147,6 +149,15 @@ static void consider(const struct nw_control_view *view) {
   s.found = 1; s.signal = (int32_t)signal; s.frequency = frequency; s.group = group;
   memcpy(s.ap, ap, 6);
   s.apSecurityLength = s.secured ? (uint8_t)size : 0;
+  uint32_t interval = 0, age = 0;
+  nw_control_get_u32(view, NW_CONTROL_ATTR_BEACON_INTERVAL, &interval);
+  nw_control_get_u32(view, NW_CONTROL_ATTR_AGE, &age);
+  s.network = (struct nw_bss_info){.ssid_len = s.ssidLength, .freq_mhz = frequency, .signal_dbm = (int8_t)s.signal, .caps = (uint16_t)capability,
+                                   .beacon_int = (uint16_t)interval, .age_ms = age};
+  s.network.ie_len = (uint16_t)(length < sizeof(s.network.ie) ? length : sizeof(s.network.ie));
+  memcpy(s.network.bssid, ap, 6);
+  memcpy(s.network.ssid, s.ssid, s.ssidLength);
+  memcpy(s.network.ie, elements, s.network.ie_len);
   if (s.secured) memcpy(s.apSecurity, rsn, size);
 }
 
@@ -174,6 +185,7 @@ static void searched(void) {
   }
   if (!s.found) return stop(s.unsupported ? NW_CONTROL_UNSUPPORTED : NW_CONTROL_NOT_FOUND);
   s.port->log(6, "station: joining at %u MHz, %d dBm, %s", s.frequency, s.signal, !s.secured ? "open" : s.group == suiteTkip ? "WPA2 with TKIP group key" : "WPA2");
+  s.port->chosen(&s.network);
   s.state = stateAuthenticating;
   if (begin(&b, bytes, sizeof(bytes), NW_CONTROL_AUTHENTICATE) || put_network(&b) || nw_control_put_u32(&b, NW_CONTROL_ATTR_AUTH_TYPE, 0) || send(&b))
     stop(NW_CONTROL_DRIVER_FAILED);
