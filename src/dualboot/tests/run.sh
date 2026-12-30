@@ -14,9 +14,11 @@ gcc -std=gnu11 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recov
   stage_test.c ../stage/Stage.c ../stage/Menu.c ../stage/Record.c ../stage/Copy.c -o "$work/stage"
 "$work/stage"
 for build in -UQEMU_TEST -DQEMU_TEST; do   # 真机版和 QEMU 测试版
-  gcc "${flags[@]}" -DHOST_TEST $build storage_test.c ../stage/Storage.c ../stage/Record.c ../../device/package/Gts7lUfs/UfsCore.c -o "$work/storage"
+  gcc "${flags[@]}" -DHOST_TEST $build -I../stage/shim -I$package/Include storage_test.c ../stage/{Storage,Record,Stage,Menu,Copy}.c \
+    ../../device/package/Gts7lUfs/UfsCore.c -o "$work/storage"
   scenes=$("$work/storage")
   for ((scene = 0; scene < scenes; scene++)); do "$work/storage" $scene; done
+  "$work/storage" menu
 done
 python3 -B build_test.py
 

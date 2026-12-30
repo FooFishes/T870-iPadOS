@@ -20,6 +20,7 @@ static _Alignas(4096) uint8_t command[UFS_PAGE_SIZE];
 static _Alignas(4096) uint8_t data[4 * 4096];
 static struct ufs_window window;   // 只有找到有效记录后才打开，大小一块
 static struct { uint32_t enable, low, high, run; } before;
+static uint32_t version;           // 接管时读到的版本号，以后用来判断寄存器读不读得到
 static uint64_t blocks, place;
 static bool ready, dead;
 static volatile bool unconfirmed;   // 异常处理也读它，所以要在写寄存器之前真正写进内存
@@ -44,16 +45,20 @@ static bool stream_open(uint16_t stream) {
 }
 #endif
 
-static bool adopt(void) {
-  struct ufs_snapshot s = {0};
-#ifndef QEMU_TEST
-  s.has_gcc = true;
-  s.gdsc = read32(GCC_UFS + 0x04);
-  s.axi = read32(GCC_UFS + 0x10);
-  s.ahb = read32(GCC_UFS + 0x18);
+// 控制器的电源和时钟都开着。关着时读它的寄存器，得到什么都不能信，总线还可能卡住；GCC 的寄存器这时仍然读得到
+static bool powered(void) {
+#ifdef QEMU_TEST   // QEMU 里没有 GCC
+  return true;
+#else
+  const struct ufs_snapshot s = {.has_gcc = true, .gdsc = read32(GCC_UFS + 0x04), .axi = read32(GCC_UFS + 0x10), .ahb = read32(GCC_UFS + 0x18)};
   LOG("storage: gdsc %x ahb %x axi %x", s.gdsc, s.ahb, s.axi);
-  if (ufs_check_clocks(&s) != UFS_ADOPT_OK) return false;
+  return ufs_check_clocks(&s) == UFS_ADOPT_OK;
 #endif
+}
+
+static bool adopt(void) {
+  if (!powered()) return false;
+  struct ufs_snapshot s = {0};
   s.cap = host(UFS_REG_CAP);
   s.version = host(UFS_REG_VER);
   s.hce = host(UFS_REG_HCE);
@@ -62,7 +67,8 @@ static bool adopt(void) {
   s.task_doorbell = host(UFS_REG_UTMRLDBR);
   const enum ufs_verdict verdict = ufs_check_host(&s);
   LOG("storage: cap %x version %x hce %x hcs %x doorbell %x verdict %u", s.cap, s.version, s.hce, s.hcs, s.doorbell, (uint32_t)verdict);
-  if (verdict != UFS_ADOPT_OK) return false;
+  if (verdict != UFS_ADOPT_OK || s.version == UINT32_MAX) return false;
+  version = s.version;
 #ifndef QEMU_TEST
   if (!stream_open(0x0e0) || !stream_open(0x4e0)) return false;
 #endif
@@ -76,18 +82,37 @@ static void set_queue(uint32_t low, uint32_t high, uint32_t run) {
   set_host(UFS_REG_UTRLRSR, run);
 }
 
-// 控制器以后可能还会写这里的缓冲区，而这段内存马上要交给系统，所以把控制器整个停掉。
-// 写进去不等于已经停下：使能位读回 0 才说明控制器做完了复位（UFSHCI 规范）。一直不是 0 时，这段内存不能交给别人
-static void disable(void) {
-  set_host(UFS_REG_UTRLRSR, 0);
-  set_host(UFS_REG_HCE, 0);
+// 现在读到的，是不是停下以后应有的样子：使能位是 0，发出的请求也随着停用清掉了。
+// 寄存器没有应答时可能读成 0、全 1 或者别的寄存器的值，所以前后各读一次版本号，都要与接管时相同
+static bool looks_stopped(void) {
+  if (!powered()) return false;
+  const uint32_t first = host(UFS_REG_VER), enable = host(UFS_REG_HCE), doorbell = host(UFS_REG_UTRLDBR), last = host(UFS_REG_VER);
+  LOG("storage: hce %x doorbell %x, version %x %x, was %x", enable, doorbell, first, last, version);
+  return first == version && last == version && !(enable & 1) && !doorbell;
+}
+
+// 停用或者复位以后，控制器确实停下了没有。先等使能位变成 0（UFSHCI 规范：这时控制器做完了复位），
+// 再隔 10 毫秒前后各看一次。有一处矛盾就不算停下，不再等它变好。最多约 0.1 秒
+static bool stopped(void) {
+  if (!powered()) return false;
   const uint32_t start = milliseconds();
-  do {
-    delay_us(1000);
-    unconfirmed = host(UFS_REG_HCE) & 1;
-  } while (unconfirmed && milliseconds() - start < STOP_MS);
+  do delay_us(1000);
+  while ((host(UFS_REG_HCE) & 1) && milliseconds() - start < STOP_MS);
+  if (!looks_stopped()) return false;
   delay_us(10000);
-  LOG("storage: hce %x doorbell %x, %s", host(UFS_REG_HCE), host(UFS_REG_UTRLDBR), unconfirmed ? "NOT stopped" : "stopped");
+  return looks_stopped();
+}
+
+// 控制器以后可能还会写这里的缓冲区，而这段内存马上要交给系统，所以把控制器整个停掉。
+// 写进去不等于已经停下，要由 stopped 确认；没有确认时，这段内存不能交给别人。
+// 时钟关着时写不进去，请求也只是暂停：安卓打开时钟以后，它可能接着写内存。所以也算没有停下
+static void disable(void) {
+  if (powered()) {
+    set_host(UFS_REG_UTRLRSR, 0);
+    set_host(UFS_REG_HCE, 0);
+    unconfirmed = !stopped();
+  }
+  LOG("storage: %s", unconfirmed ? "NOT stopped" : "stopped");
 }
 
 // 安卓会重新初始化控制器；iPadOS 依靠引导器留下的链路，这次就不能启动了
@@ -112,10 +137,8 @@ static void reset(void) {
   write32(GCC_UFS, others);
   const uint32_t control = read32(GCC_UFS);
   delay_us(1000);
-  // 版本号读得出来，才说明使能位的 0 是真的读到的
-  const uint32_t version = host(UFS_REG_VER);
-  unconfirmed = (control & 1) || !version || version == UINT32_MAX || (host(UFS_REG_HCE) & 1);
-  LOG("storage: reset %x, version %x hce %x, %s", control, version, host(UFS_REG_HCE), unconfirmed ? "NOT stopped" : "stopped");
+  unconfirmed = (control & 1) || !stopped();
+  LOG("storage: reset %x, %s", control, unconfirmed ? "NOT stopped" : "stopped");
 }
 #endif
 
@@ -218,14 +241,14 @@ bool storage_unconfirmed(void) { return unconfirmed; }
 
 bool storage_force_stop(void) {
   if (unconfirmed) disable();
-#ifndef QEMU_TEST   // QEMU 里没有 GCC
-  if (unconfirmed) reset();
+#ifndef QEMU_TEST
+  if (unconfirmed && powered()) reset();   // Linux 也是开着时钟复位的；时钟关着时，复位以后也无从确认
 #endif
   return !unconfirmed;
 }
 
 enum choice storage_load(void) {
-  if (!adopt()) return CHOICE_NONE;
+  if (dead || !adopt()) return CHOICE_NONE;
   begin();
   uint32_t choice = 0;
   if (!find_place()) LOG("storage: no usable ipados-hashes partition");
