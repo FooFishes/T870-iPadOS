@@ -104,6 +104,9 @@ int smem_partition(const struct smem *s, unsigned index, uint32_t *hosts, uint32
   const uint32_t entry = s->partitions + tableHeader + tableEntry * index, at = get(s, entry);
   *hosts = get(s, entry + 12);
   *size = get(s, entry + 4);
-  *used = at && at <= s->bytes - partitionHeader && !(at & 3) && get(s, at) == partitionMagic ? get(s, at + 12) : 0;
+  /* 别的处理器之间的分区受硬件保护，碰一下就可能使整机停住。Linux 也只读有本机一份的分区 */
+  const unsigned a = *hosts & 0xffff, b = *hosts >> 16;
+  const int ours = a == localHost || b == localHost || (a == SMEM_GLOBAL && b == SMEM_GLOBAL);
+  *used = ours && at && at <= s->bytes - partitionHeader && !(at & 3) && get(s, at) == partitionMagic ? get(s, at + 12) : 0;
   return 1;
 }

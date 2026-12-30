@@ -119,6 +119,10 @@ static void sharedMemory(void) {
   uint32_t hosts, used;
   CHECK(smem_partition(&s, 0, &hosts, &size, &used) && hosts == 3u << 16 && used == 32 + 16 + 344 + 16 + 32);
   CHECK(!smem_partition(&s, 2, &hosts, &size, &used));
+  // 别的处理器之间的分区：只报告表里的内容，不去读分区本身
+  word(total - 4096 + 44, 5 | 3 << 16);
+  CHECK(smem_partition(&s, 0, &hosts, &size, &used) && hosts == (5 | 3u << 16) && size == privateSize && used == 0);
+  word(total - 4096 + 44, 0 | 3 << 16);
   // 损坏的内容
   word(privateAt + 32 + 4, 0xfffffff8);
   CHECK(!smem_find(&s, 3, 478, &at, &size) && smem_allocate(&s, 3, 479, 8, &at) == -3);

@@ -126,11 +126,9 @@ static bool levelIndex(const char *name, uint32_t *address, uint32_t *index, uin
 void logPower(const Facts &facts) {
   if (!openPower()) { LOG("power: no access"); return; }
   uint32_t address, index, level, now = 0, enabled = 0;
+  // 这两路的当前档位不读：Linux 对它们只写不读，不知道电源管理处理器怎样回应
   for (const char *name : rails)
-    if (levelIndex(name, &address, &index, &level)) {
-      const bool ok = rpmh.read(address, &now);
-      LOG("power: %s at %05x, now %x (%s), wanted index %u for level %u", name, address, now, ok ? "read" : "read FAILED", index, level);
-    }
+    if (levelIndex(name, &address, &index, &level)) LOG("power: %s at %05x, wanted index %u for level %u", name, address, index, level);
   command_entry entry;
   if (!facts.sensorSupply) return;
   if (!rpmh.find(sensorRail, &entry)) { LOG("power: %s is not in the command database", sensorRail); return; }
