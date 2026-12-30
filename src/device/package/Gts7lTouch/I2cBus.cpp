@@ -6,24 +6,28 @@
 
 // Gts7lPlatform
 extern "C" void gts7l_clock_vote(uint32_t bits);
+extern "C" void gts7l_clock_vote_second(uint32_t bits);
 extern "C" void gts7l_smmu_lock(void);
 extern "C" void gts7l_smmu_unlock(void);
 
 namespace {
 // 地址写在这里而不在设备树里：上游生成系统用的设备树时，不接受 16 MiB 以下的寄存器地址
-constexpr uint64_t gccClocks = 0x117000, gccCore = 0x123000;
+constexpr uint64_t gccCore = 0x123000;
 struct Clock { const char *name; bool core; unsigned status, vote; };
-constexpr Clock sharedClocks[] = {
-  {"core 2x", true, 0x008, 9}, {"core", true, 0x000, 8}, {"m-ahb", false, 0x004, 6}, {"s-ahb", false, 0x008, 7},
-};
+// 每一组有自己的时钟页、总开关寄存器、SMMU stream 和引脚分区
+struct Group { uint64_t clocks; void (*vote)(uint32_t); uint16_t stream; uint64_t pins; Clock shared[4]; };
+constexpr uint64_t northPins = 0xf900000, southPins = 0xf500000;
+const Group firstGroup = {0x117000, gts7l_clock_vote, 0x5a3, northPins,
+  {{"core 2x", true, 0x008, 9}, {"core", true, 0x000, 8}, {"m-ahb", false, 0x004, 6}, {"s-ahb", false, 0x008, 7}}};
+const Group lastGroup = {0x11e000, gts7l_clock_vote_second, 0x63, southPins,
+  {{"core 2x", true, 0x278, 3}, {"core", true, 0x270, 0}, {"m-ahb", false, 0x004, 2}, {"s-ahb", false, 0x008, 1}}};
+const Group &groupOf(unsigned number) { return number == 2 ? lastGroup : firstGroup; }
 constexpr uint32_t clockOff = 1u << 31, clockHardwareGated = 1u << 1;
 
-// 引脚控制器的北区，每个引脚一页
-constexpr uint64_t pins = 0xf900000;
+// 引脚控制器里每个引脚一页
 enum PinRegister : unsigned { pinControl = 0, pinLevel = 4, pinInterruptConfig = 8, pinInterruptStatus = 12 };
 
 constexpr uint64_t smmuBase = 0x15000000, smmuSize = 0x100000;
-constexpr uint16_t engineStream = 0x5a3;
 
 enum EngineRegister : unsigned {
   forceDefault = 0x20, outputControl = 0x24, clockGating = 0x28, serialClock = 0x48, fifoDisabled = 0x64, firmwareRevision = 0x68,
@@ -44,18 +48,18 @@ constexpr unsigned rxOffset = 2048;                                             
 }  // namespace
 
 // 打开整组公用的时钟，以及 own 指定的一个引擎的时钟
-static bool openGroupClocks(const Clock *own) {
+static bool openGroupClocks(const Group &group, const Clock *own) {
   Registers main, core;
-  bool ok = main.adopt(mapPhysical(gccClocks, 0x1000)) && core.adopt(mapPhysical(gccCore, 0x1000));
+  bool ok = main.adopt(mapPhysical(group.clocks, 0x1000)) && core.adopt(mapPhysical(gccCore, 0x1000));
   auto open = [&](const Clock &c) {
     if (!ok) return;
     uint32_t value = 0;
-    gts7l_clock_vote(1u << c.vote);
+    group.vote(1u << c.vote);
     // 硬件自动开关的时钟空闲时显示为关闭，不用等
     for (int i = 0; i < 200 && ((value = (c.core ? core : main).read(c.status)) & clockOff) && !(value & clockHardwareGated); i++) IODelay(5);
     if ((value & clockOff) && !(value & clockHardwareGated)) { LOG("clock %s did not start (%08x)", c.name, value); ok = false; }
   };
-  for (const Clock &c : sharedClocks) open(c);
+  for (const Clock &c : group.shared) open(c);
   if (own) open(*own);
   main.release(); core.release();
   return ok;
@@ -64,17 +68,18 @@ static bool openGroupClocks(const Clock *own) {
 bool I2cBus::openClocks() {
   Registers main;
   // 时钟源要是 19.2 MHz 的晶振，不分频；引导程序留下的就是这样
-  if (!main.adopt(mapPhysical(gccClocks, 0x1000))) return false;
+  const Group &group = groupOf(settings.group);
+  if (!main.adopt(mapPhysical(group.clocks, 0x1000))) return false;
   const uint32_t source = main.read(settings.sourceConfig);
   main.release();
   if ((source & 0x71f) > 1) { LOG("unexpected clock source %08x", source); return false; }
   const Clock own = {"engine", false, settings.clockStatus, settings.clockVote};
-  return openGroupClocks(&own);
+  return openGroupClocks(group, &own);
 }
 
 // DMA 使用物理地址，引擎的 stream 要不经转换地通过 SMMU。没有登记的 stream 会被拒绝，
 // 这时借用一个已经关闭转换的上下文（UFS 的）给它登记一项
-static bool openStream() {
+static bool openStream(uint16_t engineStream) {
   Registers smmu;
   if (!smmu.adopt(mapPhysical(smmuBase, smmuSize, 0))) return false;
   uint32_t scr0 = smmu.read(0), id1 = smmu.read(0x24), count = smmu.read(0x20) & 0xff, smr[128], s2cr[128];
@@ -113,14 +118,14 @@ static bool openStream() {
 bool I2cBus::configurePins() {
   for (unsigned pin : settings.pins) {
     Registers p;
-    if (!p.adopt(mapPhysical(pins + 0x1000 * pin, 0x1000, 0))) return false;
+    if (!p.adopt(mapPhysical(groupOf(settings.group).pins + 0x1000 * pin, 0x1000, 0))) return false;
     uint32_t before = p.read(pinControl);
     p.write(pinControl, 1u << 2);              // 功能 1（QUP），2 mA，板上有上拉
     LOG("pin %u: %08x -> %08x, level %u", pin, before, p.read(pinControl), p.read(pinLevel) & 1);
     p.release();
   }
   if (settings.interrupt < 0) return true;
-  if (!interruptPin.adopt(mapPhysical(pins + 0x1000 * static_cast<unsigned>(settings.interrupt), 0x1000, 0))) return false;
+  if (!interruptPin.adopt(mapPhysical(northPins + 0x1000 * static_cast<unsigned>(settings.interrupt), 0x1000, 0))) return false;
   interruptPin.write(pinControl, 0);           // 普通输入
   // 只让硬件记住下降沿（RAW_STATUS_EN），不向 CPU 发中断
   interruptPin.write(pinInterruptConfig, (interruptPin.read(pinInterruptConfig) & ~0x1fu) | 1u << 4 | 2u << 2 | 1u << 1);
@@ -131,7 +136,7 @@ bool I2cBus::configurePins() {
 // 供同一组里的蓝牙串口使用
 extern "C" bool gts7l_serial_group_open(void) {
   gts7l_smmu_lock();
-  const bool ok = openGroupClocks(nullptr) && openStream();
+  const bool ok = openGroupClocks(firstGroup, nullptr) && openStream(firstGroup.stream);
   gts7l_smmu_unlock();
   return ok;
 }
@@ -147,7 +152,7 @@ bool I2cBus::prepare() {
   uint32_t revision = engine.read(firmwareRevision);
   LOG("engine %llx firmware %08x, register access %s", settings.engine, revision, engine.read(fifoDisabled) & 1 ? "disabled" : "available");
   if ((revision >> 8 & 0xff) != protocolI2c) { LOG("engine is not configured for I2C"); return false; }
-  return openStream() && configurePins();
+  return openStream(groupOf(settings.group).stream) && configurePins();
 }
 
 bool I2cBus::start() {
@@ -241,8 +246,12 @@ bool I2cBus::transfer(uint8_t address, const uint8_t *out, unsigned outLength, u
   barrier();
   if (!message(address, false, outLength, inLength != 0)) return false;
   if (!inLength) return true;
-  if (!message(address, true, inLength, false)) return false;
+  return receive(address, in, inLength);
+}
+
+bool I2cBus::receive(uint8_t address, uint8_t *in, unsigned length) {
+  if (!length || length > limit || !message(address, true, length, false)) return false;
   barrier();
-  memcpy(in, bytes + rxOffset, inLength);
+  memcpy(in, bytes + rxOffset, length);
   return true;
 }
