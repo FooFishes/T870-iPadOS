@@ -29,7 +29,7 @@ CHECK_ENTITLEMENTS = {'platform-application': True, 'com.apple.private.avfoundat
                       'com.apple.developer.avfoundation.multitasking-camera-access': True}
 FRAMEWORKS = '/System/Library/Frameworks'
 LIBRARIES = {
-    f'{FRAMEWORKS}/CoreFoundation.framework/CoreFoundation': r'CF\w+|kCF\w+|_CFX\w+|__CFConstantStringClassReference',
+    f'{FRAMEWORKS}/CoreFoundation.framework/CoreFoundation': r'CF\w+|kCF\w+|__CFConstantStringClassReference',
     f'{FRAMEWORKS}/CoreGraphics.framework/CoreGraphics': r'CGRect\w+',
     f'{FRAMEWORKS}/CoreMedia.framework/CoreMedia': r'CM\w+',
     f'{FRAMEWORKS}/CoreVideo.framework/CoreVideo': r'CV\w+|kCV\w+',

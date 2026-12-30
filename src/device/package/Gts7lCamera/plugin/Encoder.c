@@ -3,7 +3,8 @@
 //
 // 编码在 mediaserverd 里进行，和本插件同一个进程：VideoToolbox 只在功能开关 SeparateCodecProcess_Encode 打开时才交给 videocodecd，
 // 而 iPadOS 17.7 的 CoreMedia.plist 没有这一项。
-// 外面包一层，有两个原因：记下每帧用时；CMCapture 逐项设置参数，有一项不认识就整个放弃录像，而软件编码器不认识其中几项。
+// 外面包一层，用来选用途、记下每帧用时和结果。参数和错误都原样交给系统：CMCapture 逐项设置参数，被拒绝的只写一行日志，不会因此放弃录像
+// （-[BWVideoCompressorNode _setEncoderCompressionProperties…]），v167 里它设的 8 项也都被接受了，所以没有一项需要隐瞒。
 //
 // 编码器的用途（EncoderUsage）决定它压着多少帧才输出。默认的用途要往后看 12 帧，合计压 19 帧，而它不等输出就把结果记在「正在送进去的那一帧」名下：
 // 前 19 帧没有结果（-8969），后面的画面都比声音晚 0.63 秒，停止时压着的 19 帧丢失（-50）。用途 1 是视频通话用的，每帧送进去就出来。
@@ -12,10 +13,13 @@
 // - 设备树的 /arm-io 有 compatible，由内核里的相机服务加上（CameraService.cpp）。没有时参数只读到一半，它却照样编码。
 // 来源：对 iPadOS 17.7 的 VideoToolbox、VideoProcessing、CMCapture 和 CoreFoundation 的反汇编；0.63 秒由平板上前 19 帧被拒绝推出
 #include "Encoder.h"
+#include "Flow.h"
 #include "Link.h"
+#include "Objc.h"
 #include "Values.h"
 
-enum { AVC = 'avc1', NOT_CREATED = -12903, NOT_SUPPORTED = -12900, NOTHING_YET = -8969, FRAME_DROPPED = 2, PART = 150, CALLS = 1, RECORDINGS = 7 };
+enum { AVC = 'avc1', NOT_CREATED = -12903, NOT_SUPPORTED = -12900, NOTHING_YET = -8969, FRAME_DROPPED = 2, PART = 300, CALLS = 1, RECORDINGS = 7 };
+enum { CANNOT_RECORD = -0x4019 };                // CMCapture 自己在开始录像的函数里也用这个错误码
 
 typedef struct {
   uintptr_t version;
@@ -29,13 +33,14 @@ typedef OSStatus (*create_function)(uint32_t codec, CFAllocatorRef, CMBaseObject
 struct encoder {
   CMBaseObjectRef inner;
   bool quick;                                    // 用途是 1
-  uint32_t frames, dropped, refused, missing;    // missing：按 30 帧算，时间戳之间缺了多少帧
-  uint64_t sum, most;                            // 这一段的用时，微秒
+  uint32_t frames, waiting, refused, dropped;    // 送进去的；其中当时还没有输出的（正常）、被拒绝的、编码器说丢掉的
+  struct rhythm rhythm;                          // 送来之前就缺了的
+  uint64_t sum, most;                            // 这一段每次调用的用时，微秒。不是一帧从送进到出来的时间
   uint32_t part;                                 // 这一段的帧数
-  double last;                                   // 上一帧的时间，秒
 };
 
 static create_function create_inner;
+static bool calls_failed;                        // 用途 1 在这个进程里失败过，以后的录像不再试
 
 static struct encoder *storage(CMBaseObjectRef object) { return CMBaseObjectGetDerivedStorage(object); }
 static const CMBaseClass *base_of(const struct encoder *e) { return CMBaseObjectGetVTable(e->inner)->base; }
@@ -43,8 +48,8 @@ static const EncoderClass *class_of(const struct encoder *e) { return CMBaseObje
 
 static void show(struct encoder *e, const char *when) {
   if (!e->part) return;
-  link_log("encoder: %s, frame %u, last %u took %u us on average, %u at most, %u dropped, %u refused, %u missing", when, e->frames, e->part,
-           (uint32_t)(e->sum / e->part), (uint32_t)e->most, e->dropped, e->refused, e->missing);
+  link_log("encoder: %s, frame %u, last %u calls took %u us on average, %u at most, %u without output yet, %u refused, %u dropped, %u missing, %u us apart", when,
+           e->frames, e->part, (uint32_t)(e->sum / e->part), (uint32_t)e->most, e->waiting, e->refused, e->dropped, e->rhythm.missing, (uint32_t)(e->rhythm.step / 1000));
   e->sum = e->most = e->part = 0;
 }
 
@@ -60,9 +65,12 @@ static OSStatus use(struct encoder *e, int32_t usage) {
 // 用编码器自己的方法查一遍那两个条件，都满足才能换用途
 static bool ready_for_calls(void) {
   CFStringRef key = CFSTR("UnifiedEncoderMode"), domain = CFSTR("com.apple.VideoProcessing");
+  // 登记只在本进程有效的默认值，每个域都会读到。没有公开，所以录像开始时才去找：没有它时还能用默认的用途录像，预览和拍照不受影响
+  void (*register_defaults)(CFDictionaryRef) = (void (*)(CFDictionaryRef))dlsym((void *)-2, "_CFXPreferencesRegisterDefaultValues");
+  if (!register_defaults) { link_error("encoder: the defaults cannot be registered"); return false; }
   CFMutableDictionaryRef values = dictionary();
   put(values, key, number(0));
-  _CFXPreferencesRegisterDefaultValues(values);
+  register_defaults(values);
   CFRelease(values);
   Boolean found = 0;
   const CFIndex mode = CFPreferencesGetAppIntegerValue(key, domain, &found);
@@ -78,31 +86,33 @@ static bool ready_for_calls(void) {
 static OSStatus start(CMBaseObjectRef object, void *session, uint64_t size, CFDictionaryRef attributes) {
   struct encoder *e = storage(object);
   const OSStatus status = class_of(e)->start(e->inner, session, size, attributes);
-  if (!status && ready_for_calls()) use(e, CALLS);
+  if (!status && !__atomic_load_n(&calls_failed, __ATOMIC_RELAXED) && ready_for_calls()) use(e, CALLS);
   link_log("encoder: %ux%u in %s, process %d -> %d", (uint32_t)size, (uint32_t)(size >> 32), getprogname(), getpid(), (int)status);
   return status;
 }
 
 static OSStatus encode(CMBaseObjectRef object, void *frame, CVPixelBufferRef picture, CMTime at, CMTime duration, CFDictionaryRef options, uint32_t *flags) {
   struct encoder *e = storage(object);
-  uint32_t own = 0;
-  if (!flags) flags = &own;
+  uint32_t result = 0;
   const uint64_t begin = mach_absolute_time();
-  OSStatus status = class_of(e)->encode(e->inner, frame, picture, at, duration, options, flags);
-  if (status && status != NOTHING_YET && e->quick && !e->frames) {   // 参数在第一帧才生效。失败时退回默认的用途：声音和画面差半秒，但能录
-    link_log("encoder: usage %d failed on the first frame (%d)", CALLS, (int)status);
-    if (!use(e, RECORDINGS)) status = class_of(e)->encode(e->inner, frame, picture, at, duration, options, flags);
-  }
+  const OSStatus status = class_of(e)->encode(e->inner, frame, picture, at, duration, options, &result);
   const uint64_t took = microseconds(mach_absolute_time() - begin);
-  const double now = at.timescale ? (double)at.value / at.timescale : 0;
-  if (e->frames && now > e->last + 0.05) e->missing += (uint32_t)((now - e->last) * 30 + 0.5) - 1;
-  e->last = now;
+  if (flags) *flags = result;
+  // 参数在第一帧才生效。用途 1 失败时，后面的帧退回默认的用途：声音和画面差半秒，但能录。
+  // 这一帧不再送一次：不知道编码器有没有收下它，送两次可能使它在录像里出现两次。暂时没有输出（NOTHING_YET）不是失败
+  if (status && status != NOTHING_YET && e->quick && !e->frames) {
+    __atomic_store_n(&calls_failed, true, __ATOMIC_RELAXED);
+    link_error("encoder: usage %d FAILED on the first frame (%d), the frame is lost", CALLS, (int)status);
+    use(e, RECORDINGS);
+  }
+  if (at.timescale) rhythm_add(&e->rhythm, (int64_t)((double)at.value / at.timescale * 1e9));
   e->frames++;
   e->part++;
   e->sum += took;
   if (took > e->most) e->most = took;
-  if (status) { e->refused++; link_log(status == NOTHING_YET ? "encoder: no output for a frame (%d)" : "encoder: frame refused (%d)", (int)status); }
-  if (*flags & FRAME_DROPPED) e->dropped++;
+  if (status == NOTHING_YET) e->waiting++;
+  else if (status) { e->refused++; link_error("encoder: frame refused (%d)", (int)status); }
+  if (result & FRAME_DROPPED) e->dropped++;
   if (e->frames == 1 || e->part >= PART) show(e, "running");
   return status;
 }
@@ -132,8 +142,14 @@ static OSStatus set(CMBaseObjectRef object, CFStringRef key, CFTypeRef value) {
   char name[80], text[120];
   text_of(key, name, sizeof(name));
   text_of(value, text, sizeof(text));
-  link_log("encoder: %s = %s%s", name, text, status == NOT_SUPPORTED ? ", not known to it" : status ? ", refused" : "");
-  return 0;                                      // 见文件开头
+  if (status) link_error("encoder: %s = %s NOT accepted (%d)", name, text, (int)status);
+  else link_log("encoder: %s = %s", name, text);
+  if (!status && CFEqual(key, CFSTR("EncoderUsage"))) {      // 系统自己选了用途
+    int32_t usage = 0;
+    if (value && CFGetTypeID(value) == CFNumberGetTypeID()) CFNumberGetValue(value, kCFNumberSInt32Type, &usage);
+    e->quick = usage == CALLS;
+  }
+  return status;
 }
 
 static OSStatus invalidate(CMBaseObjectRef object) {
@@ -167,19 +183,32 @@ static OSStatus create(uint32_t codec, CFAllocatorRef allocator, CMBaseObjectRef
   return 0;
 }
 
-void encoder_start(void) {
-  if (!link_info()->video) return;
+static bool register_encoder(void) {
+  if (!link_info()->video) { link_log("recording is off (gts7l-camera-video)"); return false; }
   void *library = dlopen("/System/Library/PrivateFrameworks/VideoProcessing.framework/VideoProcessing", 1);
   create_inner = library ? (create_function)dlsym(library, "H264VideoEncoder_CreateInstance") : NULL;
-  if (!create_inner) { link_log("the software encoder was not found"); return; }
-  CFMutableDictionaryRef about = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-  const int32_t rating = 100;
-  CFNumberRef number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &rating);
-  CFDictionarySetValue(about, CFSTR("VTRating"), number);
+  if (!create_inner) { link_error("the software encoder was not found"); return false; }
+  CFMutableDictionaryRef about = dictionary();
+  put(about, CFSTR("VTRating"), number(100));
   CFDictionarySetValue(about, CFSTR("VTIsHardwareAccelerated"), kCFBooleanFalse);
   CFDictionarySetValue(about, CFSTR("CMClassImplementationID"), CFSTR("org.t870.h264"));
   const OSStatus status = VTRegisterVideoEncoderWithInfo(AVC, about, create);
-  link_log("software H.264 encoder registered (%d)", (int)status);
-  CFRelease(number);
+  link_error("software H.264 encoder registered (%d)", (int)status);
   CFRelease(about);
+  return !status;
+}
+
+// 编码失败时 CMCapture 只写日志，录像照样进行，最后得到一个空的文件。所以没有编码器时，在开始那一步就返回错误，应用会马上得知录像失败
+// （_captureSession_fileStartRecording 收到错误后发出 DidStopRecording，带着这个错误）
+static int refuse_recording(object self, selector name) {
+  (void)self; (void)name;
+  link_error("recording REFUSED: there is no encoder");
+  return CANNOT_RECORD;
+}
+
+void encoder_start(void) {
+  if (register_encoder()) return;
+  void *old;
+  if (!replace_method("BWFileCoordinatorNode", "startRecordingWithSettings:videoSettings:maxFrameRate:stopAtPTS:startAfterPTS:", (void *)refuse_recording, &old))
+    link_error("recordings cannot be refused, they will be EMPTY");
 }

@@ -43,6 +43,7 @@ unsigned long CFGetTypeID(CFTypeRef);
 unsigned long CFHash(CFTypeRef);
 CFStringRef CFCopyDescription(CFTypeRef);
 Boolean CFStringGetCString(CFStringRef, char *, CFIndex, uint32_t);
+Boolean CFStringHasPrefix(CFStringRef, CFStringRef prefix);
 unsigned long CFDictionaryGetTypeID(void);
 unsigned long CFStringGetTypeID(void);
 CFMutableDictionaryRef CFDictionaryCreateMutable(CFAllocatorRef, CFIndex, const struct CFCallBacks *, const struct CFCallBacks *);
@@ -58,7 +59,6 @@ CFIndex CFArrayGetCount(CFArrayRef);
 CFTypeRef CFArrayGetValueAtIndex(CFArrayRef, CFIndex);
 CFNumberRef CFNumberCreate(CFAllocatorRef, CFIndex, const void *);
 CFIndex CFPreferencesGetAppIntegerValue(CFStringRef key, CFStringRef domain, Boolean *found);
-void _CFXPreferencesRegisterDefaultValues(CFDictionaryRef);     // 没有公开。登记只在本进程有效的默认值，每个域都会读到
 Boolean CFNumberGetValue(CFNumberRef, CFIndex, void *);
 Boolean CFBooleanGetValue(CFBooleanRef);
 unsigned long CFNumberGetTypeID(void);
