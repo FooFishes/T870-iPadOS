@@ -291,7 +291,7 @@ namespace {
 enum class Stage { looking, found, ready, absent };
 struct Sensor {
   const char *type;
-  int kind;                                    // Gts7lMotion 的种类
+  int kind;                                    // Gts7lMotion 的种类，-1 表示只在测试时读，不交给系统
   uint32_t testHertz, port;                    // 测试时没有程序需要也用这个采样率
   bool onChange;                               // 有变化时才报告，采样率只表示开着
   Stage stage;
@@ -303,7 +303,11 @@ struct Sensor {
 Sensor sensors[] = {
   {"accel", 0, 50, 0x4001, false, Stage::looking, {}, 0, 0, 0, {}}, {"gyro", 1, 50, 0x4002, false, Stage::looking, {}, 0, 0, 0, {}},
   {"mag", 2, 25, 0x4003, false, Stage::looking, {}, 0, 0, 0, {}}, {"ambient_light", 3, 5, 0x4004, true, Stage::looking, {}, 0, 0, 0, {}},
+  {"ambient_light_sub", -1, 5, 0x4005, true, Stage::looking, {}, 0, 0, 0, {}},
 };
+// 光线传感器 VEML3235（主、副两颗）的三个数：照度（勒克斯，舍去小数），ALS 通道和 WHITE 通道的原始计数（0x05、0x04 号寄存器）。
+// 照度由固件用两个通道算出，已经考虑增益，没有扣除屏幕的光。采样间隔由固件决定，约三分之一秒，没有变化也会报告
+constexpr unsigned sensorCount = sizeof sensors / sizeof sensors[0];
 Link *sensorLink;
 struct qrtr_service sensorService;
 uint32_t transaction;
@@ -328,7 +332,11 @@ void onEvent(void *context, const sensor_event *event) {
     struct sensor_sample sample;
     if (!sensor_sample(event->payload, event->bytes, &sample)) { s.errors++; return; }
     const uint32_t value[3] = {sample.bits[0], sample.count > 1 ? sample.bits[1] : 0, sample.count > 2 ? sample.bits[2] : 0};
-    gts7l_motion_sample(s.kind, value, sensor_time(&sensorClock, mach_absolute_time(), event->ticks));
+    const uint64_t time = sensor_time(&sensorClock, mach_absolute_time(), event->ticks);
+    if (s.kind >= 0) gts7l_motion_sample(s.kind, value, time);
+    // 光线变化超过八分之一时马上写进日志，可以和屏幕的变化对照
+    const int32_t before = sensor_milli(s.last.bits[1]), now = sensor_milli(value[1]), change = now > before ? now - before : before - now;
+    if (detailed && s.onChange && s.samples && change > before / 8) LOG("sensors: %s changed: %d %d %d /1000", s.type, sensor_milli(value[0]), now, sensor_milli(value[2]));
     s.last = sample;
     if (!s.samples++) LOG("sensors: %s: first sample %d %d %d /1000", s.type, sensor_milli(value[0]), sensor_milli(value[1]), sensor_milli(value[2]));
     return;
@@ -365,7 +373,7 @@ void onPacket(void *context, const struct qrtr_packet *packet) {
 
 // 系统的要求随时会变，每秒看一次。没有程序需要时让传感器停下，它和 SLPI 都可以休息
 void adjust(Sensor &s) {
-  uint32_t wanted = sensor_hertz(gts7l_motion_interval(s.kind));
+  uint32_t wanted = s.kind < 0 ? 0 : sensor_hertz(gts7l_motion_interval(s.kind));
   if (wanted ? s.onChange : detailed) wanted = s.testHertz;
   if (wanted == s.hertz) return;
   uint8_t payload[8];
@@ -386,9 +394,10 @@ void look(void *, wait_result_t) {
   logSensorSupply("with the sensor service");
   for (Sensor &s : sensors) sensorLink->listen(s.port, onPacket, &s);
   uint8_t payload[64];
-  uint32_t shown[4] = {};
+  uint32_t shown[sensorCount] = {};
   for (unsigned second = 0;; second++) {
     for (Sensor &s : sensors) {
+      if (s.kind < 0 && !detailed) continue;
       // 刚启动时传感器还没有就绪，隔几秒再问，一分钟后放弃
       if (s.stage == Stage::looking && second % 5 == 0) {
         if (second < 60) { if (!ask(s, sensor_directory, SENSOR_FIND_REQUEST, payload, sensor_find_payload(payload, sizeof payload, s.type))) LOG("sensors: cannot ask for %s", s.type); }
@@ -397,7 +406,7 @@ void look(void *, wait_result_t) {
       if (s.stage == Stage::found && ask(s, s.id, SENSOR_ATTRIBUTES_REQUEST, nullptr, 0)) s.stage = Stage::ready;
       if (s.stage == Stage::ready) adjust(s);
     }
-    for (unsigned i = 0; detailed && i < 4; i++) {
+    for (unsigned i = 0; detailed && i < sensorCount; i++) {
       const Sensor &s = sensors[i];
       if (s.samples == shown[i]) continue;
       LOG("sensors: %s %d %d %d /1000, status %u, %u samples (+%u), %u errors", s.type, sensor_milli(s.last.bits[0]), s.last.count > 1 ? sensor_milli(s.last.bits[1]) : 0,

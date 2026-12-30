@@ -29,7 +29,7 @@ using namespace dsp;
 namespace {
 constexpr unsigned localHost = 0;
 constexpr uint32_t pipeDescriptor = 478, pipeOut = 479, pipeIn = 480, pipeBytes = 16384;   // 公共内存里的编号（qcom_glink_smem.c）
-constexpr uint32_t statePort = 0x4010, locatorPort = 0x4020;     // 我们在消息网络里的端口，传感器用 0x4001 到 0x4004
+constexpr uint32_t statePort = 0x4010, locatorPort = 0x4020;     // 我们在消息网络里的端口，传感器用 0x4001 到 0x4005
 constexpr uint32_t errorLog = 611;            // SLPI 固件在初始化的第 1 组里建立，出错时把经过写在里面
 }
 
