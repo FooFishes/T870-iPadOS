@@ -277,6 +277,15 @@ static void test_pick(void)
   pick = (struct audio_pick){0};
   assert(!half_second(&pick, 4, 15) && pick.channel == 0);
   assert(half_second(&pick, 0, 15) && pick.channel == 1);
+  // v167，增益 1 dB：两只都在工作，底噪只有 0.9，不能当成没有声音
+  pick = (struct audio_pick){0};
+  int16_t quiet[480 * AUDIO_CHANNELS];
+  for (int i = 0; i < 480; i++) { quiet[2 * i] = (int16_t)(i % 5 == 4 ? 0 : i & 1 ? 1 : -1); quiet[2 * i + 1] = i & 1 ? 1 : -1; }
+  for (int k = 0; k < 50; k++) assert(!audio_pick_update(&pick, quiet, 480));
+  assert(pick.channel == 0);
+  for (int i = 0; i < 480; i++) quiet[2 * i] = 0;
+  for (int k = 0; k < 50; k++) audio_pick_update(&pick, quiet, 480);
+  assert(pick.channel == 1);
   // 换过以后交给系统的是另一路
   static int16_t ring[AUDIO_RING_FRAMES];
   const int16_t samples[6] = {1, -1, 2, -2, 3, -3};

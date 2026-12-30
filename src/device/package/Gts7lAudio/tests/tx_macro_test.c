@@ -52,8 +52,10 @@ int main(void)
       assert(at(base) == 0x24 && at(base + 4) == 0xB0 && at(base + 0xC) == 1 && at(base + 0x18) == 1);
     }
     // 增益和测试用的停时钟都只影响自己那一只麦克风
-    run(&mic_codec_stock_gain[1], 1, 0);
-    assert(at(TX_MACRO_BASE + 0x40C) == 1 && at(TX_MACRO_BASE + 0x48C) == 1);
+    run(&mic_codec_test_gain[1], 1, 0);
+    assert(at(TX_MACRO_BASE + 0x40C) == 1 && at(TX_MACRO_BASE + 0x48C) == 18);
+    run(mic_codec_test_gain, 2, 0);
+    assert(at(TX_MACRO_BASE + 0x40C) == 18 && at(TX_MACRO_BASE + 0x48C) == 18);
     run(mic_codec_gain, 2, 0);
     assert(at(TX_MACRO_BASE + 0x40C) == 1 && at(TX_MACRO_BASE + 0x48C) == 1);
     run(&mic_codec_other_edge, 1, 0);

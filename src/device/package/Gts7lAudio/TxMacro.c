@@ -13,8 +13,7 @@ enum { PIN_SETUP = 0x3FF, PIN_MICROPHONE = 1 << 2, PIN_OUTPUT = 1 << 9, PIN_HIGH
 enum { PATH_CONTROL = 0x00, PATH_SETUP = 0x04, VOLUME = 0x0C, FILTER_GATE = 0x18 };
 enum { RATE_48K = 4, MUTE = 1 << 4, CLOCK = 1 << 5, FROM_DIGITAL = 1 << 7, HIGH_PASS = 3 << 5, HIGH_PASS_75 = 1 << 5, HIGH_PASS_150 = 2 << 5 };
 // 麦克风的时钟：第 0 位开关，第 1 到 3 位分频（2 是除以 4，9.6 MHz / 4 = 2.4 MHz，与设备树的 tx-dmic-sample-rate 相同）
-// 18 dB 时贴近轻声说话就会顶到上限（v140），系统自己还会再放大约 12 dB，所以用原厂的值
-enum { STOCK_GAIN = 1, GAIN = STOCK_GAIN };   // dB，寄存器是有符号的 8 位，-84 到 40
+enum { GAIN = 1, TEST_GAIN = 18 };            // dB，寄存器是有符号的 8 位，-84 到 40。为什么是 1 见 TxMacro.h
 enum { MIC_CLOCK_ON = 1, MIC_CLOCK_DIVIDE = 7 << 1, MIC_CLOCK_BY_4 = 2 << 1 };
 
 // 声音刚开始时先用较高的滤波频率，直流分量消失得快，稳定后再降到 75 Hz
@@ -60,8 +59,8 @@ const struct codec_write mic_codec_stop[] = {
 };
 const uint32_t mic_codec_stop_count = COUNT(mic_codec_stop);
 
-const struct codec_write mic_codec_stock_gain[2] = {{DECODER(0, VOLUME), 0xFF, STOCK_GAIN, 0}, {DECODER(1, VOLUME), 0xFF, STOCK_GAIN, 0}};
 const struct codec_write mic_codec_gain[2] = {{DECODER(0, VOLUME), 0xFF, GAIN, 0}, {DECODER(1, VOLUME), 0xFF, GAIN, 0}};
+const struct codec_write mic_codec_test_gain[2] = {{DECODER(0, VOLUME), 0xFF, TEST_GAIN, 0}, {DECODER(1, VOLUME), 0xFF, TEST_GAIN, 0}};
 const struct codec_write mic_codec_silence[2] = {{VA(0x84), MIC_CLOCK_ON, 0, 0}, {VA(0x88), MIC_CLOCK_ON, 0, 0}};
 
 const struct codec_write mic_codec_other_edge = {TX(0x100), 0xF0, 1 << 4, 0}, mic_codec_main_edge = {TX(0x100), 0xF0, 2 << 4, 0};

@@ -64,10 +64,11 @@ int32_t audio_level_mean(const struct audio_level *level, uint32_t channel);
 uint32_t audio_level_rms10(const struct audio_level *level, uint32_t channel);
 
 // 选哪一路交给系统。先用主麦克风；每半秒看一次，正在用的那一路没有声音而另一路有，就换过去。
-// v133 和 v134 实测（18 dB，安静的房间）：工作的麦克风有 9 以上的底噪；没有工作的那一路，开头一秒有启动时的响声，
-// 均方根 0.4 到 2.7，之后一直是 0。所以第一次录音可能要到约 1 秒才换过去，在那之前交给系统的几乎是静音
+// 界限随增益而变，现在的 0.5 对应 1 dB。安静的房间里实测：工作的麦克风 0.9 到 2.0，没有供电或停了时钟的 0.0 到 0.1（v167）；
+// 没有工作的那一路，开头一秒有启动时的响声，18 dB 时是 0.4 到 2.7（v133、v134），1 dB 时应当是它的七分之一。
+// 界限曾经是 1.0，那是 18 dB 时定的，1 dB 时工作着的主麦克风会被当成没有声音（v167）
 #define AUDIO_PICK_FRAMES 24000u
-#define AUDIO_SILENT_RMS10 10u
+#define AUDIO_SILENT_RMS10 5u
 struct audio_pick { uint32_t channel; struct audio_level level; };
 // 返回 true 表示刚刚换了一路
 bool audio_pick_update(struct audio_pick *pick, const int16_t *samples, uint32_t frames);

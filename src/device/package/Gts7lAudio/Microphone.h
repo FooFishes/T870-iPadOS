@@ -15,7 +15,8 @@ typedef void (*MicSink)(void *context, const int16_t *samples, uint32_t frames);
 //   4 读引脚和时钟寄存器，不写
 //   5 设置引脚、麦克风时钟和解调器，读回，再关闭
 //   6 启动 ADSP 的音频端口，再停止
-//   7 录 10 秒，每秒在日志里记一次音量，第 2 秒之后打开主麦克风的供电作对比。不经过 iPadOS
+//   7 用真正的麦克风录 10 秒，内核自己量音量，每秒记在日志里，第 2 秒之后打开主麦克风的供电作对比，再改变增益、停掉时钟各量一次。
+//     不经过 iPadOS，也不是测试音；测试音是另一个参数 gts7l-audio=1（Gts7lAudio.cpp）
 //   8 交给 iPadOS
 bool mic_prepare(uint32_t level, MicSink sink, void *context);
 

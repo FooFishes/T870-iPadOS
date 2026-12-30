@@ -25,12 +25,11 @@ struct codec_write { uint32_t address, mask, value, wait; };
 extern const struct codec_write mic_codec_start[], mic_codec_stop[];
 extern const uint32_t mic_codec_start_count, mic_codec_stop_count;
 
-// 解调器的增益，每只麦克风一条，录音时可以随时写。原厂录音用 1 dB，再由软件放大；我们没有那一层，
-// 所以用 18 dB，这是 mixer_paths.xml 开头的默认值，在采访录音的 13 dB 和语音识别的 29 dB 之间。
-// 1 dB 时安静的房间里最大值是 13 到 50，敲边框是 6000；说话的音量还没有在平板上量过。
-// iPadOS 自己还会放大：安静的环境声约 28 dB，最大值 8000 的测试音约 12 dB，后者在文件里已经接近满幅（v137、v139）。
-// 所以说话时这里的最大值最好不超过 4000
-extern const struct codec_write mic_codec_stock_gain[2], mic_codec_gain[2];
+// 解调器的增益，每只麦克风一条，录音时可以随时写。mic_codec_gain 是平时用的 1 dB，也是原厂录音用的值，mic_codec_start 里已经写好。
+// 曾经用过 mixer_paths.xml 开头的默认值 18 dB：iPadOS 自己还会放大，安静的环境声约 28 dB，最大值 8000 的测试音约 12 dB（v137、v139），
+// 贴近轻声说话就顶到上限（v140），用户也觉得太响。1 dB 时安静的房间里均方根是 1 到 2，最大值 13 到 50，敲边框是 6000。
+// mic_codec_test_gain 就是那个 18 dB，只在自检里用（Microphone.cpp 的 rehearse）：底噪应当随它变大，说明数据确实来自解调器
+extern const struct codec_write mic_codec_gain[2], mic_codec_test_gain[2];
 // 测试用：停止第 n 只麦克风的时钟。真的麦克风随即没有声音，另一只不受影响
 extern const struct codec_write mic_codec_silence[2];
 // 测试用：解调器 0 改听同一条数据线上的 DMIC0（时钟的另一个边沿），再改回 DMIC1
