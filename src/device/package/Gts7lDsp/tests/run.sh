@@ -12,19 +12,27 @@ memory() { build memory dsp_memory_test.c ../DspImage.c ../SharedMemory.c ../Smp
 glink() { build glink dsp_glink_test.c ../Glink.c; "$OUT/glink"; }
 message() { build message dsp_message_test.c ../Qrtr.c ../ProcessState.c ../SensorMessages.c ../SensorControl.c; "$OUT/message"; }
 calls() { build calls dsp_calls_test.c ../FastRpc.c ../DspFiles.c ../RemoteCalls.c; "$OUT/calls"; }
-# 启动顺序：把驱动复制到一个假的源码目录里，内核的头文件换成 start_fakes.h
+# 整个驱动文件：复制到一个假的源码目录里，内核的头文件换成参数里的那一个
+fake() {
+  local source=$1 header=$2 name; shift 2
+  mkdir -p "$OUT/$source/Gts7lDsp"
+  cp "../$source" ../*.h "$OUT/$source/Gts7lDsp/"
+  for name in "$@"; do mkdir -p "$OUT/$source/$(dirname "$name")"; echo "#include \"$header\"" > "$OUT/$source/$name"; done
+}
+driver() { local tree=$OUT/$1 out=$2 test=$3; shift 3; g++ -std=gnu++20 -Wall -Wextra -Werror -Wno-missing-field-initializers -O1 -g -pthread -I. -I"$tree" "$test" "$tree/Gts7lDsp/${tree##*/}" "$@" -o "$OUT/$out"; }
 start() {
-  local tree=$OUT/tree header
-  mkdir -p "$tree/Gts7lDsp"
-  cp ../Gts7lDsp.cpp ../*.h "$tree/Gts7lDsp/"
-  for header in Common/Registers.h kern/thread.h pexpert/pexpert.h; do
-    mkdir -p "$tree/$(dirname $header)"
-    echo '#include "start_fakes.h"' > "$tree/$header"
-  done
-  g++ -std=gnu++20 -Wall -Wextra -Werror -Wno-missing-field-initializers -O1 -g -fsanitize=thread -pthread -I. -I"$tree" -I"$tree/Gts7lDsp" dsp_start_test.cpp "$tree/Gts7lDsp/Gts7lDsp.cpp" -o "$OUT/start"
+  fake Gts7lDsp.cpp start_fakes.h Common/Registers.h kern/thread.h pexpert/pexpert.h
+  driver Gts7lDsp.cpp start dsp_start_test.cpp -I"$OUT/Gts7lDsp.cpp/Gts7lDsp" -fsanitize=thread
   local which; for which in 0 1 2; do "$OUT/start" $which; done
 }
-PARTS=(memory glink message calls start)
+sensors() {
+  local part parts=()
+  fake DspSensors.cpp sensors_fakes.h Common/SmmuBank.h kern/thread.h kern/clock.h IOKit/IOBufferMemoryDescriptor.h
+  for part in Qrtr SensorMessages SensorControl FastRpc DspFiles RemoteCalls; do gcc -std=c11 -O1 -g -fsanitize=address,undefined -c "../$part.c" -o "$OUT/$part.o"; parts+=("$OUT/$part.o"); done
+  driver DspSensors.cpp sensors dsp_sensors_test.cpp "${parts[@]}" -fsanitize=address,undefined
+  "$OUT/sensors"
+}
+PARTS=(memory glink message calls start sensors)
 RESULT=0
 for part in "${PARTS[@]}"; do (set -e; "$part") || { echo "$part: FAILED"; RESULT=1; }; done
 exit $RESULT
