@@ -1,4 +1,5 @@
-// gcc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined tests/camera-logic-test.c CameraLogic.c Pattern.c -o /tmp/t && /tmp/t
+// gcc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined tests/camera-logic-test.c CameraLogic.c Pattern.c -lm -o /tmp/t && /tmp/t
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,6 +9,61 @@
 
 static int failures;
 #define CHECK(what) do { if (!(what)) { printf("FAILED line %d: %s\n", __LINE__, #what); failures++; } } while (0)
+
+static uint32_t pixel(const uint8_t *data, uint32_t row, uint32_t x, uint32_t y) {
+  const uint8_t *p = data + y * row + x / 4 * 5;
+  return (uint32_t)p[x % 4] << 2 | (p[4] >> 2 * (x % 4) & 3);
+}
+
+// 噪点：同一个种子每次相同，每帧不同；平均值不变，大小符合要求；不越界，也不碰一行末尾的空余字节
+static void check_noise(void) {
+  enum { width = 960, height = 720, row = 1216 };
+  static struct pattern_noise n, again;
+  noise_setup(&n, 64, NOISE_READ, NOISE_LIGHT, 870);
+  noise_setup(&again, 64, NOISE_READ, NOISE_LIGHT, 870);
+  CHECK(!memcmp(&n, &again, sizeof(n)));
+  noise_setup(&again, 64, NOISE_READ, NOISE_LIGHT, 871);
+  CHECK(memcmp(n.sample, again.sample, sizeof(n.sample)) && !memcmp(n.strength, again.strength, sizeof(n.strength)));
+  const struct pattern_format f = {width, height, row, CAMERA_GRBG, 64};
+  uint8_t *a = malloc(row * height), *b = malloc(row * height);
+  for (uint32_t level = 0; level < 1024; level += 93) {                // 整个画面是同一个值，看加上噪点之后的平均和方差
+    for (uint32_t y = 0; y < height; y++)
+      for (uint32_t x = 0; x < row; x++)
+        a[y * row + x] = x >= width / 4 * 5 ? 0xee : x % 5 < 4 ? (uint8_t)(level >> 2) : (uint8_t)((level & 3) * 0x55);
+    memcpy(b, a, row * height);
+    noise_add(&n, &f, 7, a);
+    noise_add(&n, &f, 7, b);
+    CHECK(!memcmp(a, b, row * height));
+    noise_add(&n, &f, 8, b);
+    CHECK(memcmp(a, b, row * height));
+    double sum = 0, squares = 0;
+    int spare = 0;
+    for (uint32_t y = 0; y < height; y++) {
+      for (uint32_t x = width / 4 * 5; x < row; x++) spare += a[y * row + x] != 0xee;
+      for (uint32_t x = 0; x < width; x++) {
+        const double v = pixel(a, row, x, y);
+        sum += v;
+        squares += v * v;
+      }
+    }
+    CHECK(!spare);
+    const double mean = sum / (width * height), variance = squares / (width * height) - mean * mean;
+    const double wanted = NOISE_READ + NOISE_LIGHT * (double)(level > 64 ? level - 64 : 0), room = 4 * sqrt(wanted);
+    if (level > room && level + room < 1023) {                         // 两端会被截掉一部分，不能这样比
+      CHECK(fabs(mean - level) < 0.5);
+      CHECK(variance > wanted * 0.97 && variance < wanted * 1.03);
+    }
+  }
+  // 彩条加上噪点：相邻同色像素平均相差 1.128 倍标准差，所以 detail 会从几乎为 0 变得很大
+  pattern_draw(&f, 3, 110, a);
+  const struct raw_summary clean = raw_look(a, width, height, row);
+  noise_add(&n, &f, 3, a);
+  const struct raw_summary noisy = raw_look(a, width, height, row);
+  printf("noise: detail %u before, %u after, means %u %u and %u %u\n", clean.detail, noisy.detail, clean.mean[0], clean.mean[1], noisy.mean[0], noisy.mean[1]);
+  CHECK(clean.detail < 40 && noisy.detail > 400 && noisy.detail < 900);
+  free(a);
+  free(b);
+}
 
 int main(void) {
   uint32_t w[CCI_WORDS] = {0};
@@ -56,6 +112,7 @@ int main(void) {
     CHECK(s.detail == (sharp ? 640 : 0) && s.mean[0] == (sharp ? 544 : 512));
   }
   free(data);
+  check_noise();
   puts(failures ? "FAILED" : "all checks passed");
   return failures != 0;
 }
