@@ -1,12 +1,18 @@
-// 用模拟的显示控制器、显示组件和插件运行真正的 Scanout.cpp。屏幕正在读的内存不能让 GPU 写，组件没有收下的画面不能显示。
+// 用模拟的显示控制器、SMMU、显示组件和插件运行真正的 Scanout.cpp 和 DisplayMemory.cpp。屏幕正在读的内存不能让 GPU 写，
+// 也不能还给系统；组件没有收下的画面不能显示。
 // 时间只在驱动等待和测试推进时前进。编译方法见 run.sh
 #include <cstdlib>
 #include <map>
+#include <set>
+#include <vector>
 #include "KernelFake.h"
 // 电脑上没有这条屏障指令，去掉
 #define __asm__ if (0) asm
 #include "../Scanout.cpp"
 #undef __asm__
+
+extern "C" uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
+extern "C" void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) __attribute__((weak));
 
 namespace {
 unsigned checks, failures;
@@ -18,9 +24,24 @@ constexpr uint32_t panelLines = 2594;
 uint32_t registers[controllerBytes / 4], bootMode;
 uint32_t &reg(uint32_t offset) { return registers[offset / 4]; }
 
+// 模拟的 SMMU：按最近一次同步成功时的映射表取数
+constexpr uint64_t pool = 0xd0000000, tableWords = 0x80000 / 8;
+uint64_t tables[tableWords];
+struct Smmu {
+  std::vector<uint64_t> used;
+  bool broken, damage;                           // 同步失败；失败的同时映射表里坏了一项
+  uint64_t *leaf(uint64_t *from, uint64_t at) {
+    uint64_t table = 0;
+    for (const unsigned shift : {30u, 21u}) table = ((from[table * 512 + (at >> shift & 511)] & 0xfffffffff000) - pool) / 4096;
+    return from + table * 512 + (at >> 12 & 511);
+  }
+  uint64_t translate(uint64_t at) { return used.empty() ? at : (*leaf(used.data(), at) & 0xfffffffff000) + (at & 4095); }
+} smmu;
+
 // 模拟的面板和控制器：每次刷新时，如果提交过，就换到寄存器里的地址
 struct Panel {
-  uint64_t now, spun, scanning, writing, refreshes, overwritten;
+  uint64_t now, spun, scanning, writing, refreshes, overwritten, dangling;
+  std::set<uint64_t> released;                   // 已经还给系统的内存
   std::map<uint64_t, uint64_t> content;          // 每块内存里是第几帧
   uint64_t onScreen;                             // 屏幕上是第几帧
   uint32_t changes;                              // 换过几次画面
@@ -42,13 +63,14 @@ struct Panel {
     gap = now / period - changedAt;
     changedAt = now / period;
   }
+  void look() { overwritten += writing && writing == scanning; dangling += released.count(smmu.translate(scanning)); }
   void advance(uint64_t ns) {
     for (const uint64_t end = now + ns; now < end;) {
       const uint64_t next = (now / period + 1) * period;
-      overwritten += writing && writing == scanning;
+      look();
       now = next < end ? next : end;
       if (now == next) refresh();
-      overwritten += writing && writing == scanning;
+      look();
     }
     place();
   }
@@ -63,6 +85,25 @@ struct Component {
 int display;
 const NativeDpuBackendOps *ops;
 uint64_t newest;                                 // 最近画好的一帧
+uint64_t surface[4], nextSurface;                // 每个窗口里的画面在哪里
+
+// 组件把另一块画面放进这个窗口：先放开原来的，再映射新的。返回窗口能不能用
+bool replace(unsigned slot) {
+  const uint64_t old = surface[slot];
+  if (old) {
+    if (native_dpu_set_scanout_slot) native_dpu_set_scanout_slot(slot, 0);
+    lcd.released.insert(old);
+    lcd.look();
+  }
+  surface[slot] = 0;
+  uint64_t pages[4000];
+  const uint64_t to = 0x880000000 + nextSurface++ % 64 * 0x2000000;
+  lcd.released.erase(to);
+  for (unsigned i = 0; i < 4000; i++) pages[i] = to + i * 4096;
+  if (native_ufs_dpu_map(slot, pages, 4000) != window[slot]) { lcd.released.insert(to); return false; }
+  surface[slot] = to;
+  return true;
+}
 
 void boot(uint32_t mode) {
   lcd = {};
@@ -85,8 +126,11 @@ void boot(uint32_t mode) {
   reg(panel + kPanelFrame) = 1000 * panelLines;
   lcd.scanning = base;
   bootMode = mode;
+  smmu = {};
+  memset(surface, 0, sizeof surface);
   gts7l_scanout_start(base, 6400, 2560);
   check(active && (mode < 3 || (direct && ops)), "启动");
+  for (unsigned i = 0; i < 4 && mode == 3; i++) check(replace(i), "映射窗口");
 }
 
 // 组件交出一帧，由插件复制。返回组件有没有收到结果
@@ -191,13 +235,13 @@ void replaced() {
   settleAll();
   lcd.advance(ms);
   for (unsigned i = 1; i < 4; i++) present(window[i]);
-  check(gts7l_scanout_reading(window[0]), "屏幕还在读原来的画面");
-  check(gts7l_scanout_reading(window[1]), "第一次提交随时可能生效，不能忘记");
-  check(gts7l_scanout_reading(window[3]), "最新的画面在等着显示");
+  check(screen.used(window[0]), "屏幕还在读原来的画面");
+  check(screen.used(window[1]), "第一次提交随时可能生效，不能忘记");
+  check(screen.used(window[3]), "最新的画面在等着显示");
   check(!latched(), "没有显示出来之前不能说已经生效");
   settleAll();
-  check(lcd.onScreen == 13 && gts7l_scanout_reading(window[3]), "最后显示最新的画面");
-  check(!gts7l_scanout_reading(window[0]) && !gts7l_scanout_reading(window[1]) && !gts7l_scanout_reading(window[2]), "旧的画面都不再使用");
+  check(lcd.onScreen == 13 && screen.used(window[3]), "最后显示最新的画面");
+  check(!screen.used(window[0]) && !screen.used(window[1]) && !screen.used(window[2]), "旧的画面都不再使用");
 }
 
 // 面板停住：不能把屏幕上的内存交给插件；继续以后恢复正常
@@ -210,7 +254,7 @@ void frozen() {
   check(lcd.now - began < 70 * ms && stuck == 1, "等待有上限");
   drawFrame(5);
   lcd.frozen = false;
-  for (unsigned i = 0; i < 4; i++) { lcd.advance(period); gts7l_scanout_reading(base); }
+  for (unsigned i = 0; i < 4; i++) { lcd.advance(period); gts7l_scanout_claim(0); }
   check(lcd.onScreen == 5, "继续以后显示最新的画面");
   for (unsigned i = 6; i <= 9; i++) check(copyFrame(i, 3 * ms), "继续以后照常");
   lcd.advance(2 * period);
@@ -237,17 +281,81 @@ void statistics() {
   check(counted > 1000, "大部分帧都量得到");
 }
 
+uint64_t target(unsigned slot) { return smmu.translate(window[slot]); }
+
+// 复核里的情况：刚回到引导程序的画面，切换还没有生效，组件就释放原来窗口里的画面，放进新的
+void vacating() {
+  for (unsigned early = 0; early < 9; early++) {
+    boot(3);
+    lcd.content[window[0]] = 5;
+    present(window[0]);
+    settleAll();
+    lcd.advance(early * ms);
+    present(base);
+    check(replace(0) && !lcd.dangling, "屏幕离开以后才释放画面");
+    check(lcd.onScreen != 5, "已经换到引导程序的画面");
+    lcd.content[window[0]] = 6;
+    present(window[0]);
+    settleAll();
+    check(lcd.onScreen == 6 && !lcd.dangling, "窗口照常使用");
+    // 组件释放还在显示的画面：没有别的切换在等，要自己换走
+    replace(0);
+    check(!lcd.dangling, "正在显示的画面也等屏幕离开才释放");
+  }
+  // 面板停住，等不到屏幕离开：窗口改为指向一直有效的内存，屏幕不会读到还给系统的
+  boot(3);
+  present(window[1]);
+  settleAll();
+  lcd.frozen = true;
+  present(base);
+  const uint64_t began = lcd.now;
+  check(!replace(1) && target(1) == base, "停住的窗口指向引导程序的画面");
+  check(lcd.now - began < 130 * ms, "等待有上限");
+  lcd.advance(100 * ms);
+  check(!lcd.dangling, "面板停住时也不读还给系统的内存");
+}
+
+// 复核里的情况：映射改好了，同步没有成功
+void unsynced() {
+  for (const bool damaged : {false, true}) {
+    boot(3);
+    lcd.content[base] = 1;
+    lcd.content[window[2]] = 9;
+    smmu.broken = true;
+    smmu.damage = damaged;
+    check(!replace(2), "没有同步成功的窗口不能用");
+    if (!damaged) check((*smmu.leaf(tables, window[2]) & 0xfffffffff000) == base, "指回引导程序的画面");
+    present(window[2]);
+    lcd.advance(2 * period);
+    check(lcd.onScreen == 1 && !lcd.dangling, "没有同步成功的窗口不会显示");
+    smmu.broken = smmu.damage = false;
+    check(!replace(3), "隔一段时间再试");
+    lcd.advance(1100 * ms);
+    // 映射表坏了一项，指不回去：同步能成功也不能再用，因为那个窗口还指着还给系统的内存
+    check(replace(3) == !damaged, "先指回去，再恢复");
+    if (!damaged) { check(replace(2), "恢复以后照常使用"); continue; }
+    *smmu.leaf(tables, window[2] + 4096 * 100) = (base + 4096 * 100) | 3;
+    lcd.advance(1100 * ms);
+    check(replace(2) && replace(3), "修好以后恢复");
+  }
+}
+
 // 随机混合：复制成功、失败、被拒收，CPU 画，直接显示
 void mixed() {
   boot(3);
   srand(7);
   bool boots = true;                               // 组件现在用引导程序的内存
+  uint64_t presented = 0;
   for (uint64_t number = 1; number <= 6000; number++) {
     const int what = rand() % 16;
     if (what < 3) {
-      const uint64_t at = window[rand() % 4];
-      if (gts7l_scanout_reading(at)) continue;     // 组件只用空闲的窗口
+      const unsigned slot = rand() % 4;
+      const uint64_t at = window[slot];
+      if (!boots) settleAll();                     // 直接显示时，组件等上一帧生效才交下一帧，而且不动正在显示的窗口
+      if (!boots && at == presented) continue;
+      check(replace(slot), "空闲的窗口可以换画面");
       lcd.content[at] = newest = number;
+      presented = at;
       present(at);
       boots = false;
     } else {
@@ -263,6 +371,7 @@ void mixed() {
     check(lcd.onScreen == newest, "停下来以后屏幕上是最新的一帧");
   }
   check(!lcd.overwritten, "混合使用时也不写屏幕正在读的那块");
+  check(!lcd.dangling, "混合使用时也不读还给系统的内存");
 }
 }  // namespace
 
@@ -302,14 +411,28 @@ kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *) { retur
 void thread_deallocate(thread_t) {}
 bool PE_parse_boot_argn(const char *, void *value, int) { memcpy(value, &bootMode, sizeof bootMode); return true; }
 
+IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::inTaskWithOptions(task_t, IOOptionBits, uint64_t, uint64_t) {
+  static IOBufferMemoryDescriptor memory;
+  memset(tables, 0, sizeof tables);
+  return &memory;
+}
+uint64_t IOBufferMemoryDescriptor::getPhysicalSegment(uint64_t, IOByteCount *length, uint32_t) { *length = sizeof tables; return pool; }
+void *IOBufferMemoryDescriptor::getBytesNoCopy() { return tables; }
+bool smmuRefresh() {
+  if (smmu.damage) *smmu.leaf(tables, window[2] + 4096 * 100) = 0;
+  if (smmu.broken) return false;
+  smmu.used.assign(tables, tables + tableWords);
+  return true;
+}
+
 // ---- 驱动的其他部分和显示组件 ----
 extern "C" {
 volatile uint32_t native_legacy_direct[14];
 void native_legacy_direct_snapshot(void) {}
 void gts7l_color_start(volatile uint32_t *, uint32_t) {}
 void gts7l_display_frame_shown(void) {}
-bool gts7l_display_memory_start(uint64_t, uint64_t) { return true; }
-void gts7l_display_memory_report(void) {}
+void gts7l_smmu_lock(void) {}
+void gts7l_smmu_unlock(void) {}
 int native_dpu_register_backend(const NativeDpuBackendOps *given) { ops = given; return 0; }
 void native_legacy_gpu_complete(void *, int status) { if (status) component.failed++; else component.completed++; }
 IOMemoryDescriptor *component_gop_handoff_memory(void) { return nullptr; }
@@ -337,6 +460,8 @@ int main() {
   replaced();
   frozen();
   statistics();
+  vacating();
+  unsynced();
   mixed();
   printf("%u 项检查，%u 项失败\n", checks, failures);
   return failures != 0;

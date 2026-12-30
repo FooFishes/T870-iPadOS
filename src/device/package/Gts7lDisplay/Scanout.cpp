@@ -50,7 +50,9 @@ void gts7l_scanout_start(uint64_t base, uint64_t rowBytes, uint64_t rows);
 void gts7l_scanout_show_first(void);
 void gts7l_scanout_report(void);
 uint64_t gts7l_scanout_offset(void);
-bool gts7l_scanout_reading(uint64_t address);
+bool gts7l_scanout_claim(unsigned slot);
+void gts7l_scanout_ready(unsigned slot);
+bool gts7l_scanout_vacate(unsigned slot);
 }
 
 namespace {
@@ -77,9 +79,10 @@ bool active, direct;                // 可以换画面；直接显示
 uint64_t firstFrame, frameBytes, firstRow;
 uint32_t addresses[pipeCount];      // 显示第一块时各管道的取数地址，0 表示没有用这个管道
 uint32_t path, flushBits;
-IOLock *lock;                       // 保护 screen、turn 和 rhythm，换画面也在它里面。只做短的事情
+IOLock *lock;                       // 保护 screen、turn、windows 和 rhythm，换画面也在它里面。只做短的事情
 handoff::Screen screen;
 handoff::Turn turn;
+handoff::Windows windows;
 IODeviceMemory *both;               // 两帧，交给插件
 panel_timing::FlipStats rhythm;
 volatile uint64_t flips, waits, waitTicks, longestWait, waitLooks, stuck, tooLate, missed, outdated, refused;
@@ -171,37 +174,44 @@ void showCopy(uint32_t which) {
 
 uint64_t untilRefresh() { return framePeriod * (totalLines - min(dpu.read(panel + kPanelLines), totalLines)) / totalLines; }
 
-// 等到两块内存里有一块不在屏幕上，交给 GPU 写第 sequence 帧。返回交给插件的序号，0 表示一直没有生效，两块都不能写。
-// 选好以后不放开锁就记下来，中间不会有别的画面换到这一块。
+// 等到 done 返回真，它只看 screen。要持有 lock，睡眠时会放开。返回 false 表示切换一直没有生效。
 // 通常由 watchPanel 在刷新时叫醒；它来晚了，就按自己估计的时刻醒来
-uint64_t lendBlock(uint64_t sequence) {
-  IOLockLock(lock);
+template <typename Done>
+bool waitFor(Done done) {
   settle();
-  int which = screen.spare(firstFrame, firstFrame + frameBytes);
-  if (which < 0) {
-    const uint64_t began = mach_absolute_time();
-    handoff::Wait wait = {};
-    while (which < 0) {
-      if (!urgent) watchClosely();
-      const uint64_t pause = wait.next(microseconds(mach_absolute_time() - began), dpu.read(panel + kPanelFrames), microseconds(untilRefresh()));
-      if (!pause) break;
-      uint64_t deadline;
-      clock_interval_to_deadline(static_cast<uint32_t>(pause), kMicrosecondScale, &deadline);
-      IOLockSleepDeadline(lock, &screen, deadline, THREAD_UNINT);
-      settle();
-      which = screen.spare(firstFrame, firstFrame + frameBytes);
-    }
-    const uint64_t took = mach_absolute_time() - began;
-    __atomic_fetch_add(&waits, 1, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&waitTicks, took, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&waitLooks, wait.looks, __ATOMIC_RELAXED);
-    if (took > longestWait) longestWait = took;
-    if (which < 0) {
-      __atomic_fetch_add(&stuck, 1, __ATOMIC_RELAXED);
-      urgent = screen.queued.at != 0;
-    }
+  if (done()) return true;
+  const uint64_t began = mach_absolute_time();
+  handoff::Wait wait = {};
+  bool ok = false;
+  while (!ok) {
+    if (!urgent) watchClosely();
+    const uint64_t pause = wait.next(microseconds(mach_absolute_time() - began), dpu.read(panel + kPanelFrames), microseconds(untilRefresh()));
+    if (!pause) break;
+    uint64_t deadline;
+    clock_interval_to_deadline(static_cast<uint32_t>(pause), kMicrosecondScale, &deadline);
+    IOLockSleepDeadline(lock, &screen, deadline, THREAD_UNINT);
+    settle();
+    ok = done();
   }
-  const uint64_t ticket = which < 0 ? 0 : turn.deliver(sequence, static_cast<unsigned>(which));
+  const uint64_t took = mach_absolute_time() - began;
+  __atomic_fetch_add(&waits, 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&waitTicks, took, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&waitLooks, wait.looks, __ATOMIC_RELAXED);
+  if (took > longestWait) longestWait = took;
+  if (!ok) {
+    __atomic_fetch_add(&stuck, 1, __ATOMIC_RELAXED);
+    urgent = screen.queued.at != 0;
+  }
+  return ok;
+}
+
+// 等到两块内存里有一块不在屏幕上，交给 GPU 写第 sequence 帧。返回交给插件的序号，0 表示一直没有生效，两块都不能写。
+// 选好以后不放开锁就记下来，中间不会有别的画面换到这一块
+uint64_t lendBlock(uint64_t sequence) {
+  int which = -1;
+  IOLockLock(lock);
+  const bool free = waitFor([&which] { return (which = screen.spare(firstFrame, firstFrame + frameBytes)) >= 0; });
+  const uint64_t ticket = free ? turn.deliver(sequence, static_cast<unsigned>(which)) : 0;
   IOLockUnlock(lock);
   return ticket;
 }
@@ -216,17 +226,19 @@ bool backendStart(void *, uint32_t width, uint32_t height, uint32_t) {
 // 组件只交来铺满屏幕的一层 BGRA。回到引导程序的内存时也走这里。
 // 系统的画面带透明度，不用处理：引导程序把混合器设成了固定的不透明（读到的混合方式是 0x400，透明度 0x00ff0000）
 bool backendPresent(void *, const native_dpu::LayerDesc *layer, uint32_t count, bool, uint64_t *) {
-  const bool usable = count == 1 && layer && layer->active && layer->format == native_dpu::kFmtBgra8 && !layer->ubwc.active && layer->stride && layer->stride <= 0xffff;
+  bool usable = count == 1 && layer && layer->active && layer->format == native_dpu::kFmtBgra8 && !layer->ubwc.active && layer->stride && layer->stride <= 0xffff;
   // 不能用的画面：返回 false 组件会按别的芯片的位置写寄存器，所以只能说接受了。组件以为原来的画面不再显示，随后会把那块内存还给系统，
   // 因此不能停在原来的画面上，要换到引导程序留下的内存，它一直有效
   IOLockLock(lock);
   turn.cancel();
+  usable = usable && windows.usable(layer->iova);
   show(usable ? layer->iova : firstFrame, usable ? layer->stride : firstRow);
   IOLockUnlock(lock);
   if (!usable) {
     static uint32_t times;
     if (times++; !(times & (times - 1)))
-      LOG("unexpected layer: %u, format %08x stride %u (%u times)", count, count && layer ? layer->format : 0, count && layer ? layer->stride : 0, times);
+      LOG("unexpected layer: %u, format %08x stride %u at %08x (%u times)", count, count && layer ? layer->format : 0, count && layer ? layer->stride : 0,
+          count && layer ? layer->iova : 0, times);
     return true;
   }
   if (layer->iova != firstFrame) gts7l_display_frame_shown();
@@ -391,14 +403,35 @@ void gts7l_scanout_show_first(void) {
   IOLockUnlock(lock);
 }
 
-// 屏幕是不是正在读这块画面，包括已经提交或者排队的，以及被替换但新的还没生效的
-bool gts7l_scanout_reading(uint64_t address) {
-  if (!active || !address) return false;
+// 准备改这个窗口的映射。返回 false 表示屏幕还在用它，或者已经排在后面要用；返回 true 以后它不能显示，直到映射改好
+bool gts7l_scanout_claim(unsigned slot) {
+  if (!active) return true;
   IOLockLock(lock);
   settle();
-  const bool reading = screen.used(address);
+  const bool free = !screen.used(handoff::Windows::address(slot));
+  if (free) windows.close(slot);
   IOLockUnlock(lock);
-  return reading;
+  return free;
+}
+
+void gts7l_scanout_ready(unsigned slot) {
+  if (!active) return;
+  IOLockLock(lock);
+  windows.open(slot);
+  IOLockUnlock(lock);
+}
+
+// 这个窗口里的内存马上要还给系统：等到屏幕不再读它。返回 false 表示等不到，屏幕还会接着读
+bool gts7l_scanout_vacate(unsigned slot) {
+  if (!active) return true;
+  const uint64_t at = handoff::Windows::address(slot);
+  IOLockLock(lock);
+  windows.close(slot);
+  settle();
+  if (screen.newest() == at) show(firstFrame, firstRow);
+  const bool left = waitFor([at] { return !screen.used(at); });
+  IOLockUnlock(lock);
+  return left;
 }
 
 // 截图用：正在显示的画面离第一块多远

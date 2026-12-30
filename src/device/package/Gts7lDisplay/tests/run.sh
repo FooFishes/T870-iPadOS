@@ -15,11 +15,15 @@ build() {
       gcc -c -I"$CORE/kits/ArmSmmu4K" "$CORE/kits/ArmSmmu4K/ArmSmmu4K.c" -o "$OUT/ArmSmmu4K.o"
       "${CXX[@]}" -I"$CORE/kits/ArmSmmu4K" tests/$1_test.cpp "$OUT/ArmSmmu4K.o" -o "$OUT/$1" ;;
     scanout)
-      # 内核的头文件都换成 tests/host/KernelFake.h
-      for h in IOKit/{IOLib,IOMemoryDescriptor,IODeviceMemory,IOService} kern/{clock,sched_prim,thread} pexpert/pexpert; do
+      # 内核的头文件都换成 tests/host/KernelFake.h。DisplayMemory.cpp 按相对位置包含 SmmuBank.h，所以复制到别处，旁边放模拟的那个
+      for h in IOKit/{IOLib,IOMemoryDescriptor,IOBufferMemoryDescriptor,IODeviceMemory,IOService} kern/{clock,sched_prim,thread} pexpert/pexpert; do
         mkdir -p "$OUT/include/${h%/*}"; echo '#include "KernelFake.h"' > "$OUT/include/$h.h"
       done
-      "${CXX[@]}" -O1 -Wno-unused-function -Wno-subobject-linkage -Itests/host -I"$OUT/include" -isystem "$CORE/drivers/GopFramebuffer" tests/$1_test.cpp -o "$OUT/$1" ;;
+      mkdir -p "$OUT/copy/Gts7lDisplay" "$OUT/copy/Common"
+      cp DisplayMemory.cpp "$OUT/copy/Gts7lDisplay"; cp tests/host/SmmuBank.h "$OUT/copy/Common"
+      gcc -c -I"$CORE/kits/ArmSmmu4K" "$CORE/kits/ArmSmmu4K/ArmSmmu4K.c" -o "$OUT/scanout-ArmSmmu4K.o"
+      "${CXX[@]}" -O1 -Wno-unused-function -Wno-subobject-linkage -Itests/host -I"$OUT/include" -isystem "$CORE/drivers/GopFramebuffer" -isystem "$CORE/kits/ArmSmmu4K" \
+        tests/$1_test.cpp "$OUT/copy/Gts7lDisplay/DisplayMemory.cpp" "$OUT/scanout-ArmSmmu4K.o" -o "$OUT/$1" ;;
     *) "${CXX[@]}" tests/$1_test.cpp -o "$OUT/$1" ;;
   esac
 }

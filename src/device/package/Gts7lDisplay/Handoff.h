@@ -42,6 +42,19 @@ struct Screen {
   int spare(uint64_t first, uint64_t second) const { return !used(second) ? 1 : !used(first) ? 0 : -1; }
 };
 
+// 直接显示用的四个窗口，数量和大小由显示组件规定。从开始改映射，到硬件确认同步，中间的窗口不能显示：
+// 里面可能一半是新画面一半是旧画面，也可能指着已经还给系统的内存
+struct Windows {
+  static constexpr uint32_t first = 0x40000000, bytes = 32u << 20, count = 4;
+  uint32_t ready;                                   // 每个窗口一位
+
+  static constexpr uint32_t address(unsigned slot) { return first + slot * bytes; }
+  void open(unsigned slot) { ready |= 1u << slot; }
+  void close(unsigned slot) { ready &= ~(1u << slot); }
+  // 能不能显示。窗口以外是引导程序留下的内存，一直可以
+  bool usable(uint64_t at) const { return at < first || at >= address(count) || ready >> (at - first) / bytes & 1; }
+};
+
 // 插件手里的那一帧，同一时刻最多一帧。插件按序号的奇偶决定写哪一块（奇数是第二块），组件的序号却每次交付都加一，
 // 失败和收回的也算，所以奇偶和空闲的那一块对不上。这里把块号放进交给插件的序号，插件交回来时再拆开
 struct Turn {
