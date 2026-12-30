@@ -49,8 +49,15 @@ int main(void)
     assert(at(TX_MACRO_BASE + 0x100) == 0x20 && at(TX_MACRO_BASE + 0x108) == 0x40);            // DMIC1 和 DMIC3，0 表示不接
     for (int n = 0; n < 2; n++) {
       uint32_t base = TX_MACRO_BASE + 0x400 + 0x80 * n;
-      assert(at(base) == 0x24 && at(base + 4) == 0xB0 && at(base + 0xC) == 1 && at(base + 0x18) == 1);
+      assert(at(base) == 0x24 && at(base + 4) == 0xB0 && at(base + 0xC) == 18 && at(base + 0x18) == 1);
     }
+    // 增益和测试用的停时钟都只影响自己那一只麦克风
+    run(&mic_codec_stock_gain[1], 1, 0);
+    assert(at(TX_MACRO_BASE + 0x40C) == 18 && at(TX_MACRO_BASE + 0x48C) == 1);
+    run(mic_codec_gain, 2, 0);
+    assert(at(TX_MACRO_BASE + 0x40C) == 18 && at(TX_MACRO_BASE + 0x48C) == 18);
+    run(&mic_codec_silence[1], 1, 0);
+    assert(at(VA_MACRO_BASE + 0x84) == 5 && at(VA_MACRO_BASE + 0x88) == 4);
     run(mic_codec_stop, mic_codec_stop_count, 0);
     assert(!(at(TX_MACRO_BASE) & 1) && !(at(VA_MACRO_BASE) & 1) && !(at(VA_MACRO_BASE + 0x84) & 1) && !(at(AUDIO_PINS_BASE + 0x6000) & 0x200));
   }

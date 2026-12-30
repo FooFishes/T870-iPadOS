@@ -30,8 +30,15 @@ void audio_ring_write(int16_t *ring, uint64_t frame, const int16_t *source, uint
 struct audio_feed { uint64_t next; bool running; uint32_t jumps; };
 uint64_t audio_feed_place(struct audio_feed *feed, uint64_t now, uint32_t count);
 
-// 绝对值的最大值，用来在日志里说明有没有收到声音
+// 绝对值的最大值
 uint32_t audio_peak(const int16_t *samples, uint32_t count);
+
+// 一段时间里每个声道的音量，用来在日志里说明两只麦克风各自有没有声音。只留下总数，不留声音
+struct audio_level { uint32_t frames, peak[AUDIO_CHANNELS]; int64_t sum[AUDIO_CHANNELS]; uint64_t squares[AUDIO_CHANNELS]; };
+void audio_level_add(struct audio_level *level, const int16_t *samples, uint32_t frames);
+int32_t audio_level_mean(const struct audio_level *level, uint32_t channel);
+// 减去平均值以后的均方根，单位是十分之一，安静时只有几个单位，取整会看不出差别
+uint32_t audio_level_rms10(const struct audio_level *level, uint32_t channel);
 
 #ifdef __cplusplus
 }

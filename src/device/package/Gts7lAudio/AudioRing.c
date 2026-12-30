@@ -71,3 +71,32 @@ uint32_t audio_peak(const int16_t *samples, uint32_t count)
   }
   return peak;
 }
+
+void audio_level_add(struct audio_level *level, const int16_t *samples, uint32_t frames)
+{
+  for (uint32_t i = 0; i < frames * AUDIO_CHANNELS; i++) {
+    uint32_t channel = i % AUDIO_CHANNELS;
+    int32_t value = samples[i];
+    uint32_t size = (uint32_t)(value < 0 ? -value : value);
+    if (size > level->peak[channel]) level->peak[channel] = size;
+    level->sum[channel] += value;
+    level->squares[channel] += (uint64_t)size * size;
+  }
+  level->frames += frames;
+}
+
+int32_t audio_level_mean(const struct audio_level *level, uint32_t channel)
+{
+  return level->frames ? (int32_t)(level->sum[channel] / (int64_t)level->frames) : 0;
+}
+
+uint32_t audio_level_rms10(const struct audio_level *level, uint32_t channel)
+{
+  if (!level->frames) return 0;
+  // 100 * (平方的平均 - 平均的平方)。平均值用万分之一做单位，免得取整的误差盖过很小的声音
+  int64_t mean = level->sum[channel] * 10000 / (int64_t)level->frames;
+  uint64_t squares = level->squares[channel] / level->frames * 100 + level->squares[channel] % level->frames * 100 / level->frames;
+  uint64_t offset = (uint64_t)(mean * mean) / 1000000, rest = squares > offset ? squares - offset : 0, root = 0;
+  for (uint64_t bit = 1u << 19; bit; bit >>= 1) if ((root | bit) * (root | bit) <= rest) root |= bit;
+  return (uint32_t)root;
+}

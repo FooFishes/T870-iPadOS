@@ -13,6 +13,7 @@ enum { PIN_SETUP = 0x3FF, PIN_MICROPHONE = 1 << 2, PIN_OUTPUT = 1 << 9, PIN_HIGH
 enum { PATH_CONTROL = 0x00, PATH_SETUP = 0x04, VOLUME = 0x0C, FILTER_GATE = 0x18 };
 enum { RATE_48K = 4, MUTE = 1 << 4, CLOCK = 1 << 5, FROM_DIGITAL = 1 << 7, HIGH_PASS = 3 << 5, HIGH_PASS_75 = 1 << 5, HIGH_PASS_150 = 2 << 5 };
 // 麦克风的时钟：第 0 位开关，第 1 到 3 位分频（2 是除以 4，9.6 MHz / 4 = 2.4 MHz，与设备树的 tx-dmic-sample-rate 相同）
+enum { STOCK_GAIN = 1, GAIN = 18 };   // dB，寄存器是有符号的 8 位，-84 到 40
 enum { MIC_CLOCK_ON = 1, MIC_CLOCK_DIVIDE = 7 << 1, MIC_CLOCK_BY_4 = 2 << 1 };
 
 // 声音刚开始时先用较高的滤波频率，直流分量消失得快，稳定后再降到 75 Hz
@@ -21,7 +22,7 @@ enum { MIC_CLOCK_ON = 1, MIC_CLOCK_DIVIDE = 7 << 1, MIC_CLOCK_BY_4 = 2 << 1 };
   {DECODER(n, PATH_SETUP), FROM_DIGITAL | 6, FROM_DIGITAL, 0}, {DECODER(n, PATH_CONTROL), 0xF | MUTE, RATE_48K | MUTE, 0}, \
   {DECODER(n, PATH_CONTROL), CLOCK, CLOCK, 0}, {DECODER(n, FILTER_GATE), 1, 0, 1}, \
   {DECODER(n, PATH_SETUP), HIGH_PASS, HIGH_PASS_150, 0}, {DECODER(n, FILTER_GATE), 3, 2, 0}, {DECODER(n, FILTER_GATE), 3, 0, 0}, \
-  {DECODER(n, FILTER_GATE), 3, 1, 6}, {DECODER(n, VOLUME), 0xFF, 1, 0}
+  {DECODER(n, FILTER_GATE), 3, 1, 6}, {DECODER(n, VOLUME), 0xFF, GAIN, 0}
 #define FILTER_SETTLED(n) \
   {DECODER(n, PATH_SETUP), HIGH_PASS, HIGH_PASS_75, 0}, {DECODER(n, FILTER_GATE), 2, 2, 1}, {DECODER(n, FILTER_GATE), 2, 0, 0}
 #define DECODER_OFF(n) {DECODER(n, PATH_CONTROL), MUTE, MUTE, 0}, {DECODER(n, PATH_CONTROL), CLOCK, 0, 0}
@@ -57,6 +58,10 @@ const struct codec_write mic_codec_stop[] = {
   {VA(0x04), 1, 0, 0}, {VA(0x00), 1, 0, 0},
 };
 const uint32_t mic_codec_stop_count = COUNT(mic_codec_stop);
+
+const struct codec_write mic_codec_stock_gain[2] = {{DECODER(0, VOLUME), 0xFF, STOCK_GAIN, 0}, {DECODER(1, VOLUME), 0xFF, STOCK_GAIN, 0}};
+const struct codec_write mic_codec_gain[2] = {{DECODER(0, VOLUME), 0xFF, GAIN, 0}, {DECODER(1, VOLUME), 0xFF, GAIN, 0}};
+const struct codec_write mic_codec_silence[2] = {{VA(0x84), MIC_CLOCK_ON, 0, 0}, {VA(0x88), MIC_CLOCK_ON, 0, 0}};
 
 const struct codec_probe mic_codec_probes[] = {
   {"pin6", PIN(6, 0)}, {"pin7", PIN(7, 0)}, {"pin8", PIN(8, 0)}, {"pin9", PIN(9, 0)},

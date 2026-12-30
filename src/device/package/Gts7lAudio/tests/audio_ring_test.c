@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void test_clock(uint64_t ticks)
@@ -69,8 +70,33 @@ static void test_feed(void)
   assert(audio_feed_place(&feed, 580, 480) == 480 && feed.jumps == 0);
 }
 
+static void test_level(void)
+{
+  // 左边：直流 300 加上振幅 40 的正弦；右边：没有声音
+  static int16_t part[480 * AUDIO_CHANNELS];
+  struct audio_level level = {0};
+  assert(audio_level_mean(&level, 0) == 0 && audio_level_rms10(&level, 0) == 0);
+  for (int k = 0; k < 6000; k++) {                          // 一分钟，不溢出
+    for (int i = 0; i < 480; i++) {
+      part[2 * i] = (int16_t)(300 + lround(40 * sin(2 * M_PI * i / 48)));
+      part[2 * i + 1] = 0;
+    }
+    audio_level_add(&level, part, 480);
+  }
+  assert(level.frames == 60 * 48000 && level.peak[0] == 340 && level.peak[1] == 0);
+  assert(audio_level_mean(&level, 0) == 300 && audio_level_mean(&level, 1) == 0);
+  assert(abs((int)audio_level_rms10(&level, 0) - 283) <= 2 && audio_level_rms10(&level, 1) == 0);
+  // 最大的声音，以及负的直流
+  level = (struct audio_level){0};
+  for (int i = 0; i < 480; i++) { part[2 * i] = i & 1 ? 32767 : -32768; part[2 * i + 1] = -7; }
+  for (int k = 0; k < 6000; k++) audio_level_add(&level, part, 480);
+  assert(abs((int)audio_level_rms10(&level, 0) - 327675) <= 2 && level.peak[0] == 32768);
+  assert(audio_level_mean(&level, 1) == -7 && audio_level_rms10(&level, 1) == 0 && level.peak[1] == 7);
+}
+
 int main(void)
 {
+  test_level();
   test_feed();
   test_clock(19200000);
   test_clock(24000000);

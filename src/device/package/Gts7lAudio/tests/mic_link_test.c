@@ -183,6 +183,18 @@ static void test_probes(void)
   assert(perform(&link, &dsp, MIC_STATE, false) && perform(&link, &dsp, MIC_VOTE_MACRO, false));
 }
 
+// 平板停止录音时真的收到过的一条：版本 1 的 32 字节头部，“数据到此为止”。它不打断正在等的回答
+static void test_ended(void)
+{
+  static const uint32_t message[8] = {0x00200081, 0x01010407, 0x01010507, 0x00000501, 0x00010bdd};
+  struct mic_link link;
+  uint8_t request[APR_MAX_MESSAGE];
+  uint32_t index, bytes;
+  mic_link_init(&link, BUFFER, PERIOD, PERIODS);
+  assert(mic_request(&link, MIC_RUN, true, request, sizeof(request)));
+  assert(mic_receive(&link, message, sizeof(message), &index, &bytes) == MIC_NOTHING && link.strange == 0 && link.waiting);
+}
+
 // 每一个命令被拒绝时，都能从结果看出来，并且能撤销前面的步骤
 static void test_refusal(void)
 {
@@ -245,6 +257,7 @@ static void test_capacity(void)
 
 int main(void)
 {
+  test_ended();
   test_capacity();
   test_probes();
   test_session();

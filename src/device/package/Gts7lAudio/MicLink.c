@@ -13,6 +13,7 @@ enum {
   ASM_CLOSE = 0x00010BCD, ASM_PAUSE = 0x00010BD3, ASM_SET_ENCODER = 0x00010C10,
   ASM_MAP = 0x00010D92, ASM_MAPPED = 0x00010D93, ASM_UNMAP = 0x00010D94,
   ASM_OPEN_READ = 0x00010DB4, ASM_RUN = 0x00010DAA, ASM_READ = 0x00010DAC, ASM_READ_DONE = 0x00010D9A,
+  ASM_READ_ENDED = 0x00010BDD,      // 停止时的“数据到此为止”，没有内容，不需要回答
 };
 enum { MODULE_AUDIO_INTERFACE = 0x0001020C, PARAM_CODEC_DMA = 0x000102B8, MODULE_CLOCK = 0x0001028F, PARAM_CLOCK = 0x00010290 };
 enum { NO_PORT_PROCESSING = 0x00010312, NO_STREAM_PROCESSING = 0x00010C68, FORMAT_PCM = 0x00010DA5, PARAM_ENCODER = 0x00010DA3 };
@@ -236,6 +237,8 @@ enum mic_event mic_receive(struct mic_link *link, const void *data, uint32_t siz
     *bytes = offset ? 0 : length;     // 数据总是从头开始；不是时按没有数据处理
     return MIC_FILLED;
   }
+
+  if (m.service == ASM && m.opcode == ASM_READ_ENDED) return MIC_NOTHING;
 
   // 只接受正在等的那一个回答，迟到的不算
   bool basic = m.opcode == BASIC_RESULT;

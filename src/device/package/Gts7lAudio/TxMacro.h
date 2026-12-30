@@ -24,6 +24,13 @@ struct codec_write { uint32_t address, mask, value, wait; };
 extern const struct codec_write mic_codec_start[], mic_codec_stop[];
 extern const uint32_t mic_codec_start_count, mic_codec_stop_count;
 
+// 解调器的增益，每只麦克风一条，录音时可以随时写。原厂录音用 1 dB，再由软件放大；我们没有那一层，
+// 所以用 18 dB，这是 mixer_paths.xml 开头的默认值，在采访录音的 13 dB 和语音识别的 29 dB 之间。
+// 1 dB 时安静的房间里最大值是 13 到 50，敲边框是 6000；说话的音量还没有在平板上量过
+extern const struct codec_write mic_codec_stock_gain[2], mic_codec_gain[2];
+// 测试用：停止第 n 只麦克风的时钟。真的麦克风随即没有声音，另一只不受影响
+extern const struct codec_write mic_codec_silence[2];
+
 // 日志里记录的寄存器。前 mic_codec_early_count 个是引脚和时钟开关，设置之前也可以读；
 // 后面的属于解调器，要等模块的时钟打开（mic_codec_start）以后才读。Linux 和原厂驱动也都是先开时钟
 struct codec_probe { const char *name; uint32_t address; };

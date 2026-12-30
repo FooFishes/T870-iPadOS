@@ -30,7 +30,8 @@ DspChannel *channel;
 MicSink sink;
 void *sinkContext;
 bool streaming, wanted;
-uint32_t filled, shortPeriods, peak;
+uint32_t filled, shortPeriods;
+struct audio_level level;                         // 从上一次写进日志以来的音量
 uint32_t sent, received;                         // 消息数，开头的一些写进日志
 constexpr uint32_t logged = 48;
 
@@ -85,8 +86,11 @@ void receive(void *, const void *data, size_t size) {
   memcpy(samples, static_cast<const uint8_t *>(window->getBytesNoCopy()) + index * periodBytes, sizeof(samples));
   // 取走以后马上把这一段还给 ADSP
   send(next, length);
-  peak = max(peak, audio_peak(samples, bytes / sizeof(int16_t)));
-  if (sink) sink(sinkContext, samples, bytes / (AUDIO_CHANNELS * sizeof(int16_t)));
+  const uint32_t frames = bytes / (AUDIO_CHANNELS * sizeof(int16_t));
+  IOLockLock(lock);
+  audio_level_add(&level, samples, frames);
+  IOLockUnlock(lock);
+  if (sink) sink(sinkContext, samples, frames);
 }
 
 // 发出已经写好的命令并等待回答，最多 1 秒。结果在 session 里
@@ -219,7 +223,8 @@ bool openStream(const ArmSmmu4KConfig *config, const ArmSmmu4KResult *result) {
   const int own = findEntry(&taken);
   if (taken) { LOG("stream %x belongs to a wider entry", stream); return false; }
   const bool ready = bank.program(config, result, firstBank, addressSpaceId);
-  LOG("SMMU bank %u: status %d phase %u, sctlr %08x fault %08x", bank.number, bank.status, bank.result.phase, bank.result.readback.sctlr, bank.result.fault_status);
+  // 状态寄存器的第 9、10 位是页表的格式，64 位格式时一直是 400，不是出错
+  LOG("SMMU bank %u: status %d phase %u, sctlr %08x fault bits %x", bank.number, bank.status, bank.result.phase, bank.result.readback.sctlr, bank.result.fault_status & SmmuBank::faultBits);
   if (!ready) return false;
   int tried = 0;
   for (int entry = own >= 0 ? own : static_cast<int>(bank.entries) - 1; entry >= 0 && tried < 4; entry--) {
@@ -295,9 +300,19 @@ bool advance(int last) {
   return true;
 }
 
+void clearLevel() { IOLockLock(lock); level = {}; IOLockUnlock(lock); }
+
+// 左边是主麦克风 DMIC1，右边是副麦克风 DMIC3
 void logStream(const char *when) {
-  LOG("%s: %u periods, %u short, peak %u, %u strange messages, SMMU fault %08x at %llx", when, filled, shortPeriods, peak, session.strange, bank.fault(), bank.faultAddress());
-  peak = 0;
+  IOLockLock(lock);
+  const struct audio_level l = level;
+  level = {};
+  IOLockUnlock(lock);
+  const uint32_t left = audio_level_rms10(&l, 0), right = audio_level_rms10(&l, 1);
+  LOG("%s: %u frames; main peak %u rms %u.%u mean %d; sub peak %u rms %u.%u mean %d; %u periods, %u short, %u strange", when, l.frames, l.peak[0], left / 10, left % 10, audio_level_mean(&l, 0),
+      l.peak[1], right / 10, right % 10, audio_level_mean(&l, 1), filled, shortPeriods, session.strange);
+  const uint32_t fault = bank.fault() & SmmuBank::faultBits;
+  if (fault) LOG("SMMU FAULT %08x at %llx, reason %08x", fault, bank.faultAddress(), bank.faultReason());
 }
 
 // 3 到 6 级。每一级做完都撤销，为下一级重新开始
@@ -324,22 +339,57 @@ bool check(uint32_t level) {
   return true;
 }
 
+// 改动以后等一下再量，免得把切换时的响声算进去
+void measure(const char *what, const struct codec_write *change, uint32_t count) {
+  codec.apply(change, count);
+  IOSleep(200);
+  clearLevel();
+  IOSleep(1000);
+  logStream(what);
+}
+
+// 录 10 秒，然后做几项不需要有人出声的检查：
+//   增益从 18 dB 降到 1 dB，底噪应当小到七分之一，说明数据确实来自解调器；
+//   依次停掉两只麦克风的时钟，停掉的那一路应当几乎没有声音，另一路不变，说明声音确实来自那只麦克风
 void rehearse() {
   if (!advance(MIC_RUN)) return;
+  clearLevel();
   for (int second = 1; second <= 10; second++) { IOSleep(1000); logStream("recording"); }
   logChannel("recording");
-  if (alive()) codec.report("while recording");
+  if (alive()) {
+    codec.report("while recording");
+    measure("gain 1 dB", mic_codec_stock_gain, 2);
+    measure("gain 18 dB again", mic_codec_gain, 2);
+    measure("sub microphone stopped", &mic_codec_silence[1], 1);
+    measure("both microphones stopped", &mic_codec_silence[0], 1);
+  }
   undo(MIC_RUN);
+}
+
+// 等系统改变主意。录音的前 30 秒每 5 秒记一次音量
+bool waitForChange(bool on) {
+  unsigned reports = on ? 6 : 0;
+  IOLockLock(lock);
+  while (wanted == on) {
+    if (!reports) { IOLockSleep(lock, &wanted, THREAD_UNINT); continue; }
+    uint64_t deadline;
+    clock_interval_to_deadline(5, kSecondScale, &deadline);
+    if (IOLockSleepDeadline(lock, &wanted, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) continue;
+    reports--;
+    IOLockUnlock(lock);
+    logStream("recording");
+    IOLockLock(lock);
+  }
+  const bool next = wanted;
+  IOLockUnlock(lock);
+  return next;
 }
 
 [[noreturn]] void serve(void *, wait_result_t) {
   bool on = false;
   for (;;) {
-    IOLockLock(lock);
-    while (wanted == on) IOLockSleep(lock, &wanted, THREAD_UNINT);
-    const bool next = wanted;
-    IOLockUnlock(lock);
-    if (next) {
+    if (waitForChange(on)) {
+      clearLevel();
       const bool ok = advance(MIC_RUN);
       LOG("recording %s", ok ? "started" : "FAILED");
       on = true;
