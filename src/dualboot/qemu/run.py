@@ -145,7 +145,7 @@ class Test:
             (out / name).unlink(missing_ok=True)
         load = lambda f, address: ["-device", f"loader,file={out / f},addr={address:#x},force-raw=on"]
         disk = ["-device", "ufs,id=ufs0,serial=test,addr=5", "-drive", f"if=none,id=lu0,file={self.a.disk},format=raw", "-device", "ufs-lu,bus=ufs0,drive=lu0,lun=0"] if self.a.disk else []
-        self.qemu = subprocess.Popen(["qemu-system-aarch64", "-M", "virt,gic-version=3,virtualization=on", "-cpu", "cortex-a76", "-smp", "8", "-m", "9G", "-S",
+        self.qemu = subprocess.Popen(["qemu-system-aarch64", "-M", "virt,gic-version=3,virtualization=on", "-cpu", "cortex-a76,cntfrq=19200000", "-smp", "8", "-m", "9G", "-S",
                                       "-nic", "none", "-display", "none", "-serial", "none", "-monitor", "none", "-no-reboot", "-no-shutdown",
                                       "-qmp", f"unix:{out / 'qmp.sock'},server=on,wait=off", "-gdb", f"unix:{out / 'gdb.sock'},server=on,wait=off",
                                       *load("kernel.bin", self.base), *load("tree.dtb", self.at), *load("ramdisk.bin", self.initrd),
