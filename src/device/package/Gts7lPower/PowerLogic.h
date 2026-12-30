@@ -63,10 +63,12 @@ int temperature_decode(uint32_t status);
 int throttle_rows(int rows, int hottest, int limit);
 
 // 每秒调用一次，返回处理器要降几档。温度无效时传 INT32_MIN。
-// 处理器、图形核心和其他部分在同一块芯片上，哪里热都先从处理器降起。处理器的温度读不到时不恢复，连续几次读不到就先降一半
+// 处理器、图形核心和其他部分在同一块芯片上，哪里热都可以从处理器降起。处理器的温度读不到时不恢复，连续几次读不到就先降一半
 enum { THROTTLE_BLIND = 5 };
-struct throttle { int rows; unsigned blind; };   // blind：处理器的温度连续几次读不到
+struct throttle { int rows; unsigned blind; int gpu; };   // blind：处理器的温度连续几次读不到；gpu：图形核心现在降几档
 int throttle_step(struct throttle *throttle, int cpu, int gpu, int other, int limit);
+// 图形核心过热时先降它自己，返回要降几档，阈值同上。limit 是最多能降几档，降不了时是 0。每秒在 throttle_step 之前调用一次
+int throttle_gpu(struct throttle *throttle, int gpu, int limit);
 
 // 下一次采样的时刻。按固定的时刻走，采样本身用掉的时间不会累积；已经错过的不补
 uint64_t next_tick(uint64_t due, uint64_t now, uint64_t period);

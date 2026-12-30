@@ -85,6 +85,10 @@ int throttle_step(struct throttle *t, int cpu, int gpu, int other, int limit) {
   return t->rows = rows;
 }
 
+int throttle_gpu(struct throttle *t, int gpu, int limit) {
+  return t->gpu = throttle_rows(t->gpu, gpu == INT32_MIN ? 800 : gpu, limit);   // 读不到时保持不变
+}
+
 uint64_t next_tick(uint64_t due, uint64_t now, uint64_t period) {
   due += period;
   return due > now ? due : due + ((now - due) / period + 1) * period;

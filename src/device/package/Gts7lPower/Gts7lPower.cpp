@@ -4,7 +4,7 @@
 // 按键：电源键和音量下接在 PM8150 的 PON，音量上接在 PM8150L 的 3 号引脚，每 20 毫秒看一次，经触摸驱动发布的按键设备交给系统。
 // 电池：MAX77705 里的电量计，每 10 秒读一次，作为 IOPMPowerSource 交给 powerd。
 // 时钟：PM8150 的 RTC 从上电开始计数，三星把它和真实时间的差存在别处，所以差值由启动参数给出。
-// 温度：两组 TSENS，每秒读一次。芯片过热时逐档降低处理器的最高频率，冷却后恢复。
+// 温度：两组 TSENS，每秒读一次。芯片过热时逐档降低图形核心和处理器的最高频率，冷却后恢复。
 // 每样一个线程，写记录的另有一个，哪个停住都不影响别的。
 //
 // 启动参数
@@ -36,6 +36,7 @@ extern "C" {
 extern "C" void gts7l_buttons_start(void);          // Gts7lTouch
 extern "C" void gts7l_buttons(uint8_t pressed);     // 同上，各位与 TouchReport.h 的 BUTTON_* 相同
 extern "C" int gts7l_cpufreq_reduce(int rows);      // Gts7lPlatform，返回最多能降几档
+extern "C" int gts7l_gpu_reduce(int levels);        // Gts7lGpu，同上，降不了时返回 0
 extern "C" void clock_set_calendar_microtime(clock_sec_t seconds, clock_usec_t microseconds);
 
 class Gts7lBattery : public IOPMPowerSource {
@@ -277,8 +278,13 @@ void watchHeat(void *, wait_result_t) {
     struct health_sample s = {};
     s.cpu = s.gpu = s.other = INT32_MIN;
     if (sensing) sensors.read(&s.cpu, &s.gpu, &s.other);
-    const int rows = throttle.rows;
-    s.reduced = throttle_step(&throttle, s.cpu, s.gpu, s.other, limit);
+    // 图形核心热时先降它自己。它降不了，或者降到底仍然热，再连处理器一起降。能不能降要等它启动完才知道，所以每次都问
+    const int rows = throttle.rows, levels = throttle.gpu, most = gts7l_gpu_reduce(levels);
+    if (throttle_gpu(&throttle, s.gpu, most) != levels) {
+      gts7l_gpu_reduce(throttle.gpu);
+      if (!levels || !throttle.gpu) LOG("gpu %d, its speed reduced by %d levels", s.gpu, throttle.gpu);
+    }
+    s.reduced = throttle_step(&throttle, s.cpu, throttle.gpu < most ? INT32_MIN : s.gpu, s.other, limit);
     if (s.reduced != rows) {
       gts7l_cpufreq_reduce(s.reduced);
       if (!rows || !s.reduced) LOG("cpu %d gpu %d other %d, reduced by %d rows%s", s.cpu, s.gpu, s.other, s.reduced, throttle.blind ? ", the cpu temperature is unknown" : "");

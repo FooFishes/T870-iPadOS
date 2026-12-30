@@ -155,6 +155,11 @@ int main(void) {
     CHECK(throttle_step(&t, INT32_MIN, 480, 400, 16) == 6);                           // 只有一次读不到
     t = (struct throttle){0};
     for (int i = 0; i < 100; i++) CHECK(throttle_step(&t, 480, INT32_MIN, 450, 16) == 0);
+    // 图形核心先降自己：85 度以上降，中间不变，读不到不变，凉了恢复；降不了时一直是 0
+    struct throttle g = {0};
+    CHECK(throttle_gpu(&g, 800, 6) == 0 && throttle_gpu(&g, 860, 6) == 1 && throttle_gpu(&g, 960, 6) == 4 && throttle_gpu(&g, 960, 6) == 6);
+    CHECK(throttle_gpu(&g, 960, 6) == 6 && throttle_gpu(&g, 800, 6) == 6 && throttle_gpu(&g, INT32_MIN, 6) == 6 && throttle_gpu(&g, 740, 6) == 5);
+    CHECK(throttle_gpu(&g, 960, 0) == 0 && throttle_gpu(&g, INT32_MIN, 0) == 0 && g.rows == 0 && g.blind == 0);
   }
   // 采样时刻：正常时间隔不变，耽误了就跳过，不会连着补
   CHECK(next_tick(1000, 1003, 1000) == 2000 && next_tick(1000, 1999, 1000) == 2000 && next_tick(1000, 2000, 1000) == 3000 && next_tick(1000, 6400, 1000) == 7000);
