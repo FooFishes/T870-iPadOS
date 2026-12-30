@@ -34,9 +34,17 @@ struct touch_tracker {
 int touch_encode(struct touch_tracker *tracker, const struct nvt_contact *contacts, int count, uint8_t report[TOUCH_REPORT_SIZE]);
 
 // 笔在屏幕附近时，手掌也会碰到屏幕。这时已有的和新来的触点都不算数，直到它们离开屏幕
-struct palm_filter { unsigned rejected; };        // 第 i 位对应编号为 i 的触点
+// 断流以后不知道手掌还在不在：编号可能已经换给了一根手指。恢复后的第一帧里，还停在原处附近的才仍当作手掌
+enum { PALM_MOVED = 150 };                        // 像素，约 1.4 厘米
+struct palm_filter {
+  unsigned rejected;                              // 第 i 位对应编号为 i 的触点
+  bool lost;                                      // 中间断过，下一帧要核对位置
+  struct { uint16_t x, y; } at[NVT_CONTACTS];     // 被忽略的触点最后在哪里
+};
 // 把留下的触点写进 kept，返回个数
 int palm_reject(struct palm_filter *p, const struct nvt_contact *contacts, int count, bool pen_near, struct nvt_contact kept[NVT_CONTACTS]);
+// 断流时调用
+void palm_lost(struct palm_filter *p);
 // 已经报告过的触点变成手掌时，要先报告“取消”，否则接下来的抬起会被当成点按。没有要取消的触点时返回 0
 int touch_cancel(const struct touch_tracker *tracker, unsigned rejected, uint8_t report[TOUCH_REPORT_SIZE]);
 
@@ -68,8 +76,9 @@ bool touch_double_tap(struct double_tap *t, const struct nvt_contact *contacts, 
 enum button_source { BUTTONS_KEYS, BUTTONS_DOUBLE_TAP, BUTTONS_SCRIPT, BUTTON_SOURCES };
 struct button_mixer { uint8_t held[BUTTON_SOURCES], reported; };
 uint8_t buttons_held(const struct button_mixer *m);
-// 与上次报告的不同时返回 true，*report 是要发送的内容
-bool buttons_report(struct button_mixer *m, uint8_t *report);
+// 与上次交付的不同时返回 true，*report 是要发送的内容。系统收下以后再调用 buttons_delivered，否则下次还会给出
+bool buttons_report(const struct button_mixer *m, uint8_t *report);
+void buttons_delivered(struct button_mixer *m, uint8_t report);
 
 #ifdef __cplusplus
 }

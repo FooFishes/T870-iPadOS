@@ -66,9 +66,14 @@ class Gts7lHidPanel : public IOHIDDevice {
 public:
   using Kind = gts7l_hid_kind;
   static Gts7lHidPanel *publish(IOService *provider, const Kind &kind, OSDictionary *properties = nullptr);
-  void send(const uint8_t *data, size_t length) {
+  // 系统没有收下时隔一会儿再试两次：丢掉的如果是松开，系统会以为一直按着
+  bool send(const uint8_t *data, size_t length) {
     memcpy(report->getBytesNoCopy(), data, length);
-    handleReport(report, 0 /* 输入报告 */, 0);
+    for (int attempt = 0; attempt < 3; attempt++, IOSleep(2))
+      if (handleReport(report, 0 /* 输入报告 */, 0) == kIOReturnSuccess) return true;
+    undelivered++;
+    if ((undelivered & (undelivered - 1)) == 0) LOG("%s: %llu reports not accepted", kind->name, undelivered);
+    return false;
   }
   void free() override { OSSafeReleaseNULL(report); IOHIDDevice::free(); }
   OSString *newTransportString() const override { return OSString::withCString("I2C"); }
@@ -82,6 +87,7 @@ public:
 private:
   const Kind *kind;
   IOBufferMemoryDescriptor *report;
+  uint64_t undelivered;
 };
 OSDefineMetaClassAndStructors(Gts7lHidPanel, IOHIDDevice)
 
@@ -203,7 +209,7 @@ struct Mixing {
 // 调用时持有 Mixing
 void reportButtons() {
   uint8_t report;
-  if (buttons && buttons_report(&mixer, &report)) buttons->send(&report, sizeof(report));
+  if (buttons && buttons_report(&mixer, &report) && buttons->send(&report, sizeof(report))) buttons_delivered(&mixer, report);
 }
 
 void press(enum button_source source, uint8_t pressed) {
@@ -221,8 +227,9 @@ void releaseHome(thread_call_param_t, thread_call_param_t) { press(BUTTONS_DOUBL
 void wakeOnDoubleTap(const struct nvt_contact *contacts, int count) {
   static thread_call_t release;
   if (!touch_double_tap(&taps, contacts, count, milliseconds()) || !gts7l_display_blank() || gts7l_cover_closed()) return;
-  LOG("double tap, waking up");
   if (!release) release = thread_call_allocate(releaseHome, nullptr);
+  LOG("double tap, %s", release ? "waking up" : "but no timer to release the button");
+  if (!release) return;                    // 松不开的键不能按下
   uint64_t deadline;
   press(BUTTONS_DOUBLE_TAP, BUTTON_HOME);
   clock_interval_to_deadline(60, kMillisecondScale, &deadline);
@@ -252,6 +259,7 @@ void cancelTouches() {
   if (cancelled) screen->send(report, sizeof(report));
   if (touch_encode(&tracker, nullptr, 0, report)) screen->send(report, sizeof(report));
   taps = {};
+  palm_lost(&palms);
   if (worthLogging(++times)) LOG("no usable data for %u ms, %llu times%s", TOUCH_LOST_AFTER, times, cancelled ? ", touches cancelled" : "");
 }
 
@@ -429,11 +437,13 @@ IOService *waitForDriver(IOService *device) {
 }
 
 // 按键不依赖触摸屏，在自己的线程里发布
+bool publishing;
 void publishButtons(void *, wait_result_t) {
   IOService *controller = hidController();
   Gts7lHidPanel *panel = controller ? Gts7lHidPanel::publish(controller, buttonsKind) : nullptr;
   IOService *driver = panel ? waitForDriver(panel) : nullptr;
   LOG("buttons %s", driver ? "published" : panel ? "published, but no driver took them" : "FAILED");
+  if (!panel) return __atomic_clear(&publishing, __ATOMIC_RELEASE);
   Mixing alone;
   buttons = panel;
   reportButtons();                                 // 在这之前按住的
@@ -489,12 +499,13 @@ extern "C" IOService *gts7l_hid_publish(const gts7l_hid_kind *kind, OSDictionary
 }
 extern "C" void gts7l_hid_send(IOService *device, const uint8_t *report, size_t length) { static_cast<Gts7lHidPanel *>(device)->send(report, length); }
 
-// 发布按键设备，只做一次。触摸驱动和按键驱动（Gts7lPower）谁先启动谁调用
+// 发布按键设备，成功过就不再做。触摸驱动和按键驱动（Gts7lPower）谁先启动谁调用
 extern "C" void gts7l_buttons_start(void) {
-  static bool started;
   thread_t thread;
-  if (__atomic_test_and_set(&started, __ATOMIC_ACQ_REL)) return;
-  if (kernel_thread_start(publishButtons, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+  if (__atomic_test_and_set(&publishing, __ATOMIC_ACQ_REL)) return;
+  if (kernel_thread_start(publishButtons, nullptr, &thread) == KERN_SUCCESS) return thread_deallocate(thread);
+  LOG("no thread to publish the buttons");
+  __atomic_clear(&publishing, __ATOMIC_RELEASE);
 }
 
 // 由 Gts7lPlatform 在 bsd_init 里调用

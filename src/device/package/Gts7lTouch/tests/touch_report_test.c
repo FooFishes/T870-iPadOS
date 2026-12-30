@@ -96,6 +96,18 @@ int main(void) {
     CHECK(palm_reject(&palms, two, 2, false, kept) == 0 && palm_reject(&palms, two + 1, 1, false, kept) == 0);
     CHECK(palm_reject(&palms, two, 2, false, kept) == 1 && kept[0].id == 0);      // 0 号抬起后又按下，4 号还是手掌
     CHECK(palm_reject(&palms, two, 0, true, kept) == 0 && palm_reject(&palms, two, 2, false, kept) == 2);
+    // 手掌被忽略时断流，恢复后没有先读到空的一帧。仍在原处附近的还是手掌；编号相同、位置却远的是新来的手指
+    CHECK(palm_reject(&palms, two, 2, true, kept) == 0);
+    palm_lost(&palms);
+    two[0].x += 90; two[0].y += 90; two[1].x = 300; two[1].y = 400;
+    CHECK(palm_reject(&palms, two, 2, false, kept) == 1 && kept[0].id == 4 && palms.rejected == 1);
+    CHECK(palm_reject(&palms, two, 2, false, kept) == 1);
+    two[0].x = 1500;                                                              // 没有断流时，手掌可以慢慢滑远
+    CHECK(palm_reject(&palms, two, 2, false, kept) == 1 && palms.rejected == 1);
+    palm_lost(&palms);                                                            // 断流后手掌已经抬起，编号不在了
+    CHECK(palm_reject(&palms, two + 1, 1, false, kept) == 1 && !palms.rejected);
+    palm_lost(&palms);                                                            // 笔还在附近时都不算
+    CHECK(palm_reject(&palms, two, 2, true, kept) == 0 && palms.rejected == 0x11);
   }
   // 双击：按下时刻、抬起时刻、位置、按住期间移动的距离
   static const struct { unsigned down1, up1, x1, move1, down2, up2, x2; bool result; } taps[] = {
@@ -151,19 +163,20 @@ int main(void) {
     struct button_mixer m = {0};
     uint8_t sent;
     m.held[BUTTONS_KEYS] = key;
-    CHECK(buttons_report(&m, &sent) && sent == key && !buttons_report(&m, &sent));
+    CHECK(buttons_report(&m, &sent) && sent == key && buttons_report(&m, &sent) && sent == key);   // 系统没有收下，仍要再发
+    buttons_delivered(&m, sent); CHECK(!buttons_report(&m, &sent));
     m.held[BUTTONS_DOUBLE_TAP] = BUTTON_HOME;
-    CHECK(buttons_report(&m, &sent) && sent == (key | BUTTON_HOME));
+    CHECK(buttons_report(&m, &sent) && sent == (key | BUTTON_HOME)); buttons_delivered(&m, sent);
     m.held[BUTTONS_DOUBLE_TAP] = 0;
-    CHECK(buttons_report(&m, &sent) && sent == key && buttons_held(&m) == key);
+    CHECK(buttons_report(&m, &sent) && sent == key && buttons_held(&m) == key); buttons_delivered(&m, sent);
     m.held[BUTTONS_KEYS] = 0;
-    CHECK(buttons_report(&m, &sent) && sent == 0 && !buttons_report(&m, &sent));
+    CHECK(buttons_report(&m, &sent) && sent == 0); buttons_delivered(&m, sent); CHECK(!buttons_report(&m, &sent));
   }
   // 两个来源按住同一个键，都松开才算松开
   {
     struct button_mixer m = {.held = {[BUTTONS_KEYS] = BUTTON_POWER, [BUTTONS_SCRIPT] = BUTTON_POWER}};
     uint8_t sent;
-    CHECK(buttons_report(&m, &sent) && sent == BUTTON_POWER);
+    CHECK(buttons_report(&m, &sent) && sent == BUTTON_POWER); buttons_delivered(&m, sent);
     m.held[BUTTONS_SCRIPT] = 0;
     CHECK(!buttons_report(&m, &sent));
     m.held[BUTTONS_KEYS] = 0;
