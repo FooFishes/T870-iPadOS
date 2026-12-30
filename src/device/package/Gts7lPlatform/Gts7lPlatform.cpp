@@ -249,6 +249,8 @@ static void startLate (void *seconds, wait_result_t)
 {
   IOSleep ((unsigned)(uintptr_t)seconds * 1000);
   IOLog ("Gts7lPlatform: starting the late drivers\n");
+  gts7l_pen_start ();
+  IOSleep (6000);
   gts7l_audio_start ();
 }
 
@@ -307,13 +309,13 @@ extern "C" void gts7l_platform_start (void)
   gts7l_wifi_start ();
   gts7l_bluetooth_start ();
   gts7l_dsp_start ();
-  gts7l_pen_start ();
   gts7l_motion_start ();
   unsigned late = 0;
   thread_t  latecomer;
   if (PE_parse_boot_argn ("gts7l-late", &late, sizeof (late)) && late) {
     if (kernel_thread_start (startLate, (void *)(uintptr_t)late, &latecomer) == KERN_SUCCESS) { thread_deallocate (latecomer); }
   } else {
+    gts7l_pen_start ();
     gts7l_audio_start ();
   }
 }
