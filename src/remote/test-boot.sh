@@ -15,6 +15,22 @@ state() { pad where 2>/dev/null | sed 's/.*：//' || true; }
 boot_id() { pad shell 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null | tr -d '\r' | tail -1 || true; }
 push() { pad push "$(cygpath -m "$1")" "$2" | tail -1; }
 
+# 电源芯片记下的上一次断电和这一次开机的原因。TWRP 的内核日志很快会被覆盖，所以一回来就取。
+# 只取这几种行：内核日志里别的行可能带有序列号
+power_reason() {
+  local try
+  mkdir -p "$1"
+  # TWRP 刚启动时 adb 会断开一次，取不到就重试
+  for try in 1 2 3 4 5 6; do
+    pad shell 'echo "reset_reason $(cat /proc/reset_reason)"; dmesg' 2>/dev/null | tr -d '\r' |
+      grep -ai '^reset_reason\|PMIC@SID\|power-on reason\|power-off reason\|update_reset_reason' |
+      grep -aiv 'serial\|androidboot\|command line' > "$1/power-reason.txt" || true
+    [ -s "$1/power-reason.txt" ] && break
+    sleep 1
+  done
+  if [ -s "$1/power-reason.txt" ]; then cut -c1-200 "$1/power-reason.txt" | head -12; else echo "没有取到断电原因"; fi
+}
+
 wait_recovery() {
   local end=$((SECONDS + $1))
   while [ $SECONDS -lt $end ]; do
@@ -73,7 +89,13 @@ restore() {
 
 collect() {
   mkdir -p "$1"
-  pad pull /sys/fs/pstore/console-ramoops-0 "$(cygpath -m "$1/console-ramoops-0")" | tail -1 || echo "没有取到日志"
+  # 内核停止或提前重启时，原因只在这份日志里。adb 断开时重试，确实没有时才说没有
+  local try
+  for try in 1 2 3 4 5 6; do
+    pad pull /sys/fs/pstore/console-ramoops-0 "$(cygpath -m "$1/console-ramoops-0")" 2> /dev/null | tail -1 && break
+    [ "$(pad shell 'ls /sys/fs/pstore | wc -l' 2>/dev/null | tr -d '\r')" = 0 ] && { echo "平板上没有上一次的内核日志"; break; }
+    sleep 2
+  done
   # 三星引导程序对上一次异常复位的摘要。RWC 是它的计数，没有增加说明内容是以前的
   pad shell cat /proc/auto_comment 2>/dev/null | tr -d '\r' > "$1/reset-summary.txt" || true
   echo "异常复位计数 $(grep -o 'RWC=[0-9]*' "$1/reset-summary.txt" | head -1)，原因 $(grep -o 'Upload Cause.*' "$1/reset-summary.txt" | head -1)"
@@ -111,6 +133,7 @@ run() {
   done
   [ ${#after} = 36 ] && [ "$after" != "$before" ] || { echo "$((SECONDS - start)) 秒内没有回到 TWRP，请用按键进入后执行 collect"; exit 2; }
   echo "$(date +%T) 已回到 TWRP，共 $((SECONDS - start)) 秒"
+  power_reason "$2"
   collect "$2"
 }
 

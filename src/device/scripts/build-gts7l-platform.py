@@ -39,7 +39,7 @@ def main():
     out = ROOT / 'build/gts7l-platform'
     out.mkdir(parents=True, exist_ok=True)
     objects = []
-    for name in ('Gts7lPlatform', 'CpuFrequency', 'SyscallTrace'):
+    for name in ('Gts7lPlatform', 'CpuFrequency', 'LastLog', 'SyscallTrace'):
         target = out / f'{name}.o'
         # 设备层的 package/ 在构建目录里是 kits/<kit>
         command, directory = compile_command(ROOT / f'kits/gts7lwifi/Gts7lPlatform/{name}.cpp', target)

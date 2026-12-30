@@ -59,6 +59,8 @@ class Gts7lUfsController : public IOService {
   uint64_t commandPhysical = 0, dataPhysical = 0;
   IOLock *gate = nullptr;
   bool online = false;
+  volatile bool closing = false;  // 即将重启，控制器只留给 writeLast
+  struct ufs_capacity dataCapacity = {};
 
   // 系统分区的校验。lba 是逻辑单元里的块号
   struct Verified {
@@ -103,6 +105,10 @@ public:
   IOReturn transferData(const struct ufs_capacity &capacity, uint64_t block, uint32_t blocks,
                         IOMemoryDescriptor *buffer, uint64_t offset, bool write);
   IOReturn synchronizeData();
+  // 读数据分区的一块，block 从分区开头算起
+  bool readDataBlock(uint64_t block, void *bytes);
+  // 重启前的最后一次写入：panic 时也能用，不睡眠、不加锁、不分配内存。blocks 是每一块的位置
+  bool writeLast(const uint64_t *blocks, unsigned count, void (*fill)(uint8_t *bytes, size_t length));
   bool isOnline() const { return online; }
   // 第 partition 个分区受校验时返回对应的记录
   const struct root_volume *verifiedVolume(uint32_t partition) const {
@@ -111,6 +117,7 @@ public:
   }
 };
 OSDefineMetaClassAndStructors(Gts7lUfsController, IOService)
+static Gts7lUfsController *dataController; // 发布了数据分区的控制器
 
 // ---- 磁盘 ----
 
@@ -317,13 +324,14 @@ enum ufs_status Gts7lUfsController::ring(struct ufs_result *result) {
     if (host.read(UFS_REG_IS) & UFS_IS_FATAL) break;
     now = mach_absolute_time();
     if (now >= deadline) break;
-    if (now < poll) IODelay(2); else IOSleep(1);
+    if (now < poll || closing) IODelay(2); else IOSleep(1);
   }
   barrier();
   uint32_t interrupts = host.read(UFS_REG_IS);
   if ((host.read(UFS_REG_UTRLDBR) & 1) || (interrupts & UFS_IS_FATAL)) {
     // 控制器可能还会访问缓冲区：停用驱动，并且不再释放这两块内存
     online = false;
+    if (closing) return UFS_PENDING; // panic 时不能再写日志
     LOG("controller stopped: doorbell %08x is %08x hcs %08x errors %08x %08x %08x %08x %08x", host.read(UFS_REG_UTRLDBR),
         interrupts, host.read(UFS_REG_HCS), host.read(UFS_REG_UECPA), host.read(UFS_REG_UECDL), host.read(UFS_REG_UECN),
         host.read(UFS_REG_UECT), host.read(UFS_REG_UECDME));
@@ -339,6 +347,7 @@ enum ufs_status Gts7lUfsController::ring(struct ufs_result *result) {
 
 // 调用者持有 gate，或处于还没有其他使用者的启动阶段
 enum ufs_status Gts7lUfsController::run(const struct ufs_command *c, uint8_t lun, struct ufs_result *result) {
+  while (closing) IOSleep(1000); // 马上就要重启，停在这里比报错好
   enum ufs_status status = UFS_HOST_ERROR;
   for (unsigned attempt = 0; attempt < 4; attempt++) {
     if (!ufs_prepare(command->getBytesNoCopy(), commandPhysical, c, lun, dataPhysical, &dataWindow)) return UFS_HOST_ERROR;
@@ -469,6 +478,45 @@ IOReturn Gts7lUfsController::synchronizeData() {
 }
 
 // 系统在磁盘上面建立了哪些对象：驱动、整盘、分区表、分区
+bool Gts7lUfsController::readDataBlock(uint64_t block, void *bytes) {
+  if (block >= dataWindow.blocks) return false;
+  IOLockLock(gate);
+  const bool done = readRaw(dataWindow.lun, dataCapacity, dataWindow.first + block, 1) == kIOReturnSuccess;
+  if (done) memcpy(bytes, data->getBytesNoCopy(), dataCapacity.block_size);
+  IOLockUnlock(gate);
+  return done;
+}
+
+bool Gts7lUfsController::writeLast(const uint64_t *blocks, unsigned count, void (*fill)(uint8_t *bytes, size_t length)) {
+  const uint32_t size = dataCapacity.block_size;
+  if (closing || !online || !size || count > transferSize / size) return false;
+  closing = true;
+  barrier();
+  // 其他线程可能刚填好请求还没有敲门铃，也可能有一个请求正在进行
+  IODelay(1000);
+  for (unsigned waited = 0; (host.read(UFS_REG_UTRLDBR) & 1) && waited < 500000; waited += 10) IODelay(10);
+  if (host.read(UFS_REG_UTRLDBR) & 1) return false;
+  fill(static_cast<uint8_t *>(data->getBytesNoCopy()), static_cast<size_t>(count) * size);
+  barrier();
+  struct ufs_command c;
+  struct ufs_result r = {};
+  bool done = true;
+  auto send = [&](uint64_t physical) {
+    for (unsigned attempt = 0; attempt < 3; attempt++) {
+      if (!ufs_prepare(command->getBytesNoCopy(), commandPhysical, &c, dataWindow.lun, physical, &dataWindow)) return false;
+      if (ring(&r) == UFS_OK) return true;
+    }
+    return false;
+  };
+  for (unsigned at = 0, length; at < count; at += length) {
+    for (length = 1; at + length < count && blocks[at + length] == blocks[at] + length;) length++;
+    if (blocks[at] + length > dataWindow.blocks || !ufs_cmd_write(&c, dataWindow.first + blocks[at], length, size, dataCapacity.blocks) ||
+        !send(dataPhysical + static_cast<uint64_t>(at) * size)) done = false;
+  }
+  ufs_cmd_synchronize_cache(&c);
+  return send(dataPhysical) && done;
+}
+
 static void logClients(IOService *service, unsigned depth) {
   if (depth > 6) return;
   OSIterator *clients = service->getClientIterator();
@@ -670,7 +718,7 @@ bool Gts7lUfsController::start(IOService *provider) {
     restricted = verifiedCount || sm8250;
     if (restricted && !verifiedCount) continue;
     if (mode >= 2 && online) published = publish(lun, capacity, identity, false);
-    if (published && dataWindow.blocks) publish(lun, capacity, identity, true);
+    if (published && dataWindow.blocks && publish(lun, capacity, identity, true)) { dataCapacity = capacity; retain(); dataController = this; }
   }
   LOG("done, %s", published ? "disk available" : online ? "no disk published" : "controller stopped");
   return true;
@@ -691,6 +739,12 @@ void Gts7lUfsController::free() {
   smmu.release();
   if (gate) { IOLockFree(gate); gate = nullptr; }
   IOService::free();
+}
+
+// 给 Gts7lPlatform/LastLog.cpp 使用
+extern "C" bool gts7l_ufs_read_data_block(uint64_t block, void *bytes) { return dataController && dataController->readDataBlock(block, bytes); }
+extern "C" bool gts7l_ufs_write_last(const uint64_t *blocks, unsigned count, void (*fill)(uint8_t *bytes, size_t length)) {
+  return dataController && dataController->writeLast(blocks, count, fill);
 }
 
 // 由 Gts7lPlatform 在 bsd_init 里调用

@@ -6,6 +6,7 @@
 //   gts7l-syscfg=1      发布空的出厂信息
 //   ps-hold=<物理地址>  PS_HOLD 寄存器，写 0 使电源芯片复位；不给时只用 PSCI
 //   autoreset=<秒>      启动后经过这段时间就重启，用于无按键的测试
+//   gts7l-last=1        重启前把控制台日志写进闪存，见 LastLog.cpp
 //
 // 重启后进入哪个系统由 UEFI 写好的重启原因决定，见 src/uefi 的 ResetMark.c
 #include <IOKit/IOLib.h>
@@ -48,10 +49,14 @@ static void spin (unsigned milliseconds)
   while (__builtin_arm_rsr64 ("CNTVCT_EL0") - start < frequency / 1000 * milliseconds) { __asm__ volatile ("isb"); }
 }
 
+extern "C" void gts7l_last_write (unsigned type);  // LastLog.cpp
+extern "C" void gts7l_last_start (void);
+
 static int haltRestart (unsigned int type)
 {
   const bool restart = type == kPERestartCPU || type == kPEPanicRestartCPU;
   if (!restart && type != kPEHaltCPU) { return 0; }
+  gts7l_last_write (type);
   __asm__ volatile ("dsb sy");
   if (restart && psHold) {
     *psHold = 0;
@@ -247,6 +252,7 @@ extern "C" void gts7l_platform_start (void)
 
   gts7l_power_start ();
   gts7l_ufs_start ();
+  gts7l_last_start ();
   gts7l_touch_start ();
   gts7l_gpu_start ();
 }
