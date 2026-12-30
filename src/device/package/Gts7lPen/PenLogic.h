@@ -55,6 +55,19 @@ bool pen_update(struct pen_tracker *t, const uint8_t data[PEN_PACKET_SIZE], uint
 // 笔还在附近却很久没有数据时，当作已经离开。返回值的含义同上
 bool pen_expire(struct pen_tracker *t, uint64_t now);
 
+// 熄屏时停下，亮屏时工作。芯片应答了命令才算数；没有应答时不知道它收到没有，隔一会儿再发，一次比一次久，直到应答为止。
+// 要求变了就马上重新开始。全部为 0 时表示还不知道芯片的状态
+enum { PEN_RETRY_FIRST = 50, PEN_RETRY_LAST = 1600 };   // 毫秒
+struct pen_power {
+  bool running, sure;                           // 芯片最后一次应答时的状态；之后没有命令失败过
+  bool asked;                                   // 上一条命令要求的状态
+  uint32_t failures;                            // 连续失败的次数
+  uint64_t retry;                               // 失败以后最早什么时候再发
+};
+// 现在要发的命令，0 表示不用发
+uint8_t pen_power_command(const struct pen_power *p, bool wanted, uint64_t now);
+void pen_power_answer(struct pen_power *p, bool wanted, bool answered, uint64_t now);
+
 extern const uint8_t pen_descriptor[], cover_descriptor[];
 extern const size_t pen_descriptor_size, cover_descriptor_size;
 void pen_encode(const struct pen_sample *sample, uint8_t report[PEN_REPORT_SIZE]);

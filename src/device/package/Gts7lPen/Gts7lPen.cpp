@@ -224,13 +224,41 @@ class Wacom {
   struct pen_tracker tracker = {};
   uint64_t failures = 0, packets = 0;
   uint32_t failedInARow = 0, railAddress = 0;      // railAddress 不为 0 表示供电是这里打开的
-  bool running = false;
+  struct pen_power state = {};
+  bool dark = false;
 
-  bool command(uint8_t value) {
+  // attempt 是第几次发这条命令，一直没有应答时只记一部分
+  bool command(uint8_t value, uint32_t attempt) {
     const bool ok = bus.transfer(PEN_ADDRESS, &value, 1, nullptr, 0);
-    if (!ok) LOG("command %02x failed, bus status %08x", value, bus.lastError);
+    if (!ok && worthLogging(attempt)) LOG("command %02x failed %u times, bus status %08x", value, attempt, bus.lastError);
+    if (ok && attempt > 1) LOG("command %02x answered after %u attempts", value, attempt);
     IOSleep(50);
     return ok;
+  }
+  bool insist(uint8_t value) {
+    for (uint32_t attempt = 1; attempt <= 5; attempt++) if (command(value, attempt)) return true;
+    return false;
+  }
+
+  // 让芯片随屏幕工作和停下。熄屏时停下省电，也不会被笔碰亮；没有应答时下一次 poll 再试
+  void follow() {
+    if (gts7l_display_blank() != dark) {
+      dark = !dark;
+      if (dark) expire(~0ull);                     // 芯片停下以后不会再说笔离开了
+    }
+    const uint8_t value = pen_power_command(&state, !dark, milliseconds());
+    if (!value) return;
+    const bool ok = command(value, state.asked == !dark ? state.failures + 1 : 1);
+    pen_power_answer(&state, !dark, ok, milliseconds());
+    if (!ok) return;
+    failedInARow = 0;
+    LOG("%s", dark ? "stopped while the screen is off" : "started again");
+  }
+
+  void expire(uint64_t now) {
+    if (!pen_expire(&tracker, now)) return;
+    LOG("no data from the pen any more");
+    deliver(tracker.now);
   }
 
   // ---- 供电 ----
@@ -320,16 +348,16 @@ public:
     if (!open(interruptPin, &interrupt)) return false;
     interrupt.write(0, 0);                         // 普通输入，不用内部电阻
     LOG("interrupt level %u", high(interrupt));
-    running = command(PEN_COMMAND_LEAVE_SURVEY) && command(PEN_COMMAND_STOP) && command(PEN_COMMAND_START);
-    return running;
+    if (!insist(PEN_COMMAND_LEAVE_SURVEY) || !insist(PEN_COMMAND_STOP) || !insist(PEN_COMMAND_START)) return false;
+    pen_power_answer(&state, true, true, milliseconds());
+    return true;
   }
 
   // 连续读失败约一秒，芯片已经不能用
   bool broken() const { return failedInARow >= 50; }
 
   void stop(const char *where) {
-    running = false;
-    if (pen_expire(&tracker, ~0ull)) deliver(tracker.now);   // 不让光标和手掌过滤一直留着
+    expire(~0ull);                                 // 不让光标和手掌过滤一直留着
     if (!railAddress) { LOG("stopped: %s", where); return; }
     const RpmhCommand off = {railAddress + 4, 0};
     LOG("stopped: %s, switching the supply off: %s", where, rpmh.write(&off, 1) ? "done" : "NOT confirmed");
@@ -340,24 +368,23 @@ public:
   // 有数据时芯片把中断引脚拉低，读走一个包就松开。返回多少毫秒之后再来看
   unsigned poll() {
     uint8_t data[PEN_PACKET_SIZE];
-    // 熄屏时让芯片停下，省电，也不会被笔碰亮
-    if (gts7l_display_blank() == running) {
-      running = !running;
-      command(running ? PEN_COMMAND_START : PEN_COMMAND_STOP);
-      LOG("%s", running ? "started again" : "stopped while the screen is off");
-    }
+    follow();
     if (high(interrupt)) {
-      if (pen_expire(&tracker, milliseconds())) { LOG("no data from the pen any more"); deliver(tracker.now); }
-      return !running ? 50 : penNear ? 1 : 8;
+      expire(milliseconds());
+      return dark || !state.sure ? 50 : penNear ? 1 : 8;
     }
     if (!bus.receive(PEN_ADDRESS, data, sizeof(data))) {
-      failedInARow++;
+      // 停着的芯片不回答不算坏
+      if (state.sure && state.running) failedInARow++;
       if (worthLogging(++failures)) LOG("read failed %llu times, bus status %08x", failures, bus.lastError);
-      return 20;
+      expire(milliseconds());
+      return dark || !state.sure ? 50 : 20;
     }
     failedInARow = 0;
     if (worthLogging(++packets)) LOG("packet %llu: kind %u, state %x", packets, data[0] & 15, data[0] >> 4);   // 不记位置
-    if (pen_update(&tracker, data, milliseconds())) deliver(tracker.now);
+    // 停下的命令还没有应答时可能仍有数据，读走，但不交给系统
+    if (!dark && pen_update(&tracker, data, milliseconds())) deliver(tracker.now);
+    else expire(milliseconds());                   // 只来别的包、没有坐标时也一样
     return 1;
   }
 };

@@ -178,6 +178,45 @@ static void summaries(void) {
   CHECK(sum.left == 40 && sum.right == 50 && sum.top == 60 && sum.bottom == 70 && sum.tilt_x == -128 && sum.tilt_y == -128);
 }
 
+// 屏幕熄灭又点亮，其间芯片有几条命令没有应答。每 50 毫秒看一次，返回芯片多久以后才与屏幕一致
+static uint64_t settle(bool wanted, int unanswered, bool really, int *sent) {
+  struct pen_power p = {.running = !wanted, .sure = true, .asked = !wanted};
+  bool chip = !wanted;
+  *sent = 0;
+  for (uint64_t now = 1000; now < 100000; now += 50) {
+    const uint8_t command = pen_power_command(&p, wanted, now);
+    if (command) {
+      const bool answered = (*sent)++ >= unanswered;
+      CHECK(command == (wanted ? PEN_COMMAND_START : PEN_COMMAND_STOP));
+      if (answered || really) chip = wanted;             // really：其实收到了，只是没有应答
+      pen_power_answer(&p, wanted, answered, now);
+    }
+    if (p.sure) { CHECK(p.running == wanted && chip == wanted && !pen_power_command(&p, wanted, now + 100000)); return now - 1000; }
+  }
+  return ~0ull;
+}
+
+static void power(void) {
+  int sent;
+  for (int wanted = 0; wanted < 2; wanted++)
+    for (int really = 0; really < 2; really++) {
+      CHECK(settle(wanted, 0, really, &sent) == 0 && sent == 1);
+      CHECK(settle(wanted, 1, really, &sent) == 50 && sent == 2);
+      CHECK(settle(wanted, 3, really, &sent) == 350 && sent == 4);
+      CHECK(settle(wanted, 20, really, &sent) < 40000 && sent == 21);
+    }
+  // 唤醒的命令失败以后又熄屏：马上发停止，不等上一条的间隔。它可能其实收到了，所以就算原来就是停着的也要发
+  struct pen_power p = {.sure = true};
+  for (int i = 0; i < 6; i++) pen_power_answer(&p, true, false, 1000);
+  CHECK(p.retry == 2600 && !pen_power_command(&p, true, 2599) && pen_power_command(&p, true, 2600) == PEN_COMMAND_START);
+  CHECK(pen_power_command(&p, false, 1001) == PEN_COMMAND_STOP);
+  pen_power_answer(&p, false, false, 1001);
+  CHECK(p.failures == 1 && p.retry == 1051);
+  pen_power_answer(&p, false, true, 1051);
+  CHECK(p.sure && !p.running && !p.failures && !pen_power_command(&p, false, 1051) && pen_power_command(&p, true, 1051) == PEN_COMMAND_START);
+  CHECK(pen_power_command(&(struct pen_power){0}, false, 0) == PEN_COMMAND_STOP);
+}
+
 static void cover(void) {
   struct cover_tracker t = {0};
   CHECK(!cover_update(&t, false, 0) && !cover_update(&t, true, 100) && !cover_update(&t, true, 139));
@@ -187,7 +226,7 @@ static void cover(void) {
 }
 
 int main(void) {
-  info(); packets(); tracking(); reports(); directions(); strokes(); summaries(); cover();
+  info(); packets(); tracking(); reports(); directions(); strokes(); summaries(); power(); cover();
   printf("%d checks, %d failures\n", checks, failures);
   return failures != 0;
 }

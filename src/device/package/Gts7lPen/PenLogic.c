@@ -102,6 +102,23 @@ bool pen_expire(struct pen_tracker *t, uint64_t now) {
   return leave(t);
 }
 
+uint8_t pen_power_command(const struct pen_power *p, bool wanted, uint64_t now) {
+  if (p->sure && p->running == wanted) return 0;
+  if (p->failures && p->asked == wanted && now < p->retry) return 0;
+  return wanted ? PEN_COMMAND_START : PEN_COMMAND_STOP;
+}
+
+void pen_power_answer(struct pen_power *p, bool wanted, bool answered, uint64_t now) {
+  if (p->asked != wanted) p->failures = 0;
+  p->asked = wanted;
+  p->sure = answered;
+  if (answered) { p->running = wanted; p->failures = 0; return; }
+  uint64_t pause = PEN_RETRY_FIRST;
+  for (uint32_t i = 0; i < p->failures && pause < PEN_RETRY_LAST; i++) pause *= 2;
+  p->retry = now + pause;
+  p->failures++;
+}
+
 // 顶层集合必须是数字化仪的 Stylus（0x20），backboardd 靠它认出内置的手写笔。
 // 有 Untouch 时，IOHIDEventDriver 才会生成系统要求的“父事件加一个触点”的结构。
 // 倾角不在这里：这种结构的事件里它会被丢掉，由驱动另外写进事件
