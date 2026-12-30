@@ -14,3 +14,4 @@ shown-file-paths.patch
 verified-volume.patch
 split-method-lookup.patch
 system-code.patch
+file-protection.patch
