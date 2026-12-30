@@ -92,6 +92,10 @@ static void detection(void) {
   // 样本中断很久之后重新开始
   now += 60000;
   assert(roll(&d, 180, 400, &changes) == FACING_UPSIDE_DOWN);
+  // 中断之后方向没有变也要再报告一次，系统可能是这时才开始听的
+  now += 60000;
+  changes = 0;
+  assert(roll(&d, 180, 400, &changes) == FACING_UPSIDE_DOWN && changes == 1);
 }
 
 int main(void) {

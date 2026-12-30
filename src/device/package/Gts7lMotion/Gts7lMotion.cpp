@@ -222,7 +222,8 @@ extern "C" uint32_t gts7l_motion_interval(enum motion_kind kind) {
   if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE) || kind >= MOTION_KINDS) return 0;
   const auto *service = kind == MOTION_LIGHT ? light : vectors[kind];
   const uint32_t wanted = service ? service->wanted() : 0;
-  if (kind == MOTION_ACCELEROMETER) return wanted ? min(wanted, slowest) : slowest;
+  // 屏幕方向由加速度计判断。两者都没有程序需要时（例如熄屏）让它停下
+  if (kind == MOTION_ACCELEROMETER && facing->wanted()) return wanted ? min(wanted, slowest) : slowest;
   return wanted;
 }
 

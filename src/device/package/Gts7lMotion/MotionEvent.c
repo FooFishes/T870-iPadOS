@@ -76,10 +76,11 @@ static enum motion_facing classify(const int32_t g[3]) {
 }
 
 enum motion_facing motion_detect(struct motion_detector *d, const int32_t gravity[3], uint64_t time) {
-  // 平滑的时间常数约 100 毫秒；样本中断过就从头开始
+  // 平滑的时间常数约 100 毫秒；样本中断过就从头开始，这期间平板可能转过，所以方向也要重新确定并报告
   const uint64_t step = time - d->last;
   const bool fresh = !d->started || step > 1000;
   for (int i = 0; i < 3; i++) d->gravity[i] = fresh ? gravity[i] : d->gravity[i] + (int32_t)(((int64_t)gravity[i] - d->gravity[i]) * (int64_t)step / (int64_t)(step + 100));
+  if (fresh) d->facing = FACING_UNKNOWN;
   d->started = true;
   d->last = time;
   int64_t square = 0;
