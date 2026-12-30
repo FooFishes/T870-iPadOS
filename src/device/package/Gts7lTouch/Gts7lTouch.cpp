@@ -11,6 +11,8 @@
 //       t秒               只截图
 //       t秒:横.纵          点一下
 //       t秒:横.纵.横.纵[.毫秒]   从一处划到另一处，默认 200 毫秒
+//       t秒:p横.纵.横.纵[.毫秒]  用手写笔画一笔（Gts7lPen）
+//       t秒:c1、t秒:c0      合上、打开保护壳
 //       t秒:k按键          按一下实体按键：1 主屏幕，2 电源，4 音量上，8 音量下，12 两个一起按（旋转屏幕）
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOCatalogue.h>
@@ -22,6 +24,7 @@
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSUnserialize.h>
 #include <pexpert/pexpert.h>
+#include "HidDevices.h"
 #include "I2cBus.h"
 #include "OriginalHidDevice.h"
 #include "TouchReport.h"
@@ -45,6 +48,8 @@ static_assert(VENDOR == 1256 && PRODUCT == 2160, "personalities");
 extern "C" void gts7l_screenshot(uint32_t number);   // Gts7lDisplay
 extern "C" bool gts7l_display_blank(void);           // 同上，屏幕是否已熄灭
 extern "C" void gts7l_buttons(uint8_t pressed);
+extern "C" void gts7l_pen_stroke(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ms);   // Gts7lPen
+extern "C" void gts7l_cover(bool closed);
 extern "C" uintptr_t gts7l_event_driver_vtable[];   // IOHIDEventDriver 的虚函数表，由构建脚本绑定
 
 // ---- 交给系统的设备 ----
@@ -52,8 +57,8 @@ extern "C" uintptr_t gts7l_event_driver_vtable[];   // IOHIDEventDriver 的虚�
 class Gts7lHidPanel : public IOHIDDevice {
   OSDeclareDefaultStructors(Gts7lHidPanel)
 public:
-  struct Kind { const char *name; const uint8_t *descriptor; const size_t *descriptorSize; size_t reportSize; };
-  static Gts7lHidPanel *publish(IOService *provider, const Kind &kind);
+  using Kind = gts7l_hid_kind;
+  static Gts7lHidPanel *publish(IOService *provider, const Kind &kind, OSDictionary *properties = nullptr);
   void send(const uint8_t *data, size_t length) {
     memcpy(report->getBytesNoCopy(), data, length);
     handleReport(report, 0 /* 输入报告 */, 0);
@@ -73,12 +78,20 @@ private:
 };
 OSDefineMetaClassAndStructors(Gts7lHidPanel, IOHIDDevice)
 
-Gts7lHidPanel *Gts7lHidPanel::publish(IOService *provider, const Kind &kind) {
+static void copyProperties(OSDictionary *from, IOService *to) {
+  OSCollectionIterator *keys = from ? OSCollectionIterator::withCollection(from) : nullptr;
+  while (OSObject *entry = keys ? keys->getNextObject() : nullptr)
+    if (auto *key = OSDynamicCast(OSSymbol, entry)) to->setProperty(key, from->getObject(key));
+  OSSafeReleaseNULL(keys);
+}
+
+Gts7lHidPanel *Gts7lHidPanel::publish(IOService *provider, const Kind &kind, OSDictionary *properties) {
   auto *panel = OSTypeAlloc(Gts7lHidPanel);
   if (!panel || !panel->init()) { OSSafeReleaseNULL(panel); return nullptr; }
   panel->kind = &kind;
   panel->report = IOBufferMemoryDescriptor::withCapacity(kind.reportSize, kIODirectionOut);
   panel->setProperty("Built-In", kOSBooleanTrue);
+  copyProperties(properties, panel);
   if (panel->report && panel->attach(provider)) {
     if (panel->start(provider)) return panel;
     panel->detach(provider);
@@ -109,6 +122,7 @@ constexpr Gts7lHidPanel::Kind screenKind = {"Tab S7 Touch Screen", touch_descrip
   facingKind = {"Tab S7 Orientation", facing_descriptor, &facing_descriptor_size, 1};
 Gts7lHidPanel *screen, *buttons, *facing;
 struct touch_tracker tracker;
+struct palm_filter palms;
 struct double_tap taps;
 uint64_t reports;
 
@@ -119,11 +133,8 @@ bool worthLogging(uint64_t count) { return (count & (count - 1)) == 0; }
 // 这里替换那一个驱动对象的 dispatchEvent，发出事件之前给从边缘开始的触点补上标记。
 // 类布局和虚函数的格号由 build-gts7l-touch.py 对照内核缓存核对
 class EdgeMarker {
-  enum : unsigned { driverSlots = 220, dispatchEvent = 198, eventGetType = 18, eventGetInteger = 23, eventSetInteger = 24, eventChildren = 0x18 };
+  enum : unsigned { eventGetType = 18, eventGetInteger = 23, eventSetInteger = 24, eventChildren = 0x18 };
   enum : uint32_t { typeDigitizer = 11, fieldIndex = 0xB0005, fieldMask = 0xB0007, fromEdgeTip = 0x800 };
-  using Dispatch = void (*)(IOService *, void *, IOOptionBits);
-  static Dispatch original;
-  static uintptr_t table[driverSlots + 2];
 
   template <typename Function> static Function method(void *object, unsigned slot) {
     return reinterpret_cast<Function>((*static_cast<uintptr_t **>(object))[slot]);
@@ -143,25 +154,26 @@ class EdgeMarker {
     auto *children = OSDynamicCast(OSArray, *reinterpret_cast<OSObject **>(static_cast<uint8_t *>(event) + eventChildren));
     for (unsigned i = 0; edges && children && i < children->getCount(); i++) mark(children->getObject(i), edges);
     if (edges && !logged && children) { logged = true; LOG("edge touch, %u fingers in the event, first mask %x", children->getCount(), children->getCount() ? integer(children->getObject(0), fieldMask) : 0); }
-    original(driver, event, options);
+    hook.original(driver, event, options);
   }
   static bool logged;
 
 public:
-  static bool install(IOService *driver);
+  static gts7l_event_hook hook;
 };
-EdgeMarker::Dispatch EdgeMarker::original;
-uintptr_t EdgeMarker::table[];
 bool EdgeMarker::logged;
+gts7l_event_hook EdgeMarker::hook = {dispatch, nullptr, {}};
 
-bool EdgeMarker::install(IOService *driver) {
+// 只换一个对象的虚函数表，别的 HID 设备不受影响
+bool install(IOService *driver, gts7l_event_hook &hook) {
+  enum : unsigned { dispatchEvent = 198 };
   auto &current = *reinterpret_cast<uintptr_t **>(driver);
   if (current != reinterpret_cast<uintptr_t *>(gts7l_event_driver_vtable)) return false;
-  memcpy(table, current - 2, sizeof(table));
-  original = reinterpret_cast<Dispatch>(table[2 + dispatchEvent]);
-  table[2 + dispatchEvent] = reinterpret_cast<uintptr_t>(dispatch);
+  memcpy(hook.table, current - 2, sizeof(hook.table));
+  hook.original = reinterpret_cast<gts7l_event_hook::Dispatch>(hook.table[2 + dispatchEvent]);
+  hook.table[2 + dispatchEvent] = reinterpret_cast<uintptr_t>(hook.mine);
   barrier();
-  current = table + 2;
+  current = hook.table + 2;
   return true;
 }
 
@@ -178,7 +190,10 @@ void wakeOnDoubleTap(const struct nvt_contact *contacts, int count) {
 
 void deliver(const struct nvt_contact *contacts, int count) {
   uint8_t report[TOUCH_REPORT_SIZE];
-  if (!touch_encode(&tracker, contacts, count, report)) return;
+  struct nvt_contact fingers[NVT_CONTACTS];
+  count = palm_reject(&palms, contacts, count, gts7l_pen_near(), fingers);
+  if (touch_cancel(&tracker, palms.rejected, report)) screen->send(report, sizeof(report));
+  if (!touch_encode(&tracker, fingers, count, report)) return;
   screen->send(report, sizeof(report));
   if (worthLogging(++reports)) LOG("report %llu: %d fingers", reports, count);   // 不记位置，屏幕键盘上的位置就是输入的内容
 }
@@ -261,10 +276,14 @@ public:
     uint32_t v[5] = {}, count = 0, key = 0;
     if (*at == ':' && at[1] == 'k') { at += 2; number(&key); }
     if (*at == ':' && at[1] == 'w') { at += 2; LOG("script at %u s, screenshot %u: typing", now, shots + 1); type(); shotDue = now + 5; advance(); return; }
-    if (*at == ':') do at++; while (count < 5 && number(&v[count]) && ++count && *at == '.');
+    if (*at == ':' && at[1] == 'c') { at += 2; if (number(&key)) gts7l_cover(key != 0); key = 0; }
+    const bool drawing = *at == ':' && at[1] == 'p';
+    if (drawing) at++;
+    if (drawing || *at == ':') do at++; while (count < 5 && number(&v[count]) && ++count && *at == '.');
     LOG("script at %u s, screenshot %u: key %u, %u numbers %u %u %u %u", now, shots + 1, key, count, v[0], v[1], v[2], v[3]);
     if (key) { gts7l_buttons(static_cast<uint8_t>(key)); IOSleep(100); gts7l_buttons(0); }
     const bool inside = v[0] < TOUCH_WIDTH && v[2] < TOUCH_WIDTH && v[1] < TOUCH_HEIGHT && v[3] < TOUCH_HEIGHT;
+    if (drawing && count >= 4 && inside) { gts7l_pen_stroke(v[0], v[1], v[2], v[3], count == 5 ? v[4] : 400); count = 0; }
     if (count == 2 && inside) slide(v[0], v[1], v[0], v[1], 72);
     // 第三个数是连续点按的次数
     if (count == 3 && inside) for (uint32_t i = 0; i < v[2] && i < 5; i++) { slide(v[0], v[1], v[0], v[1], 72); IOSleep(100); }
@@ -330,16 +349,38 @@ IOService *driverOf(IOService *device) {
   return driver;
 }
 
-bool publish() {
+// 这些设备共用的准备工作，只做一次
+IOService *prepare() {
   OSReturn status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
-  if (status != kOSReturnSuccess) { LOG("IOHIDFamily unavailable (%x)", status); return false; }
+  if (status != kOSReturnSuccess) { LOG("IOHIDFamily unavailable (%x)", status); return nullptr; }
   OSObject *object = OSUnserializeXML(personalities);
   OSArray *list = OSDynamicCast(OSArray, object);
   bool added = list && gIOCatalogue->addDrivers(list);
   OSSafeReleaseNULL(object);
   IOService *platform = IOService::getPlatform();
   auto *controller = OSTypeAlloc(Gts7lTouchController);
-  if (!added || !controller || !controller->init() || !controller->attach(platform) || !controller->start(platform)) { LOG("cannot start"); return false; }
+  if (!added || !controller || !controller->init() || !controller->attach(platform) || !controller->start(platform)) { LOG("cannot start"); return nullptr; }
+  return controller;
+}
+
+IOService *hidController() {
+  static bool busy, tried;
+  static IOService *controller;
+  while (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) IOSleep(1);
+  if (!tried) { tried = true; controller = prepare(); }
+  __atomic_clear(&busy, __ATOMIC_RELEASE);
+  return controller;
+}
+
+IOService *waitForDriver(IOService *device) {
+  IOService *driver = nullptr;
+  for (int i = 0; i < 500 && !(driver = driverOf(device)); i++) IOSleep(20);
+  return driver;
+}
+
+bool publish() {
+  IOService *controller = hidController();
+  if (!controller) return false;
   screen = Gts7lHidPanel::publish(controller, screenKind);
   buttons = Gts7lHidPanel::publish(controller, buttonsKind);
   facing = Gts7lHidPanel::publish(controller, facingKind);
@@ -357,11 +398,10 @@ void run(void *parameter, wait_result_t) {
   if (!publish()) return;
 
   // 等系统的驱动接管触摸屏
-  IOService *driver = nullptr;
-  for (int i = 0; i < 500 && !(driver = driverOf(screen)); i++) IOSleep(20);
+  IOService *driver = waitForDriver(screen);
   if (!driver) { LOG("no driver took the touch screen"); return; }
   LOG("driver %s%s, edge gestures %s", driver->getMetaClass()->getClassName(), driver->getProperty("DisplayIntegrated") == kOSBooleanTrue ? ", main screen" : "",
-      EdgeMarker::install(driver) ? "on" : "unavailable");
+      install(driver, EdgeMarker::hook) ? "on" : "unavailable");
 
   int count = 0;
   script.load();
@@ -377,6 +417,18 @@ void run(void *parameter, wait_result_t) {
   }
 }
 }  // namespace
+
+extern "C" IOService *gts7l_hid_publish(const gts7l_hid_kind *kind, OSDictionary *properties, gts7l_event_hook *hook) {
+  IOService *controller = hidController();
+  Gts7lHidPanel *panel = controller ? Gts7lHidPanel::publish(controller, *kind, properties) : nullptr;
+  IOService *driver = panel ? waitForDriver(panel) : nullptr;
+  if (!driver) { LOG("%s: no driver took it", kind->name); return nullptr; }
+  copyProperties(properties, driver);
+  const bool hooked = hook && install(driver, *hook);
+  LOG("%s: driver %s%s", kind->name, driver->getMetaClass()->getClassName(), !hook ? "" : hooked ? ", events extended" : ", events NOT extended");
+  return panel;
+}
+extern "C" void gts7l_hid_send(IOService *device, const uint8_t *report, size_t length) { static_cast<Gts7lHidPanel *>(device)->send(report, length); }
 
 // 由 Gts7lPlatform 在 bsd_init 里调用
 extern "C" void gts7l_touch_start(void) {

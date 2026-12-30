@@ -52,6 +52,33 @@ static uint8_t at_edge(const struct nvt_contact *c) {
   return c->x < EDGE || c->y < EDGE || c->x > TOUCH_WIDTH - EDGE || c->y > TOUCH_HEIGHT - EDGE;
 }
 
+static void write_finger(uint8_t report[TOUCH_REPORT_SIZE], const struct touch_tracker *t, unsigned i, uint8_t flags) {
+  uint8_t *r = report + 6 * i;
+  r[0] = flags;
+  r[1] = (uint8_t)(i + 1);
+  r[2] = LOW(t->fingers[i].x); r[3] = HIGH(t->fingers[i].x);
+  r[4] = LOW(t->fingers[i].y); r[5] = HIGH(t->fingers[i].y);
+}
+
+int palm_reject(struct palm_filter *p, const struct nvt_contact *contacts, int count, bool pen_near, struct nvt_contact kept[NVT_CONTACTS]) {
+  unsigned present = 0;
+  int left = 0;
+  for (int i = 0; i < count; i++) present |= 1u << contacts[i].id;
+  p->rejected = pen_near ? present : p->rejected & present;
+  for (int i = 0; i < count; i++) if (!(p->rejected >> contacts[i].id & 1)) kept[left++] = contacts[i];
+  return left;
+}
+
+int touch_cancel(const struct touch_tracker *t, unsigned rejected, uint8_t report[TOUCH_REPORT_SIZE]) {
+  int cancelled = 0;
+  for (unsigned i = 0; i < NVT_CONTACTS; i++) {
+    const int now = t->fingers[i].down && (rejected >> i & 1);
+    cancelled |= now;
+    write_finger(report, t, i, now ? 15 : t->fingers[i].down ? 7 : 4);   // 同时有 Tip Switch 和 Untouch 表示取消
+  }
+  return cancelled;
+}
+
 int touch_encode(struct touch_tracker *t, const struct nvt_contact *contacts, int count, uint8_t report[TOUCH_REPORT_SIZE]) {
   int changed = 0;
   unsigned present = 0;
@@ -66,11 +93,7 @@ int touch_encode(struct touch_tracker *t, const struct nvt_contact *contacts, in
   }
   for (unsigned i = 0; i < NVT_CONTACTS; i++) {
     if (t->fingers[i].down && !(present >> i & 1)) { t->fingers[i].down = 0; changed = 1; }
-    uint8_t *r = report + 6 * i;
-    r[0] = t->fingers[i].down ? 7 : 4;
-    r[1] = (uint8_t)(i + 1);
-    r[2] = LOW(t->fingers[i].x); r[3] = HIGH(t->fingers[i].x);
-    r[4] = LOW(t->fingers[i].y); r[5] = HIGH(t->fingers[i].y);
+    write_finger(report, t, i, t->fingers[i].down ? 7 : 4);
   }
   return changed;
 }

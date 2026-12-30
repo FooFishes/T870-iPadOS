@@ -60,6 +60,20 @@ int main(void) {
     touch_encode(&t, c, 1, r); CHECK(touch_edges(&t) == starts[i].edge << 3);
     touch_encode(&t, c, 0, r); CHECK(touch_edges(&t) == starts[i].edge << 3);
   }
+  // 笔靠近：已按下的手指先取消再抬起，新来的不算，笔离开后也要等手指抬起才恢复
+  {
+    struct touch_tracker t2 = {0};
+    struct palm_filter palms = {0};
+    struct nvt_contact two[2] = {{.id = 0, .size = 5, .x = 100, .y = 200}, {.id = 4, .size = 9, .x = 900, .y = 1500}}, kept[NVT_CONTACTS];
+    CHECK(palm_reject(&palms, two, 1, false, kept) == 1 && kept[0].id == 0 && !touch_cancel(&t2, palms.rejected, r));
+    CHECK(touch_encode(&t2, kept, 1, r) && r[0] == 7);
+    CHECK(palm_reject(&palms, two, 2, true, kept) == 0 && palms.rejected == 0x11);
+    CHECK(touch_cancel(&t2, palms.rejected, r) && r[0] == 15 && r[1] == 1 && r[2] == 100 && r[6 * 4] == 4);
+    CHECK(touch_encode(&t2, kept, 0, r) && r[0] == 4 && !touch_cancel(&t2, palms.rejected, r) && !touch_encode(&t2, kept, 0, r));
+    CHECK(palm_reject(&palms, two, 2, false, kept) == 0 && palm_reject(&palms, two + 1, 1, false, kept) == 0);
+    CHECK(palm_reject(&palms, two, 2, false, kept) == 1 && kept[0].id == 0);      // 0 号抬起后又按下，4 号还是手掌
+    CHECK(palm_reject(&palms, two, 0, true, kept) == 0 && palm_reject(&palms, two, 2, false, kept) == 2);
+  }
   // 双击：按下时刻、抬起时刻、位置、按住期间移动的距离
   static const struct { unsigned down1, up1, x1, move1, down2, up2, x2; bool result; } taps[] = {
       {1000, 1080, 800, 0, 1200, 1280, 820, true},   {1000, 1080, 800, 0, 1600, 1680, 800, false}, {1000, 1500, 800, 0, 1600, 1680, 800, false},

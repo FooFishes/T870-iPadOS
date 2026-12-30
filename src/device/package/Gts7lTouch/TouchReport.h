@@ -38,6 +38,13 @@ struct touch_tracker {
 // 用一帧手指数据更新状态并编成报告。没有任何变化时返回 0，不需要发送
 int touch_encode(struct touch_tracker *tracker, const struct nvt_contact *contacts, int count, uint8_t report[TOUCH_REPORT_SIZE]);
 
+// 笔在屏幕附近时，手掌也会碰到屏幕。这时已有的和新来的触点都不算数，直到它们离开屏幕
+struct palm_filter { unsigned rejected; };        // 第 i 位对应编号为 i 的触点
+// 把留下的触点写进 kept，返回个数
+int palm_reject(struct palm_filter *p, const struct nvt_contact *contacts, int count, bool pen_near, struct nvt_contact kept[NVT_CONTACTS]);
+// 已经报告过的触点变成手掌时，要先报告“取消”，否则接下来的抬起会被当成点按。没有要取消的触点时返回 0
+int touch_cancel(const struct touch_tracker *tracker, unsigned rejected, uint8_t report[TOUCH_REPORT_SIZE]);
+
 // 从屏幕边缘开始的触点，第 i 位对应编号为 i + 1 的触点。抬起的那一帧仍然包含它
 unsigned touch_edges(const struct touch_tracker *tracker);
 

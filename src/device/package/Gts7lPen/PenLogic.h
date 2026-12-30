@@ -1,0 +1,73 @@
+// 手写笔和保护壳的规则，不访问硬件：解释 WACOM W9021 的数据包，换算成屏幕上的位置和倾角，编成 HID 报告。
+//
+// 数据包的格式和坐标的转换方法来自三星公开的内核源码 drivers/input/wacom，数值来自本机设备树的 wacom@56。
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum {
+  PEN_ADDRESS = 0x56,                           // 0x09 是芯片烧写固件时的地址，不能使用
+  PEN_QUERY_SIZE = 31, PEN_PACKET_SIZE = 17,    // 直接读，不用先写寄存器号
+  PEN_COMMAND_STOP = 0x30, PEN_COMMAND_START = 0x31, PEN_COMMAND_LEAVE_SURVEY = 0x2D,
+  PEN_SENSOR_X = 0x5880, PEN_SENSOR_Y = 0x3750, // 传感器横放，和竖屏差 90 度
+  PEN_WIDTH = PEN_SENSOR_Y, PEN_HEIGHT = PEN_SENSOR_X,
+  PEN_PRESSURE = 0xFFF, PEN_TILT = 63, PEN_DISTANCE = 0xFF,
+  PEN_REPORT_SIZE = 8, COVER_REPORT_SIZE = 1,
+  PEN_GRAMS = 500, PEN_HOVER = 12,              // 交给系统的最大压力（克）和悬停高度（毫米），与 Apple Pencil 相同
+};
+
+struct pen_info {
+  uint16_t x, y, pressure, firmware;
+  uint8_t chip, tilt_x, tilt_y, distance;
+};
+bool pen_parse_info(const uint8_t data[PEN_QUERY_SIZE], struct pen_info *info);
+
+// 位置以屏幕左上角为原点，横向 0 到 PEN_WIDTH，纵向 0 到 PEN_HEIGHT，每个像素 8.85 个单位。
+// 倾角的单位是度，笔尾向右、向下倾斜为正
+struct pen_sample {
+  bool near, tip, button, eraser;
+  uint16_t x, y, pressure;
+  int8_t tilt_x, tilt_y;
+  uint8_t distance;
+};
+
+enum pen_packet { PEN_OTHER, PEN_COORDINATES, PEN_GONE, PEN_COVER_CLOSED, PEN_COVER_OPEN };
+enum pen_packet pen_parse_packet(const uint8_t data[PEN_PACKET_SIZE], struct pen_sample *sample);
+
+struct pen_tracker {
+  struct pen_sample now;
+  uint64_t seen;                                // 上一个坐标包的时间，毫秒
+  bool first;                                   // 刚靠近时的第一个坐标不准，要丢掉
+};
+// 返回 true 时 tracker->now 是要交给系统的新状态
+bool pen_update(struct pen_tracker *t, const uint8_t data[PEN_PACKET_SIZE], uint64_t now);
+// 笔还在附近却很久没有数据时，当作已经离开。返回值的含义同上
+bool pen_expire(struct pen_tracker *t, uint64_t now);
+
+extern const uint8_t pen_descriptor[], cover_descriptor[];
+extern const size_t pen_descriptor_size, cover_descriptor_size;
+void pen_encode(const struct pen_sample *sample, uint8_t report[PEN_REPORT_SIZE]);
+
+// 系统要的方向，都是 16.16 定点数，单位弧度：zenith 是笔杆偏离垂直方向的角度，azimuth 是笔尾指向的方向，
+// 从屏幕右方起逆时针为正
+struct pen_direction { int32_t zenith, azimuth; };
+struct pen_direction pen_direction(int tilt_x, int tilt_y);
+int32_t pen_grams(uint16_t pressure);           // 16.16 定点数，单位克
+int32_t pen_height(uint8_t distance);           // 16.16 定点数，单位毫米
+
+// 演示用的一笔：先悬停，再从一点画到另一点，压力由轻到重再变轻，最后离开。step 从 0 起，返回 false 表示已经画完
+enum { STROKE_HOVER = 12 };
+bool pen_stroke(struct pen_sample *sample, int step, int steps, const uint16_t from[2], const uint16_t to[2]);
+
+// 保护壳：磁铁靠近时引脚变低。状态保持 40 毫秒不变才算数，合上或打开时返回 true
+struct cover_tracker { bool closed, candidate; uint64_t since; };
+bool cover_update(struct cover_tracker *t, bool closed, uint64_t now);
+
+#ifdef __cplusplus
+}
+#endif

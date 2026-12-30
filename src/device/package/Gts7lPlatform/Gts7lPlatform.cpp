@@ -219,23 +219,26 @@ extern "C" void gts7l_wifi_start (void);
 extern "C" void gts7l_bluetooth_start (void);  // package/Gts7lBluetooth
 extern "C" void gts7l_watchdog_start (void);  // Watchdog.cpp
 extern "C" void gts7l_dsp_start (void);  // package/Gts7lDsp
+extern "C" void gts7l_pen_start (void);  // package/Gts7lPen
 
 // 几个驱动各自在系统的 SMMU 里登记一项，同时进行会选中同一个空位
 static bool smmuBusy;
 extern "C" void gts7l_smmu_lock (void) { while (__atomic_test_and_set (&smmuBusy, __ATOMIC_ACQUIRE)) { IOSleep (1); } }
 extern "C" void gts7l_smmu_unlock (void) { __atomic_clear (&smmuBusy, __ATOMIC_RELEASE); }
 
-// GCC 的 0x152008：每一位代表应用处理器需要一个时钟。I2C 和 PCIe 各占几位，会同时改它
+// GCC 的 0x152008 和 0x152010：每一位代表应用处理器需要一个时钟。I2C 和 PCIe 各占几位，会同时改它
 static IOSimpleLock *voteLock;
 static volatile uint32_t *votes;
 
-extern "C" void gts7l_clock_vote (uint32_t bits)
+static void addVote (volatile uint32_t *where, uint32_t bits)
 {
   const IOInterruptState state = IOSimpleLockLockDisableInterrupt (voteLock);
-  *votes = *votes | bits;
+  *where = *where | bits;
   __asm__ volatile ("dsb sy");
   IOSimpleLockUnlockEnableInterrupt (voteLock, state);
 }
+extern "C" void gts7l_clock_vote (uint32_t bits) { addVote (votes, bits); }
+extern "C" void gts7l_clock_vote_second (uint32_t bits) { addVote (votes + 2, bits); }  // 0x152010，QUP 2 号组的时钟
 
 extern "C" void gts7l_platform_start (void)
 {
@@ -292,4 +295,5 @@ extern "C" void gts7l_platform_start (void)
   gts7l_wifi_start ();
   gts7l_bluetooth_start ();
   gts7l_dsp_start ();
+  gts7l_pen_start ();
 }
