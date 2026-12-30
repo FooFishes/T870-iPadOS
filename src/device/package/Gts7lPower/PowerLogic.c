@@ -74,44 +74,6 @@ void charger_decode(const uint8_t chip[CHARGER_COUNT], const uint8_t port[PORT_C
   state->offered = !state->connected ? 0 : declared > detected ? declared : detected;
 }
 
-// 温度在哪一段：limits 依次是第 0、1、2 段的上限（不含）和第 4、5 段的起点
-static int band_of(int tenths, const int limits[5]) {
-  for (int i = 0; i < 3; i++) if (tenths < limits[i]) return i;
-  return tenths >= limits[4] ? 5 : tenths >= limits[3] ? 4 : 3;
-}
-
-void charge_update(struct charge_plan *plan, const struct charger_state *charger, const struct battery_state *battery) {
-  static const int enter[5] = {1, 51, 151, 420, 500}, leave[5] = {20, 70, 170, 401, 481}, current[6] = {0, 750, 1850, 3150, 2750, 0};
-  // 离正常越远越马上算数，往回走要多走 2 度，在边上不会来回切换
-  const int now = band_of(battery->tenths, enter), calm = band_of(battery->tenths, leave), old = plan->band, cycles = battery->cycles;
-  if (now <= CHARGE_NORMAL && old < CHARGE_NORMAL) plan->band = now < old ? now : calm > old ? calm : old;
-  else if (now >= CHARGE_NORMAL && old > CHARGE_NORMAL) plan->band = now > old ? now : calm < old ? calm : old;
-  else plan->band = now;
-
-  const int full = cycles >= 1000 ? 4270 : cycles >= 700 ? 4320 : cycles >= 400 ? 4340 : cycles >= 300 ? 4360 : 4380;
-  plan->full = charger->connected && battery->percent >= CHARGE_AGAIN && (plan->full || charger->phase == 4);
-  plan->on = charger->connected && current[plan->band] && !plan->full;
-  plan->input = charger->connected ? charger->offered : 500;
-  plan->charge = plan->on ? current[plan->band] : 0;
-  plan->cutoff = plan->band == CHARGE_NORMAL ? full : 4150;
-}
-
-unsigned charge_writes(const struct charge_plan *plan, const uint8_t chip[CHARGER_COUNT], struct charge_write writes[CHARGE_WRITES]) {
-  const uint8_t mode = chip[0xB7 - CHARGER_FIRST] & 0x0F;
-  if (mode != 0 && mode != 4 && mode != 5) return 0;                       // 其余的都在往外供电，或者没有见过
-  const struct charge_write unlock = {0xBD, 0x0C, 0x0C}, stop = {0xB7, 0x1F, 0x14}, start = {0xB7, 0x1F, 0x15};   // 后两个都打开看门狗和降压供电
-  const struct charge_write input = {0xC0, 0x7F, (uint8_t)(plan->input / 25 - 1)}, charge = {0xB9, 0x3F, (uint8_t)(plan->charge / 50)};
-  const struct charge_write cutoff = {0xBB, 0x3F, (uint8_t)(plan->cutoff > 4200 ? (plan->cutoff - 4160) / 10 : (plan->cutoff - 4000) / 50)};
-  // 解锁以后别的才写得进去。停止充电要先做，开始充电要等限制都写好
-  const struct charge_write begin[] = {unlock, input, charge, cutoff, start}, end[] = {unlock, stop, input, cutoff};
-  const struct charge_write *wanted = plan->on ? begin : end;
-  unsigned count = 0;
-  for (unsigned i = 0; i < (plan->on ? 5u : 4u); i++)
-    if ((chip[wanted[i].at - CHARGER_FIRST] & wanted[i].mask) != wanted[i].value) writes[count++] = wanted[i];
-  writes[count++] = (struct charge_write){0xBD, 0x03, 0x01};
-  return count;
-}
-
 // ---- 按键 ----
 
 bool buttons_changed(struct button_filter *filter, uint8_t sample, uint8_t *stable) {
