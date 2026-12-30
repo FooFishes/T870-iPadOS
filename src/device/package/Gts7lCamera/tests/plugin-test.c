@@ -303,6 +303,30 @@ static void movies(void) {
   seen = logged("the sound starts");
   CHECK(seen == 2 && logged("the sound starts 0 us after the picture and ends -20000 us after it") + logged("the sound starts 0 us after the picture and ends -19999 us after it") == 1,
         "%u pairs", seen);
+
+  // 编码前的声音经过转换节点，它不说属于哪个文件。只有一个录像时就是它的；几个一起时只能给出合计，不能算在先停的那个头上
+  static const int one_converter, other_converter;
+  written = 0;
+  feed(2, files[0], 'soun', sample(0, 0, 0, "Start", 0));
+  feed(1, &one_converter, 'soun', sample(10, 0.5, 500, NULL, 0));
+  feed(2, files[1], 'soun', sample(0, 0, 0, "Start", 0));
+  for (int i = 0; i < 3; i++) feed(1, &one_converter, 'soun', sample(10.5 + i, 1, 1000, NULL, 0));
+  for (int i = 0; i < 5; i++) feed(1, &other_converter, 'soun', sample(100 + i, 1, 1000, NULL, 0));
+  for (int f = 0; f < 2; f++) feed(2, files[f], 'soun', sample(100 * f, 1, 1, NULL, 0));
+  feed(2, files[0], 'soun', sample(0, 0, 0, "Stop", 0));
+  CHECK(!logged("sound before encoding until"), "the total of two recordings belongs to neither");
+  CHECK(logged("sound before encoding, all recordings together, until Stop: 4 buffers, 3500 samples") == 1 &&
+        logged("sound before encoding, all recordings together, until Stop: 5 buffers, 5000 samples") == 1, "");
+  feed(1, &other_converter, 'soun', sample(105, 1, 1000, NULL, 0));
+  feed(2, files[1], 'soun', sample(0, 0, 0, "Stop", 0));
+  CHECK(!logged("sound before encoding until") && logged("sound before encoding, all recordings together, until Stop: 6 buffers, 6000 samples") == 1, "");
+  // 都停了之后重新算，单独的一个又是它自己的。转换节点比文件先开始也一样
+  feed(1, &one_converter, 'soun', sample(200, 1, 1000, NULL, 0));
+  feed(2, files[0], 'soun', sample(0, 0, 0, "Start", 0));
+  feed(1, &one_converter, 'soun', sample(201, 1, 1000, NULL, 0));
+  feed(2, files[0], 'soun', sample(200, 1, 1, NULL, 0));
+  feed(2, files[0], 'soun', sample(0, 0, 0, "Stop", 0));
+  CHECK(logged("sound before encoding until Stop: 2 buffers, 2000 samples") == 1 && logged("sound before encoding until") == 1 && written == 21, "%u", written);
 }
 
 int main(void) {

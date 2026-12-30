@@ -13,10 +13,11 @@ struct track { uint32_t buffers; uint64_t samples, bytes; double first, last, en
 
 // 同时可以有几个录像，前一个收尾时后一个也可能已经开始，所以每个节点各记各的。只用来区分，不去访问它。装满之后重用最久没有用过的
 enum { NODES = 8 };
-struct node { object self; uint64_t used; struct track picture, sound, ended[2]; };     // ended：已经停止的画面和声音，等另一个也停了再比较
+struct node { object self; uint64_t used; struct track picture, sound, ended[2]; bool open; };     // open：声音开始了，还没有停；ended：已经停止的画面和声音，等另一个也停了再比较
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;       // 声音和画面从不同的线程来
 static struct node files[NODES], converters[NODES];            // 文件节点；声音转换节点（只用 sound，是转换之前的）
+static bool shared;                                            // 转换节点现在的数字里，有不止一个文件的声音
 static Boolean (*open_microphone)(object, selector, object *);
 static void (*convert)(object, selector, CMSampleBufferRef, object);
 static void (*write)(object, selector, CMSampleBufferRef, object);
@@ -30,6 +31,16 @@ static struct node *node_of(struct node *list, object self) {
   }
   *oldest = (struct node){.self = self, .used = ++clock};
   return oldest;
+}
+
+static bool others_open(const struct node *mine) {
+  for (const struct node *n = files; n < files + NODES; n++) if (n != mine && n->open) return true;
+  return false;
+}
+// 文件的声音开始了。没有看到开始的命令时，第一份声音也算
+static void open_sound(struct node *n) {
+  if (!n->open && others_open(n)) shared = true;
+  n->open = true;
 }
 
 static double seconds(CMTime t) { return t.timescale ? (double)t.value / t.timescale : 0; }
@@ -83,12 +94,14 @@ static void show_written(object self, selector name, CMSampleBufferRef buffer, o
   if (buffer && (type == PICTURE || type == SOUND)) {
     const bool is_sound = type == SOUND, content = CMSampleBufferGetDataBuffer(buffer) != NULL;
     struct track ended = {0}, both[2] = {{0}}, plain[NODES] = {{0}};
+    bool together = false;
     CFTypeRef wanted = content ? NULL : CMGetAttachment(buffer, CFSTR("FileWriterAction"), NULL);
     CFTypeRef trim = content && is_sound ? CMGetAttachment(buffer, CFSTR("TrimDurationAtStart"), NULL) : NULL;
     bool first = false;
     pthread_mutex_lock(&lock);
     struct node *n = node_of(files, self);
     struct track *t = is_sound ? &n->sound : &n->picture;
+    if (is_sound && (content || (wanted && CFEqual(wanted, CFSTR("Start"))))) open_sound(n);
     if (content) {
       add(t, buffer);
       first = t->buffers == 1;
@@ -101,8 +114,17 @@ static void show_written(object self, selector name, CMSampleBufferRef buffer, o
       *t = (struct track){0};
       if (ended.buffers) n->ended[is_sound] = ended;
       if (n->ended[0].buffers && n->ended[1].buffers) { memcpy(both, n->ended, sizeof(both)); memset(n->ended, 0, sizeof(n->ended)); }
-      // 转换节点没有自己的开始和停止。它不属于哪一个文件，所以有别的录像还在写声音时，这里的数字会包含那一边的
-      for (int i = 0; is_sound && ended.buffers && i < NODES; i++) { plain[i] = converters[i].sound; converters[i].sound = (struct track){0}; }
+      // 转换节点没有自己的开始和停止，也不说声音属于哪个文件。只有这一个录像时就是它的；几个一起时只能给出合计，等都停了才重新算
+      if (is_sound) {
+        const bool more = others_open(n);
+        n->open = false;
+        together = shared;
+        for (int i = 0; ended.buffers && i < NODES; i++) {
+          plain[i] = converters[i].sound;
+          if (!more) converters[i].sound = (struct track){0};
+        }
+        if (!more && ended.buffers) shared = false;
+      }
     }
     const double padding = t->trim;
     pthread_mutex_unlock(&lock);
@@ -114,7 +136,7 @@ static void show_written(object self, selector name, CMSampleBufferRef buffer, o
       char action[24] = "";
       text_of(wanted, action, sizeof(action));
       show_end(is_sound ? "sound" : "picture", &ended, action);
-      for (int i = 0; i < NODES; i++) if (plain[i].buffers) show_end("sound before encoding", &plain[i], action);
+      for (int i = 0; i < NODES; i++) if (plain[i].buffers) show_end(together ? "sound before encoding, all recordings together," : "sound before encoding", &plain[i], action);
     }
     if (both[0].buffers)
       link_log("movie: the sound starts %d us after the picture and ends %d us after it", (int)((both[1].first + both[1].trim - both[0].first) * 1000000),
