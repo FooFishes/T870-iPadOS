@@ -41,12 +41,10 @@ struct Kind {
   uint32_t latency, offset;   // 单位是帧
   uint32_t source;            // 声音来源；0 表示没有这个选项。录音之前 VirtualAudio 会选 imi1（第一个内置麦克风），选不上时在日志里报错
 };
-constexpr Kind microphone = {"Digital Mic", "Tab S7 Microphone", "input", fourcc("micr"), 1, 48, 1440, fourcc("imi1")},
+constexpr Kind microphone = {"Digital Mic", "Tab S7 Microphone", "input", fourcc("micr"), 1, 48, AUDIO_READ_BEHIND, fourcc("imi1")},
   speaker = {"Speaker", "Tab S7 Speaker", "output", fourcc("spkr"), 2, 48, 480, 0};
 // 系统读到的位置比现在晚 offset 帧。一段 480 帧，又可能晚到 AUDIO_FEED_SLACK，要在被读到之前写好
 static_assert(microphone.offset > 480 + AUDIO_FEED_SLACK, "读取的余量不够");
-constexpr uint32_t fillMilliseconds = 10;      // 没有收到声音时，隔多久清一次前面的位置
-static_assert(fillMilliseconds * AUDIO_RATE / 1000 * 2 < AUDIO_AHEAD, "清零的间隔太长");
 }  // namespace
 
 class Gts7lAudioDevice : public IOAudio2Device {
@@ -55,9 +53,11 @@ public:
   static Gts7lAudioDevice *publish(IOService *provider, const Kind &kind, bool live);
   void feed(const int16_t *source, uint32_t frames) {
     IOLockLock(lock);
-    if (feeding) audio_feed_write(&position, samples(), audio_frames(&clock, mach_absolute_time()), source, frames);
+    if (feeding) audio_feed_write(&position, samples(), audio_frames(&clock, mach_absolute_time()), client(), source, frames);
     IOLockUnlock(lock);
   }
+  // 系统读到了哪一帧。它随时会改，只读一次
+  uint64_t client() { return __atomic_load_n(&getIOEngineStatus()->clientInput, __ATOMIC_ACQUIRE); }
   int16_t *samples() const { return static_cast<int16_t *>(ring->getBytesNoCopy()); }
 
   void free() override {
@@ -93,6 +93,7 @@ private:
   void stamp();
   void arm();
   void fill();
+  void logQuality(const char *what);
   static void tick(thread_call_param_t self, thread_call_param_t) { static_cast<Gts7lAudioDevice *>(self)->stamp(); }
   static void fillTick(thread_call_param_t self, thread_call_param_t) { static_cast<Gts7lAudioDevice *>(self)->fill(); }
 
@@ -107,6 +108,7 @@ private:
   thread_call_t filler;
   bool feeding;
   struct audio_feed position; // 下一段声音写到哪里
+  struct audio_quality quality;
 };
 OSDefineMetaClassAndStructors(Gts7lAudioDevice, IOAudio2Device)
 
@@ -190,20 +192,37 @@ void Gts7lAudioDevice::stamp() {
   wrap = audio_wraps(&clock, mach_absolute_time());
   status->sampleTime = wrap * AUDIO_RING_FRAMES;
   status->hostTime = audio_wrap_time(&clock, wrap);
-  if ((wrap & (wrap - 1)) == 0) LOG("%s round %llu, client at %llu", kind->uid, wrap, kind == &microphone ? status->clientInput : status->clientOutput);
+  if ((wrap & (wrap - 1)) == 0) {
+    LOG("%s round %llu, client at %llu", kind->uid, wrap, kind == &microphone ? status->clientInput : status->clientOutput);
+    if (live) logQuality("so far");
+  }
   arm();
+}
+
+// 能继续录不等于录得好：最近 10 秒里实际来了多少声音，补了多少静音
+void Gts7lAudioDevice::logQuality(const char *what) {
+  IOLockLock(lock);
+  const struct audio_share recent = audio_quality_recent(&quality);
+  const uint32_t seconds = min(quality.count, AUDIO_QUALITY_SECONDS + 1), changes = quality.changes;
+  IOLockUnlock(lock);
+  if (seconds > 1) LOG("%s: quality %s: %u frames per second in the last %u s, %u.%u%% of it silence, changed %u times", kind->uid, what, recent.rate, seconds - 1, recent.silence / 10,
+                       recent.silence % 10, changes);
 }
 
 // 麦克风断流时系统照样按时钟往前读，所以由定时器把前面的位置清零，不能等下一段声音到了才补
 void Gts7lAudioDevice::fill() {
+  const char *news = nullptr;
   IOLockLock(lock);
   if (feeding) {
     uint64_t next;
-    audio_feed_idle(&position, samples(), audio_frames(&clock, mach_absolute_time()));
-    clock_interval_to_deadline(fillMilliseconds, kMillisecondScale, &next);
+    const uint64_t now = audio_frames(&clock, mach_absolute_time());
+    clock_interval_to_deadline(audio_feed_idle(&position, samples(), now, client()), kMillisecondScale, &next);
     thread_call_enter_delayed(filler, next);
+    // 时好时坏时不逐次写，次数每翻一倍写一次
+    if (audio_quality_check(&quality, &position, now) && !(quality.changes & (quality.changes - 1))) news = quality.poor ? "is POOR" : "is good again";
   }
   IOLockUnlock(lock);
+  if (news) logQuality(news);
 }
 
 IOReturn Gts7lAudioDevice::startIOEngine() {
@@ -215,6 +234,7 @@ IOReturn Gts7lAudioDevice::startIOEngine() {
   clock_interval_to_absolutetime_interval(1, kSecondScale, &clock.ticks);
   clock.start = mach_absolute_time();
   if (live) audio_feed_start(&position, samples());
+  quality = {};
   feeding = live;
   IOLockUnlock(lock);
   wrap = 0;
@@ -241,12 +261,18 @@ IOReturn Gts7lAudioDevice::stopIOEngine() {
   feeding = false;
   const uint64_t frames = audio_frames(&clock, mach_absolute_time());
   const struct audio_feed f = position;
+  const struct audio_share total = audio_quality_total(&quality, &position, frames);
+  const uint32_t worst = quality.worst;
   IOLockUnlock(lock);
   thread_call_cancel(filler);
   LOG("%s stopped after %llu frames, %u jumps", kind->uid, frames, f.jumps);
   // 没有断流时后三项都是 0。behind 是停下时声音落后时钟多少帧，录得越久变得越多说明两边的时钟不一致
   if (live) LOG("%s: %llu frames recorded, %llu silent, %llu late, %llu surplus, %lld behind the clock", kind->uid, f.placed, f.silent, f.late, f.surplus,
                 f.running ? static_cast<int64_t>(frames - f.next) : 0);
+  if (live) LOG("%s: quality in all: %u frames per second since the first sound, %u.%u%% of it silence, at worst %u.%u%% of 10 s", kind->uid, total.rate, total.silence / 10,
+                total.silence % 10, worst / 10, worst % 10);
+  // 正常时间隔十几毫秒，后两项都是 0。exposed 不是 0 说明清零来得太晚，系统可能读到了一圈以前的声音
+  if (live) LOG("%s: clearing at most %llu ms apart, %llu frames hushed, %llu exposed, system last read up to %llu", kind->uid, f.slowest / (AUDIO_RATE / 1000), f.hushed, f.exposed, f.read);
   return IOAudio2Device::stopIOEngine();
 }
 

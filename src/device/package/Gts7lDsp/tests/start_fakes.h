@@ -14,8 +14,9 @@ typedef void (*thread_continue_t)(void *, wait_result_t);
 enum { THREAD_UNINT };
 struct IOLock { std::mutex mutex; std::condition_variable_any changed; };
 inline IOLock *IOLockAlloc() { return new IOLock; }
-inline void IOLockLock(IOLock *l) { l->mutex.lock(); }
-inline void IOLockUnlock(IOLock *l) { l->mutex.unlock(); }
+inline thread_local int locksHeld;                          // 这个线程持有几把锁
+inline void IOLockLock(IOLock *l) { l->mutex.lock(); locksHeld++; }
+inline void IOLockUnlock(IOLock *l) { locksHeld--; l->mutex.unlock(); }
 inline int IOLockSleep(IOLock *l, const void *, int) { l->changed.wait(l->mutex); return 0; }     // 可能多醒几次，驱动都会重新检查
 inline void IOLockWakeup(IOLock *l, const void *, bool) { l->changed.notify_all(); }
 inline void IOLog(const char *format, ...) {                // 设了 DSP_LOG 时写出来

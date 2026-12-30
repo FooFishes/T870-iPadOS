@@ -28,6 +28,10 @@ struct sensor_event { struct sensor_id id; uint32_t message; uint64_t ticks; con
 // 拆开一条报告（QMI 的内容部分），每个事件调用一次。返回事件数，格式不对时返回 -1
 int sensor_report(const uint8_t *fields, size_t bytes, void (*each)(void *context, const struct sensor_event *e), void *context);
 
+// 一条 QMI 消息里有没有读数。只有读数的可以在来不及处理时丢掉，混着别的内容的不能
+enum sensor_content { SENSOR_NO_SAMPLES, SENSOR_ONLY_SAMPLES, SENSOR_MIXED };
+enum sensor_content sensor_content(const uint8_t *data, size_t bytes);
+
 // 内层消息
 unsigned sensor_found(const uint8_t *payload, size_t bytes, char *type, size_t room, struct sensor_id *ids);   // 返回个数，最多 SENSOR_FOUND_MOST
 struct sensor_sample { uint32_t count, status; uint32_t bits[SENSOR_VALUES]; };                                // bits 是 float 的二进制内容

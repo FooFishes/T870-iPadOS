@@ -7,7 +7,8 @@
 extern "C" {
 #endif
 
-enum { QRTR_LOCAL_NODE = 1, QRTR_SERVICES = 96, QRTR_HEADER = 32, QRTR_CONTROL = 20, QMI_HEADER = 7 };
+enum { QRTR_LOCAL_NODE = 1, QRTR_SERVICES = 96, QRTR_HEADER = 32, QRTR_CONTROL = 20, QMI_HEADER = 7,
+       QRTR_DATA_MOST = 2048 };                     // 我们一次最多发多少内容
 static const uint32_t qrtr_control_port = 0xfffffffe;
 enum qrtr_type { QRTR_DATA = 1, QRTR_HELLO = 2, QRTR_BYE = 3, QRTR_NEW_SERVER = 4, QRTR_DEL_SERVER = 5, QRTR_DEL_CLIENT = 6, QRTR_RESUME = 7 };
 
@@ -41,6 +42,8 @@ int qrtr_announce(struct qrtr *q, uint32_t service, uint32_t instance, uint32_t 
 int qrtr_settle(struct qrtr *q);
 void qrtr_handle(struct qrtr *q, const uint8_t *message, size_t bytes);
 const struct qrtr_service *qrtr_find(const struct qrtr *q, uint32_t service);
+// 写出一条数据消息，由调用者发送。返回长度，放不下时返回 0
+size_t qrtr_data(struct qrtr *q, uint8_t *message, size_t room, uint32_t node, uint32_t port, uint32_t fromPort, const uint8_t *data, size_t bytes);
 // 返回有没有发出去，没有时由调用者决定要不要再发
 int qrtr_send(struct qrtr *q, uint32_t node, uint32_t port, uint32_t fromPort, const uint8_t *data, size_t bytes);
 

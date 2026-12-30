@@ -74,7 +74,7 @@ uint32_t dsp_receive(struct adsp *d, const uint8_t *p, uint32_t size, uint8_t *o
     assert(u32(b + 20) == 48000 && u16(b + 24) == 1 && b[28] == 1 && b[29] == 2);
     d->encoder = true; break;
   case 7 << 24 | 0x10DAC:
-    assert(d->encoder && n == 20 && u32(b + 8) == 0x77 && u32(b + 12) == PERIOD && u32(b + 16) == (u32(p + 12) & 0xFF));
+    assert(d->encoder && n == 20 && u32(b + 8) == 0x77 && u32(b + 12) == PERIOD && u32(b + 16) == (u32(p + 12) & 0xF));
     assert((u32(b) | (uint64_t)u32(b + 4) << 32) == BUFFER + (uint64_t)PERIOD * u32(b + 16) && d->queued - d->filled < 16);
     d->queue[d->queued++ % 16] = u32(p + 12);
     return 0;
@@ -89,7 +89,7 @@ uint32_t dsp_receive(struct adsp *d, const uint8_t *p, uint32_t size, uint8_t *o
 uint32_t dsp_fill(struct adsp *d, uint8_t *out)
 {
   assert(d->running && d->filled < d->queued);
-  uint32_t token = d->queue[d->filled++ % 16], index = token & 0xFF;
+  uint32_t token = d->queue[d->filled++ % 16], index = token & 0xF;
   uint64_t address = BUFFER + (uint64_t)index * PERIOD;
   uint32_t words[] = {0, (uint32_t)address, (uint32_t)(address >> 32), 0x77, PERIOD, 0, 0, 0, 0, 480, index};
   uint8_t request[20] = {[4] = 7, [5] = 5, [6] = 1, [7] = 1, [8] = 7, [9] = 4, [10] = 1, [11] = 1};

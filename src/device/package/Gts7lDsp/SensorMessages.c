@@ -167,6 +167,15 @@ int sensor_report(const uint8_t *fields, size_t bytes, void (*each)(void *contex
   return count;
 }
 
+static void countSamples(void *context, const struct sensor_event *e) { ((unsigned *)context)[e->message == SENSOR_SAMPLE]++; }
+enum sensor_content sensor_content(const uint8_t *data, size_t bytes) {
+  unsigned counts[2] = {0, 0};                         /* 别的、读数 */
+  struct qmi_message m;
+  if (!qmi_read(data, bytes, &m) || m.kind != QMI_INDICATION || (m.id != SENSOR_REPORT_SMALL && m.id != SENSOR_REPORT_LARGE)) return SENSOR_NO_SAMPLES;
+  if (sensor_report(m.fields, m.size, countSamples, counts) < 0) counts[0]++;
+  return !counts[1] ? SENSOR_NO_SAMPLES : counts[0] ? SENSOR_MIXED : SENSOR_ONLY_SAMPLES;
+}
+
 unsigned sensor_found(const uint8_t *payload, size_t bytes, char *type, size_t room, struct sensor_id *ids) {
   struct reader r = {payload, bytes, 0};
   struct field f;

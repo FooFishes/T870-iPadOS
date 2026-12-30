@@ -53,3 +53,29 @@ void sensor_control_sample(struct sensor_control *c, uint64_t now) {
   c->sampledAt = now;
   if (c->hertz && !c->doubtful) c->failures = 0;
 }
+
+int sensor_search_blocked(const struct sensor_search *s, uint64_t now) { return s->unsent && now < s->retry; }
+int sensor_search_due(struct sensor_search *s, uint64_t now, int *missing) {
+  *missing = 0;
+  if (s->unsent) return !sensor_search_blocked(s, now);       /* 上一次还没有问出去 */
+  if (!s->next) s->since = s->next = now;
+  if (now < s->next) return 0;
+  if (since(now, s->since) < SENSOR_SEARCH_EAGER) { s->next = now + SENSOR_SEARCH_FAST; return 1; }
+  *missing = !s->pause;
+  s->pause = !s->pause ? SENSOR_SEARCH_EAGER : s->pause < SENSOR_SEARCH_LAST / 2 ? s->pause * 2 : SENSOR_SEARCH_LAST;
+  s->next = now + s->pause;
+  return 1;
+}
+int sensor_search_unsent(struct sensor_search *s, uint64_t now) {
+  uint32_t wait = SENSOR_SEARCH_FAST;
+  for (uint32_t i = 0; i < s->unsent && wait < SENSOR_SEARCH_LAST; i++) wait *= 2;
+  s->retry = now + (wait < SENSOR_SEARCH_LAST ? wait : SENSOR_SEARCH_LAST);
+  s->unsent++;
+  return !(s->unsent & (s->unsent - 1));
+}
+void sensor_search_sent(struct sensor_search *s, uint64_t now) {
+  if (!s->unsent) return;
+  /* 之前一直没有问到，所以现在才算开始找 */
+  *s = (struct sensor_search){.since = now, .next = now + SENSOR_SEARCH_FAST};
+}
+void sensor_search_resumed(struct sensor_search *s, uint64_t now) { if (s->unsent) s->retry = now; }

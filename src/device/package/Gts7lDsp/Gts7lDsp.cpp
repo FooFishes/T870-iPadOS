@@ -33,6 +33,8 @@ const dsp::Facts facts[2] = {
   {"slpi", 12, 3, 4, 0x89200000, 0x1500000, 424, 608, 9, true, gts7l_dsp_slpi_start, gts7l_dsp_slpi_end,
    {{"msm/slpi/sensor_pd", nullptr, 90}, {"msm/slpi/root_pd", nullptr, 90}}, false},
 };
+// failed 要到重启才能恢复。认证以后它的内存归安全世界，要先请安全世界停下它（PAS shutdown）才能再装载，这一步在本机没有试过；
+// 没有按时就绪的也可能仍在运行。音频处理器里还有别的硬件要用的程序，不能为了声音去停它
 enum class Progress { none, busy, up, failed };
 dsp::Link links[2];
 Progress progress[2];
@@ -131,7 +133,7 @@ DspChannel *dsp_open(Processor which, const char *name, DspReceive receive, void
   static const struct glink_need need[] = {{0x200, 0x14}, {0x1000, 2}};   // 前一组是设备树给音频通道的数量
   const auto index = static_cast<unsigned>(which);
   if (index > 1 || !receive || !dsp_start(which)) return nullptr;
-  return links[index].open(name, need, 2, receive, context);
+  return links[index].open(name, need, 2, receive, context, true);
 }
 
 // 由 Gts7lPlatform 在 bsd_init 里调用

@@ -317,6 +317,12 @@ unsigned glink_poll(struct glink *g) {
 
 /* ---- 发送 ---- */
 
+int glink_room(struct glink *g, int channel, uint32_t size) {
+  if (!glink_ready(g, channel) || g->queueCount || space(g) < dataHeader + size + 8) return 0;
+  const struct glink_channel *c = &g->channels[channel];
+  for (uint32_t i = 0; i < c->theirsCount; i++) if (!(c->theirs[i].size >> 31) && c->theirs[i].size >= size) return 1;
+  return 0;
+}
 int glink_send_some(struct glink *g, int channel, struct glink_send *s) {
   if (!glink_ready(g, channel) || !s->size) return -1;
   struct glink_channel *c = &g->channels[channel];

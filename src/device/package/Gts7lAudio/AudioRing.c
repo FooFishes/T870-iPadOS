@@ -56,19 +56,83 @@ void audio_feed_start(struct audio_feed *feed, int16_t *ring)
   *feed = (struct audio_feed){.cleared = AUDIO_RING_FRAMES};
 }
 
-void audio_feed_idle(struct audio_feed *feed, int16_t *ring, uint64_t now)
+static uint64_t min(uint64_t a, uint64_t b) { return a < b ? a : b; }
+static uint64_t max(uint64_t a, uint64_t b) { return a > b ? a : b; }
+
+// 系统每读一块写一次位置。它在读之前写还是读之后写并不确定，所以最后一块不算读完。
+// 一块有多大，从两次看到的位置得知，隔得久时中间可能有好几块，不算。这个数在共享内存里，跑到时钟前面或者往回走的都不可信
+static void follow(struct audio_feed *feed, uint64_t now, uint64_t client)
 {
-  uint64_t target = now + AUDIO_AHEAD;
+  if (client != feed->client) {
+    bool forward = feed->plausible && client > feed->client && client <= now;
+    if (!forward) feed->block = 0;
+    else if (now - feed->looked <= AUDIO_RATE / 50) feed->block = client - feed->client;
+    feed->read = !forward ? 0 : feed->block ? max(feed->client, client - min(client, feed->block)) : feed->client;
+    if (forward) feed->moved = now;
+    feed->plausible = client <= now && feed->ticked;    // 启动后第一次看到的可能是上一次录音留下的
+    feed->client = client;
+  }
+  feed->looked = now;
+}
+
+// 看不出系统读到了哪里。正常时每读一块就动一次，两块以上的时间没有往前动，就当它不会再动了。
+// 刚启动时系统还没有开始读，每次读 4096 帧时要过两圈才看得出来
+static bool blind(const struct audio_feed *feed, uint64_t now)
+{
+  uint64_t patience = feed->moved ? 2 * max(feed->block, AUDIO_BLOCK) + AUDIO_READ_BEHIND : 2 * AUDIO_RING_FRAMES;
+  return now > feed->moved + patience;
+}
+
+// 推进到“读完的位置再加一圈”。stalled 表示断流了，这时只有定时器在清零，要按它最近最晚的一次来准备
+static void advance(struct audio_feed *feed, int16_t *ring, uint64_t now, uint64_t client, bool stalled)
+{
+  follow(feed, now, client);
+  uint64_t reader = now > AUDIO_READ_BEHIND ? now - AUDIO_READ_BEHIND : 0;      // 系统最多读到这里
+  uint64_t read = min(feed->read, reader), target = now + AUDIO_AHEAD;
+  if (read) target = max(target, read + AUDIO_RING_FRAMES);
+  // 定时器正在晚的这一次也算
+  uint64_t late = max(max(feed->recent[0], feed->recent[1]), feed->ticked ? now - feed->ticked : 0) + AUDIO_RATE / 100, needed = 0;
+  bool unknown = blind(feed, now);
+  if (unknown) {
+    target = max(target, reader + AUDIO_BLIND);
+    needed = min(late, AUDIO_BLIND_MOST);
+  }
+  if (stalled) needed = min(max(late, AUDIO_SLOW + AUDIO_RATE / 100), AUDIO_RING_FRAMES);
+  if (feed->running && reader > feed->cleared) {
+    feed->exposed += reader - feed->cleared;
+    if (unknown) needed = AUDIO_RING_FRAMES;            // 已经来不及了，也不知道它读到哪里：整圈都不要，之后的声音照常对准
+  }
+  uint64_t kept = target;
+  if (reader + needed > target) target = reader + needed;
   if (target <= feed->cleared) return;
+  // 比平时多清掉的，是系统还没有读的声音
+  uint64_t from = max(kept, feed->cleared) - AUDIO_RING_FRAMES, to = min(target - AUDIO_RING_FRAMES, feed->next);
+  if (target > kept && to > from) feed->hushed += to - from;
   // 隔了一圈以上才来时，整圈都是旧的
   uint32_t count = target - feed->cleared < AUDIO_RING_FRAMES ? (uint32_t)(target - feed->cleared) : AUDIO_RING_FRAMES;
   audio_ring_write(ring, target - count, 0, count);
   feed->cleared = target;
 }
 
-void audio_feed_write(struct audio_feed *feed, int16_t *ring, uint64_t now, const int16_t *source, uint32_t count)
+uint32_t audio_feed_idle(struct audio_feed *feed, int16_t *ring, uint64_t now, uint64_t client)
 {
-  audio_feed_idle(feed, ring, now);
+  uint64_t gap = feed->ticked ? now - feed->ticked : 0;
+  uint64_t bucket = now / (5 * AUDIO_RATE);
+  if (bucket != feed->bucket) {
+    feed->recent[1] = bucket == feed->bucket + 1 ? feed->recent[0] : 0;
+    feed->recent[0] = 0;
+    feed->bucket = bucket;
+  }
+  feed->recent[0] = max(feed->recent[0], gap);
+  feed->slowest = max(feed->slowest, gap);
+  advance(feed, ring, now, client, now - feed->arrived > AUDIO_STALLED);
+  feed->ticked = max(now, 1);
+  return blind(feed, now) ? 5 : 10;
+}
+
+void audio_feed_write(struct audio_feed *feed, int16_t *ring, uint64_t now, uint64_t client, const int16_t *source, uint32_t count)
+{
+  advance(feed, ring, now, client, false);
   if (!count) return;
   uint64_t waited = now - feed->arrived;
   feed->arrived = now;
@@ -95,6 +159,54 @@ void audio_feed_write(struct audio_feed *feed, int16_t *ring, uint64_t now, cons
   feed->next += count;
   feed->late += lost;
   feed->placed += count - lost;
+}
+
+bool audio_flows(struct audio_flow *flow, uint32_t delivered)
+{
+  uint32_t arrived = delivered - flow->before, balance = flow->missing + AUDIO_RATE * 3 / 4;
+  flow->before = delivered;
+  flow->missing = balance > arrived ? balance - arrived : 0;
+  return arrived && flow->missing < AUDIO_RATE;
+}
+
+static struct audio_point point(const struct audio_feed *feed, uint64_t now)
+{
+  return (struct audio_point){now, feed->placed + feed->late + feed->surplus, feed->placed};
+}
+static struct audio_share share(const struct audio_point *from, const struct audio_point *to)
+{
+  uint64_t time = to->now - from->now, placed = to->placed - from->placed;
+  if (!time) return (struct audio_share){0, 0};
+  return (struct audio_share){(uint32_t)((to->received - from->received) * AUDIO_RATE / time), placed < time ? (uint32_t)((time - placed) * 1000 / time) : 0};
+}
+
+struct audio_share audio_quality_recent(const struct audio_quality *quality)
+{
+  const uint32_t slots = AUDIO_QUALITY_SECONDS + 1, last = quality->count - 1;
+  if (quality->count < 2) return (struct audio_share){0, 0};
+  return share(&quality->points[(last < slots ? 0 : last + 1) % slots], &quality->points[last % slots]);
+}
+
+struct audio_share audio_quality_total(const struct audio_quality *quality, const struct audio_feed *feed, uint64_t now)
+{
+  const struct audio_point end = point(feed, now);
+  return quality->count ? share(&quality->first, &end) : (struct audio_share){0, 1000};
+}
+
+bool audio_quality_check(struct audio_quality *quality, const struct audio_feed *feed, uint64_t now)
+{
+  const uint32_t slots = AUDIO_QUALITY_SECONDS + 1;
+  if (!feed->running || (quality->count && now - quality->points[(quality->count - 1) % slots].now < AUDIO_RATE)) return false;
+  const struct audio_point here = point(feed, now);
+  if (!quality->count) quality->first = here;
+  quality->points[quality->count++ % slots] = here;
+  if (quality->count < 4) return false;                 // 时间太短，早晚一段就差百分之几
+  uint32_t silence = audio_quality_recent(quality).silence;
+  if (silence > quality->worst) quality->worst = silence;
+  bool poor = quality->poor ? silence > 5 : silence > 20, changed = poor != quality->poor;
+  quality->poor = poor;
+  quality->changes += changed;
+  return changed;
 }
 
 uint32_t audio_peak(const int16_t *samples, uint32_t count)

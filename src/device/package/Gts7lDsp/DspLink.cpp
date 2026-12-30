@@ -149,67 +149,186 @@ void Link::logMessage(const char *what, int channel, const uint8_t *data, size_t
   for (size_t i = 0; i < size && i < 40; i++) at += snprintf(line + at, sizeof line - at, i && !(i & 3) ? " %02x" : "%02x", data[i]);
   LOG("%s: %s %s, %zu bytes: %s", facts->name, glink->channels[channel].name, what, size, line);
 }
-// 测试时每 5 秒看一次有没有消息来往，用来区分“没有发出”“对方没有处理”“对方没有回答”
-void Link::logTraffic() {
-  const struct glink &g = *glink;
-  LOG("%s: traffic: %u interrupts, %u commands in, %u out, %u waiting; out %x/%x, in %x/%x", facts->name, __atomic_load_n(&interrupts, __ATOMIC_RELAXED), g.commandsIn,
-      g.commandsOut, g.queueCount, *g.out.head, *g.out.tail, *g.in.head, *g.in.tail);
-  for (const struct glink_channel &c : g.channels) {
-    if (!c.wanted) continue;
-    unsigned busy = 0;
-    for (uint32_t i = 0; i < c.theirsCount; i++) busy += c.theirs[i].size >> 31;
-    LOG("%s: traffic: %s: sent %u, handled %u, received %u; their buffers %u, %u in use; ours %u", facts->name, c.name, c.sent, c.returned, c.received, c.theirsCount, busy, c.oursCount);
+
+// ---- 排队，交给主人 ----
+
+static uint32_t milliseconds(uint64_t absolute) {
+  uint64_t ns;
+  absolutetime_to_nanoseconds(absolute, &ns);
+  return static_cast<uint32_t>(ns / NSEC_PER_MSEC);
+}
+namespace {
+struct Item { struct message m; Lane::Deliver deliver; void *to; };     // 内容紧跟在后面
+Item *newItem(enum message_kind kind, unsigned source, const void *head, size_t headBytes, const void *data, size_t bytes) {
+  const size_t all = sizeof(Item) + headBytes + bytes;
+  auto *item = static_cast<Item *>(IOMallocData(all));
+  if (!item) { LOG("no memory for a message"); return nullptr; }
+  *item = {};
+  item->m.arrived = mach_absolute_time();
+  item->m.bytes = static_cast<uint32_t>(all);
+  item->m.kind = static_cast<uint8_t>(kind);
+  item->m.source = static_cast<uint8_t>(source);
+  auto *content = reinterpret_cast<uint8_t *>(item + 1);
+  memcpy(content, head, headBytes);
+  if (bytes) memcpy(content + headBytes, data, bytes);
+  return item;
+}
+void discard(struct message *m) {
+  while (m) {
+    struct message *next = m->next;
+    IOFreeData(m, m->bytes);
+    m = next;
+  }
+}
+}  // namespace
+
+bool Lane::start(const char *title) {
+  if (lock) return true;
+  if (!(lock = IOLockAlloc())) return false;
+  __atomic_store_n(&name, title, __ATOMIC_RELEASE);        // 有了名字，别的线程就会来看这条队
+  return startThread(run, this);
+}
+void Lane::put(enum message_kind kind, unsigned source, Deliver deliver, void *to, const void *head, size_t headBytes, const void *data, size_t bytes) {
+  Item *item = newItem(kind, source, head, headBytes, data, bytes);
+  if (!item) return;
+  item->deliver = deliver;
+  item->to = to;
+  IOLockLock(lock);
+  struct message *gone = message_put(&queue, &item->m);
+  IOLockUnlock(lock);
+  discard(gone);
+  wakeThread(&awake);
+}
+void Lane::run(void *self, wait_result_t) {
+  auto *lane = static_cast<Lane *>(self);
+  for (;;) {
+    const uint64_t now = mach_absolute_time();
+    IOLockLock(lane->lock);
+    if (lane->busy) lane->slowest = max(lane->slowest, now - lane->busy);
+    struct message *m = message_take(&lane->queue, now);
+    lane->busy = m ? now : 0;
+    IOLockUnlock(lane->lock);
+    if (!m) { pauseThread(&lane->awake, 60000); continue; }
+    auto *item = reinterpret_cast<Item *>(m);
+    item->deliver(item->to, reinterpret_cast<uint8_t *>(item + 1), m->bytes - sizeof(Item), {m->arrived, m->missed});
+    discard(m);
   }
 }
 
-// 收到的消息在这里复制一份，由另一个线程交给主人。运行时已经持有 lock
-static void received(void *context, int channel, const uint8_t *data, size_t size) {
-  auto *link = static_cast<Link *>(context);
-  if (link->glink->channels[channel].received <= 4) link->logMessage("received", channel, data, size);
-  if (!link->channels[channel].receive) return;
-  auto *message = static_cast<Link::Message *>(IOMallocData(sizeof(Link::Message) + size));
-  if (!message) { LOG("%s: no memory for a message", link->facts->name); return; }
-  message->next = nullptr;
-  message->channel = channel;
-  message->size = static_cast<uint32_t>(size);
-  memcpy(message + 1, data, size);
-  if (link->last) link->last->next = message; else link->first = message;
-  link->last = message;
-  wakeThread(&link->queueAwake);
+static void toChannel(void *to, uint8_t *content, size_t bytes, const Delivery &) {
+  const auto *channel = static_cast<const DspChannel *>(to);
+  channel->receive(channel->context, content, bytes);
 }
-void Link::runQueue(void *self, wait_result_t) {
+static void toPort(void *to, uint8_t *content, size_t, const Delivery &d) {
+  const auto *port = static_cast<const Link::Port *>(to);
+  auto *packet = reinterpret_cast<struct qrtr_packet *>(content);
+  packet->data = content + sizeof *packet;
+  port->receive(port->context, packet, d);
+}
+// 收到一条完整的消息。运行时已经持有 lock
+void Link::received(void *self, int number, const uint8_t *data, size_t size) {
   auto *link = static_cast<Link *>(self);
-  for (;;) {
-    IOLockLock(link->lock);
-    Message *message = link->first;
-    if (message) { link->first = message->next; if (!link->first) link->last = nullptr; }
-    IOLockUnlock(link->lock);
-    if (!message) { pauseThread(&link->queueAwake, 1000); continue; }
-    const DspChannel &channel = link->channels[message->channel];
-    channel.receive(channel.context, message + 1, message->size);
-    IOFreeData(message, sizeof(Message) + message->size);
+  DspChannel &channel = link->channels[number];
+  if (!channel.link) return;                       // 不是我们打开的
+  if (channel.lane) {
+    if (link->glink->channels[number].received <= 4) link->logMessage("received", number, data, size);
+    channel.lane->put(MESSAGE_CONTROL, 0, toChannel, &channel, data, size, nullptr, 0);
+    return;
+  }
+  IOLockLock(link->networkLock);
+  qrtr_handle(&link->network, data, size);
+  IOLockUnlock(link->networkLock);
+}
+
+// ---- 各条队的情况 ----
+
+Traffic Link::traffic() {
+  Traffic t = {};
+  uint64_t oldest = 0, waited = 0, slowest = 0;
+  for (Lane &lane : lanes) {
+    if (!__atomic_load_n(&lane.name, __ATOMIC_ACQUIRE)) continue;
+    IOLockLock(lane.lock);
+    const uint64_t now = mach_absolute_time(), current = lane.busy ? now - lane.busy : 0, slow = max(lane.slowest, current);
+    const struct message_queue &q = lane.queue;
+    t.bytes += q.bytes; t.count += q.count; t.lost += q.lost; t.merged += q.merged;
+    t.most = max(t.most, q.most);
+    oldest = max(oldest, message_oldest(&q, now));
+    waited = max(waited, q.longest);
+    if (!t.where || slow > slowest) { slowest = slow; t.where = lane.name; }
+    IOLockUnlock(lane.lock);
+  }
+  t.oldest = milliseconds(oldest); t.waited = max(milliseconds(waited), t.oldest); t.slowest = milliseconds(slowest);
+  return t;
+}
+void Link::logTraffic(const Traffic &t) {
+  IOLockLock(lock);
+  const uint32_t in = glink->commandsIn, out = glink->commandsOut, waiting = glink->queueCount;
+  IOLockUnlock(lock);
+  LOG("%s: traffic: %u interrupts, %u commands in, %u out, %u waiting; out %x/%x, in %x/%x; queued %u messages, %u bytes, oldest %u ms; most %u bytes, longest wait %u ms, slowest owner %u ms (%s); "
+      "%u lost, %u replaced by newer ones", facts->name, __atomic_load_n(&interrupts, __ATOMIC_RELAXED), in, out, waiting, *glink->out.head, *glink->out.tail, *glink->in.head,
+      *glink->in.tail, t.count, t.bytes, t.oldest, t.most, t.waited, t.slowest, t.where, t.lost, t.merged);
+}
+void Link::logChannels() {
+  for (int i = 0; i < GLINK_CHANNELS; i++) {
+    IOLockLock(lock);
+    const struct glink_channel &c = glink->channels[i];
+    const uint32_t wanted = c.wanted, sent = c.sent, returned = c.returned, got = c.received, theirs = c.theirsCount, ours = c.oursCount;
+    unsigned busy = 0;
+    for (uint32_t k = 0; k < theirs; k++) busy += c.theirs[k].size >> 31;
+    IOLockUnlock(lock);
+    if (wanted) LOG("%s: traffic: %s: sent %u, handled %u, received %u; their buffers %u, %u in use; ours %u", facts->name, c.name, sent, returned, got, theirs, busy, ours);
   }
 }
+// 每秒看一次。测试时每 5 秒写一次，连同各个通道，用来区分“没有发出”“对方没有处理”“对方没有回答”，最多 24 次；
+// 平时第 1、2、4、8……分钟各写一行，另外丢了样本、主人慢得出奇时也写，再翻一倍才再写一次
+void Link::report() {
+  const uint64_t now = mach_absolute_time();
+  if (now < lookNext) return;
+  clock_interval_to_deadline(1, kSecondScale, &lookNext);
+  const Traffic t = traffic();
+  const bool trouble = t.slowest >= max(200u, shownSlowest * 2) || t.lost > shownLost * 2;
+  if (!reportNext) clock_interval_to_deadline(verbose ? 5 : 60, kSecondScale, &reportNext);
+  const bool due = now >= reportNext;
+  if (due && verbose) clock_interval_to_deadline(5, kSecondScale, &reportNext);
+  else if (due) { reportPause = reportPause ? reportPause * 2 : now - began; reportNext = now + reportPause; }
+  IOLockLock(lock);
+  const uint32_t commands = glink->commandsIn + glink->commandsOut;
+  IOLockUnlock(lock);
+  const bool detailed = due && verbose && reports < 24 && commands != shownCommands;
+  if (!trouble && !detailed && !(due && !verbose)) return;
+  if (trouble) { shownSlowest = t.slowest; shownLost = t.lost; }
+  logTraffic(t);
+  if (!detailed) return;
+  shownCommands = commands;
+  reports++;
+  logChannels();
+}
+// 不能丢的消息积压太多：主人停住了。先不取对方的消息，它的缓冲区满了会自己停下来，好过丢掉或者用光内存
+bool Link::crowded() {
+  bool much = false;
+  for (Lane &lane : lanes) {
+    if (!__atomic_load_n(&lane.name, __ATOMIC_ACQUIRE)) continue;
+    IOLockLock(lane.lock);
+    much |= lane.queue.bytes - lane.queue.loose > 256u << 10;
+    IOLockUnlock(lane.lock);
+  }
+  return much;
+}
+
 void Link::runLink(void *self, wait_result_t) {
   auto *link = static_cast<Link *>(self);
   bool told = false;
-  unsigned reports = 0;
-  uint32_t shown = 0;
-  uint64_t next = 0;
   for (;;) {
     // 有中断时很快处理；中断不来时每 20 毫秒也看一次
     pauseThread(&link->linkAwake, 20);
     __atomic_exchange_n(&link->pending, 0, __ATOMIC_ACQ_REL);
     link->checkState();
-    if (link->failed) continue;
+    link->report();
+    if (link->failed || link->crowded()) continue;
     IOLockLock(link->lock);
     glink_poll(link->glink);
     const uint32_t broken = link->glink->broken, dropped = link->glink->dropped, last = link->glink->last;
     link->glink->dropped = 0;
-    if (link->verbose && reports < 24 && mach_absolute_time() >= next) {
-      clock_interval_to_deadline(5, kSecondScale, &next);
-      if (link->glink->commandsIn + link->glink->commandsOut != shown) { shown = link->glink->commandsIn + link->glink->commandsOut; reports++; link->logTraffic(); }
-    }
     IOLockUnlock(link->lock);
     if (dropped) LOG("%s: %u link commands dropped, last %u", link->facts->name, dropped, last);
     if (broken && !told) { told = true; LOG("%s: the link stopped, reason %u", link->facts->name, broken); }
@@ -227,7 +346,8 @@ bool Link::openGlink() {
   LOG("%s: link: out %u bytes at %x/%x, in %u bytes at %x/%x", facts->name, pipeBytes, descriptor[1], descriptor[0], inBytes, descriptor[3], descriptor[2]);
   auto *g = static_cast<struct glink *>(IOMallocZeroData(sizeof(struct glink)));
   if (!lock) lock = IOLockAlloc();
-  if (!g || !lock) return false;
+  if (!networkLock) networkLock = IOLockAlloc();
+  if (!g || !lock || !networkLock || !lanes[control].start("control") || !lanes[events].start("events")) return false;
   g->out = {out, descriptor + 1, descriptor + 0, pipeBytes};
   g->in = {in, descriptor + 3, descriptor + 2, inBytes};
   g->events.context = this;
@@ -240,22 +360,31 @@ bool Link::openGlink() {
   IOLockLock(lock);
   glink_begin(glink);
   IOLockUnlock(lock);
-  if (!startThread(runLink, this) || !startThread(runQueue, this)) return false;
+  began = mach_absolute_time();
+  if (!startThread(runLink, this)) return false;
   for (unsigned i = 0; i < 2000 && !__atomic_load_n(&glink->connected, __ATOMIC_ACQUIRE); i += 5) IOSleep(5);
   LOG("%s: link %s, features %x", facts->name, glink->connected ? "is up" : "does not answer", glink->features);
   return glink->connected;
 }
 
-DspChannel *Link::open(const char *name, const struct glink_need *need, unsigned groups, DspReceive receive, void *context) {
+DspChannel *Link::open(const char *name, const struct glink_need *need, unsigned groups, DspReceive receive, void *context, bool own) {
   if (!glink || failed) return nullptr;
+  // 打开以后马上会有消息，所以先准备好队
+  unsigned which = own ? events : control;         // 自己的队用完时和读数共用，那里允许慢
+  for (unsigned i = firstOwn; own && i < laneCount; i++) {
+    if (__atomic_exchange_n(&taken[i], true, __ATOMIC_ACQ_REL)) continue;
+    which = i;
+    if (!lanes[i].start(name)) return nullptr;
+    break;
+  }
   IOLock *sending = IOLockAlloc();
   if (!sending) return nullptr;
   IOLockLock(lock);
   const int number = glink_open(glink, name, need, groups);
-  if (number >= 0) channels[number] = {this, number, receive, context, sending, false};
+  if (number >= 0) channels[number] = {this, number, receive, context, receive ? &lanes[which] : nullptr, sending, false, 0};
   bool ready = number >= 0 && glink_ready(glink, number);
   IOLockUnlock(lock);
-  if (number < 0) { IOLockFree(sending); LOG("%s: cannot open %s", facts->name, name); return nullptr; }
+  if (number < 0) { __atomic_store_n(&taken[which], false, __ATOMIC_RELEASE); IOLockFree(sending); LOG("%s: cannot open %s", facts->name, name); return nullptr; }
   for (unsigned i = 0; i < 5000 && !ready && !failed; i += 5) {
     IOSleep(5);
     IOLockLock(lock);
@@ -280,9 +409,14 @@ bool dsp_send(DspChannel *channel, const void *data, size_t size) {
     IOLockUnlock(link->lock);
     if (!result) IOSleep(1);
   }
+  // 一直发不出去时，第 1、2、4、8……次才写
   if (result <= 0) {
-    if (send.sent) channel->broken = true;
-    LOG("%s: %zu bytes for channel %d not sent, %u written", link->facts->name, size, channel->number, send.sent);
+    if (send.sent) __atomic_store_n(&channel->broken, true, __ATOMIC_RELAXED);
+    const uint32_t times = ++channel->unsent;
+    if (!(times & (times - 1))) LOG("%s: %zu bytes for channel %d not sent, %u written, %u failures in a row", link->facts->name, size, channel->number, send.sent, times);
+  } else if (channel->unsent) {
+    LOG("%s: channel %d sends again after %u failures", link->facts->name, channel->number, channel->unsent);
+    channel->unsent = 0;
   }
   IOLockUnlock(channel->sending);
   return result > 0;
@@ -290,68 +424,111 @@ bool dsp_send(DspChannel *channel, const void *data, size_t size) {
 
 // ---- 消息网络 ----
 
+// 这几个函数由 network 调用，都持有 networkLock，所以只排队
+constexpr uint32_t outgoingMost = 8 << 10;       // 问候、确认和回答都很短，积到这么多就是发不出去，先记在 network 里
+static int queueSend(void *context, const uint8_t *message, size_t bytes) {
+  auto *link = static_cast<Link *>(context);
+  if (link->outgoing.bytes > outgoingMost) return 0;
+  Item *item = newItem(MESSAGE_CONTROL, 0, message, bytes, nullptr, 0);
+  if (!item) return 0;
+  message_put(&link->outgoing, &item->m);
+  wakeThread(&link->sendAwake);
+  return 1;
+}
+static void queueData(void *context, const struct qrtr_packet *packet) {
+  auto *link = static_cast<Link *>(context);
+  for (unsigned i = 0; i < MESSAGE_SOURCES; i++) {
+    Link::Port &port = link->ports[i];
+    if (!port.receive || port.number != packet->toPort) continue;
+    const enum message_kind kind = port.sort ? port.sort(port.context, packet, mach_absolute_time()) : MESSAGE_CONTROL;
+    link->lanes[kind == MESSAGE_CONTROL ? Link::control : Link::events].put(kind, i, toPort, &port, packet, sizeof *packet, packet->data, packet->size);
+  }
+}
+static void queueChange(void *context, const struct qrtr_service *service, int present) {
+  auto *link = static_cast<Link *>(context);
+  const uint32_t here = present != 0;
+  link->lanes[Link::control].put(MESSAGE_CONTROL, 0, [](void *to, uint8_t *content, size_t, const Delivery &) {
+    const auto *s = reinterpret_cast<const struct qrtr_service *>(content);
+    LOG("%s: service %u version %u instance %u at %u:%u %s", static_cast<Link *>(to)->facts->name, s->service, s->instance & 0xff, s->instance >> 8, s->node, s->port,
+        dsp_get32(content + sizeof *s) ? "appeared" : "is gone");
+  }, link, service, sizeof *service, &here, sizeof here);
+}
+
 bool Link::openNetwork() {
   if (networkChannel) return true;
   static const struct glink_need need[] = {{0x800, 5}, {0x2000, 3}, {0x4400, 2}};   // 设备树的 qcom,intents
-  if (!networkLock && !(networkLock = IOLockAlloc())) return false;
+  // 打开通道后马上会有消息，所以先准备好
   network.context = this;
-  network.remote = 0xffffffff;
-  network.send = [](void *context, const uint8_t *message, size_t bytes) -> int {
-    auto *link = static_cast<Link *>(context);
-    const bool sent = dsp_send(link->networkChannel, message, bytes);
-    if (!sent) wakeThread(&link->watchAwake);        // 让 runWatch 过一会儿补上
-    return sent;
-  };
-  network.receive = [](void *context, const struct qrtr_packet *packet) {
-    for (const Port &port : static_cast<Link *>(context)->ports)
-      if (port.receive && port.number == packet->toPort) port.receive(port.context, packet);
-  };
-  network.changed = [](void *context, const struct qrtr_service *s, int present) {
-    LOG("%s: service %u version %u instance %u at %u:%u %s", static_cast<Link *>(context)->facts->name, s->service, s->instance & 0xff, s->instance >> 8, s->node, s->port, present ? "appeared" : "is gone");
-  };
-  // 打开通道后马上会有消息，它们在 networkLock 上等到 networkChannel 设好
+  network.remote = facts->node;
+  network.send = queueSend;
+  network.receive = queueData;
+  network.changed = queueChange;
+  if (!(networkChannel = open("IPCRTR", need, 3, nullptr, nullptr))) return false;
+  if (!startThread(runSender, this)) return false;
   IOLockLock(networkLock);
-  networkChannel = open("IPCRTR", need, 3, [](void *context, const void *data, size_t size) {
-    auto *link = static_cast<Link *>(context);
-    IOLockLock(link->networkLock);
-    if (link->networkChannel) qrtr_handle(&link->network, static_cast<const uint8_t *>(data), size);
-    IOLockUnlock(link->networkLock);
-  }, this);
-  if (networkChannel) { network.remote = facts->node; if (!qrtr_hello(&network)) LOG("%s: greeting NOT sent, trying again later", facts->name); }
+  if (!network.greeted) qrtr_hello(&network);      // 对方先问候时已经回过了
   IOLockUnlock(networkLock);
-  if (!networkChannel) return false;
-  listen(statePort, processMessage, this);
+  listen(statePort, nullptr, processMessage, this);
   // ADSP 里转发音频消息的程序只在音频进程就绪时转发，否则丢掉消息，也不回答。它从两处得知就绪：音频进程自己报告；
   // 或者向应用处理器查询 avs/audio 在哪个进程里，再跟踪那个进程的状态。Android 由 pd-mapper 回答后一种，这里由我们回答。
   // 没有回答是否就是收不到音频消息的原因，还没有在平板上证实。SLPI 没有这项服务也能工作，所以不告诉它
-  if (facts->locator && listen(locatorPort, locate, this)) {
+  if (facts->locator && listen(locatorPort, nullptr, locate, this)) {
     IOLockLock(networkLock);
-    const bool told = qrtr_announce(&network, LOCATOR_SERVICE, LOCATOR_VERSION, locatorPort);
+    qrtr_announce(&network, LOCATOR_SERVICE, LOCATOR_VERSION, locatorPort);
     IOLockUnlock(networkLock);
-    LOG("%s: service locator %s", facts->name, told ? "offered" : "NOT offered, trying again later");
+    LOG("%s: service locator offered", facts->name);
   }
   if (!startThread(runWatch, this)) LOG("%s: cannot watch its processes", facts->name);
   return true;
 }
 
+// 发出 outgoing 里的消息。一条发不出去就隔一会儿再发同一条：少一个问候或者确认，对方就不再发数据
+void Link::runSender(void *self, wait_result_t) {
+  auto *link = static_cast<Link *>(self);
+  for (;;) {
+    IOLockLock(link->networkLock);
+    qrtr_settle(&link->network);                   // 队曾经满过时，还有没排进来的
+    struct message *m = message_take(&link->outgoing, mach_absolute_time());
+    IOLockUnlock(link->networkLock);
+    if (!m) { pauseThread(&link->sendAwake, 60000); continue; }
+    const auto *item = reinterpret_cast<const Item *>(m);
+    unsigned pause = 1000, tries = 1;
+    for (; !dsp_send(link->networkChannel, item + 1, m->bytes - sizeof(Item)); tries++) {
+      if (tries == 1) LOG("%s: some network messages are NOT sent yet", link->facts->name);
+      if (link->failed || __atomic_load_n(&link->networkChannel->broken, __ATOMIC_RELAXED)) { LOG("%s: the message network cannot send any more", link->facts->name); discard(m); return; }
+      IOSleep(pause);
+      pause = min(pause * 2, 32000u);
+    }
+    __atomic_store_n(&link->introduced, true, __ATOMIC_RELEASE);
+    if (tries > 1) LOG("%s: the message network caught up after %u tries", link->facts->name, tries);
+    discard(m);
+  }
+}
+
 // ---- 协处理器里的进程 ----
 
-// 这两个函数由消息线程调用，已经持有 networkLock，所以直接用 qrtr_send
-void Link::processMessage(void *self, const struct qrtr_packet *packet) {
+// 回答一条消息。在 control 队的线程里调用，所以只排队，不等它发出去
+bool Link::reply(const struct qrtr_packet *packet, uint32_t fromPort, const uint8_t *data, size_t bytes) {
+  IOLockLock(networkLock);
+  const int queued = qrtr_send(&network, packet->fromNode, packet->fromPort, fromPort, data, bytes);
+  IOLockUnlock(networkLock);
+  return queued;
+}
+void Link::processMessage(void *self, const struct qrtr_packet *packet, const Delivery &) {
   auto *link = static_cast<Link *>(self);
   struct qmi_message m;
   uint8_t answer[PROCESS_MESSAGE];
   if (!qmi_read(packet->data, packet->size, &m)) return;
   if (m.kind == QMI_INDICATION)
     if (const size_t bytes = process_acknowledge(answer, sizeof answer, m.transaction, &m))
-      if (!qrtr_send(&link->network, packet->fromNode, packet->fromPort, statePort, answer, bytes)) LOG("%s: change of state NOT acknowledged", link->facts->name);
+      if (!link->reply(packet, statePort, answer, bytes)) LOG("%s: change of state NOT acknowledged", link->facts->name);
   const uint32_t state = process_state(&m);
   if (state == PROCESS_UNKNOWN) { if (m.id == PROCESS_WATCH) LOG("%s: %s: state refused: %d", link->facts->name, link->facts->processes[0].name, qmi_result(&m)); return; }
   LOG("%s: %s is %s (%08x)", link->facts->name, link->facts->processes[0].name, process_state_name(state), state);
   const uint32_t before = __atomic_exchange_n(&link->processState, state, __ATOMIC_ACQ_REL);
   if (before == PROCESS_UP && state != PROCESS_UP && link->processLost) link->processLost();
 }
-void Link::locate(void *self, const struct qrtr_packet *packet) {
+void Link::locate(void *self, const struct qrtr_packet *packet, const Delivery &) {
   auto *link = static_cast<Link *>(self);
   struct qmi_message m;
   uint8_t answer[LOCATOR_MESSAGE];
@@ -360,26 +537,11 @@ void Link::locate(void *self, const struct qrtr_packet *packet) {
   process_text(&m, 1, service, sizeof service);
   process_text(&m, 2, reason, sizeof reason);
   const size_t bytes = process_locate(answer, sizeof answer, &m, link->facts->processes, 2);
-  const bool sent = bytes && qrtr_send(&link->network, packet->fromNode, packet->fromPort, locatorPort, answer, bytes);
+  const bool sent = bytes && link->reply(packet, locatorPort, answer, bytes);
   LOG("%s: port %u asks the locator, message %x: %s %s, %s", link->facts->name, packet->fromPort, m.id, service, reason, sent ? "answered" : "NOT answered");
 }
-// 询问进程的状态，之后留下来补发没有发出去的问候、宣布和确认
-void Link::runWatch(void *self, wait_result_t) {
-  auto *link = static_cast<Link *>(self);
-  link->watchProcess();
-  bool before = true;
-  unsigned pause = 1000;
-  for (;;) {
-    IOLockLock(link->networkLock);
-    const bool settled = qrtr_settle(&link->network);
-    IOLockUnlock(link->networkLock);
-    if (settled != before) LOG("%s: %s", link->facts->name, settled ? "the message network caught up" : "some network messages are NOT sent yet");
-    before = settled;
-    if (link->failed) return;
-    if (settled) { pause = 1000; pauseThread(&link->watchAwake, 60000); }
-    else { IOSleep(pause); pause = min(pause * 2, 32000u); }
-  }
-}
+// 询问进程的状态，问到以后就结束，之后的变化由它自己报告
+void Link::runWatch(void *self, wait_result_t) { static_cast<Link *>(self)->watchProcess(); }
 void Link::watchProcess() {
   Link *link = this;
   const char *name = link->facts->processes[0].name;
@@ -398,10 +560,10 @@ unsigned Link::waitProcess(unsigned milliseconds) {
   for (; waited < milliseconds && !failed && __atomic_load_n(&processState, __ATOMIC_ACQUIRE) != PROCESS_UP; waited += 10) IOSleep(10);
   return waited;
 }
-bool Link::listen(uint32_t number, void (*receive)(void *, const struct qrtr_packet *), void *context) {
+bool Link::listen(uint32_t number, Sort sort, Receive receive, void *context) {
   bool added = false;
   IOLockLock(networkLock);
-  for (Port &port : ports) if (!port.receive) { port = {number, receive, context}; added = true; break; }
+  for (Port &port : ports) if (!port.receive) { port = {number, sort, receive, context}; added = true; break; }
   IOLockUnlock(networkLock);
   return added;
 }
@@ -412,9 +574,18 @@ bool Link::findService(uint32_t service, struct qrtr_service *found) {
   IOLockUnlock(networkLock);
   return s != nullptr;
 }
+bool Link::canSend(size_t bytes) {
+  if (failed || !__atomic_load_n(&introduced, __ATOMIC_ACQUIRE) || __atomic_load_n(&networkChannel->broken, __ATOMIC_RELAXED)) return false;
+  IOLockLock(lock);
+  const int room = glink_room(glink, networkChannel->number, static_cast<uint32_t>(QRTR_HEADER + bytes));
+  IOLockUnlock(lock);
+  return room;
+}
 bool Link::sendTo(const struct qrtr_service &service, uint32_t port, const uint8_t *data, size_t bytes) {
+  if (!__atomic_load_n(&introduced, __ATOMIC_ACQUIRE)) return false;       // 还在 outgoing 里
+  uint8_t message[QRTR_HEADER + QRTR_DATA_MOST];
   IOLockLock(networkLock);
-  const int sent = qrtr_send(&network, service.node, service.port, port, data, bytes);
+  const size_t length = qrtr_data(&network, message, sizeof message, service.node, service.port, port, data, bytes);
   IOLockUnlock(networkLock);
-  return sent;
+  return length && dsp_send(networkChannel, message, length);
 }

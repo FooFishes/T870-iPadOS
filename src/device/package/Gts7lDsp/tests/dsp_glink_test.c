@@ -185,7 +185,7 @@ static void pair(void) {
   struct side *sides[2] = {a, b};
   const int channels[2][2] = {{early, answer}, {late, other}};
   int channel[2];
-  uint32_t sums[2] = {0}, sent[2] = {0};
+  uint32_t sums[2] = {0}, sent[2] = {0}, rooms = 0;
   for (unsigned round = 0; round < 200000 && (sent[0] < 3000 || sent[1] < 3000); round++) {
     const unsigned i = next() & 1;
     if (next() % 3) glink_poll(&sides[i]->g);
@@ -196,15 +196,18 @@ static void pair(void) {
       for (uint32_t k = 0; k < size; k++) data[i][k] = (uint8_t)next();
       send[i] = (struct glink_send){data[i], size, 0, 0, 0};
     }
+    // 说现在放得下时，一次就能发完
+    const int room = send[i].size <= 8192 && !send[i].started && glink_room(&sides[i]->g, channel[i], send[i].size);
+    rooms += (uint32_t)room;
     const int result = glink_send_some(&sides[i]->g, channel[i], &send[i]);
-    CHECK(result >= 0);
+    CHECK(result >= 0 && (result || !room));
     if (!result) continue;
     for (uint32_t k = 0; k < send[i].size; k++) sums[i] = sums[i] * 31 + data[i][k];
     sent[i]++;
     send[i].data = NULL;
   }
   for (int i = 0; i < 8; i++) { glink_poll(&a->g); glink_poll(&b->g); }
-  CHECK(sent[0] == 3000 && sent[1] == 3000 && a->messages == 3000 && b->messages == 3000);
+  CHECK(rooms > 1000 && sent[0] == 3000 && sent[1] == 3000 && a->messages == 3000 && b->messages == 3000);
   CHECK(b->sum == sums[0] && a->sum == sums[1]);
   CHECK(a->g.channels[early].returned + a->g.channels[answer].returned == 3000 && a->g.channels[early].received + a->g.channels[answer].received == 3000);
   CHECK(a->g.commandsIn == b->g.commandsOut && b->g.commandsIn == a->g.commandsOut);
