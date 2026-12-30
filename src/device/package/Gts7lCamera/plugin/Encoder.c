@@ -32,7 +32,8 @@ typedef OSStatus (*create_function)(uint32_t codec, CFAllocatorRef, CMBaseObject
 
 struct encoder {
   CMBaseObjectRef inner;
-  bool quick;                                    // 用途是 1
+  int32_t confirmed;                             // 编码器接受了的用途，0 是默认的。请求被拒绝时它仍用着原来的
+  OSStatus over;                                 // 换不了用途，这次编码到此为止。之后的每一帧都返回它
   uint32_t frames, waiting, refused, dropped;    // 送进去的；其中当时还没有输出的（正常）、被拒绝的、编码器说丢掉的
   struct rhythm rhythm;                          // 送来之前就缺了的
   uint64_t sum, most;                            // 这一段每次调用的用时，微秒。不是一帧从送进到出来的时间
@@ -40,16 +41,17 @@ struct encoder {
 };
 
 static create_function create_inner;
-static bool calls_failed;                        // 用途 1 在这个进程里失败过，以后的录像不再试
 
 static struct encoder *storage(CMBaseObjectRef object) { return CMBaseObjectGetDerivedStorage(object); }
 static const CMBaseClass *base_of(const struct encoder *e) { return CMBaseObjectGetVTable(e->inner)->base; }
 static const EncoderClass *class_of(const struct encoder *e) { return CMBaseObjectGetVTable(e->inner)->derived; }
 
 static void show(struct encoder *e, const char *when) {
-  if (!e->part) return;
-  link_log("encoder: %s, frame %u, last %u calls took %u us on average, %u at most, %u without output yet, %u refused, %u dropped, %u missing, %u us apart", when,
-           e->frames, e->part, (uint32_t)(e->sum / e->part), (uint32_t)e->most, e->waiting, e->refused, e->dropped, e->rhythm.missing, (uint32_t)(e->rhythm.step / 1000));
+  if (!e->part && !e->over) return;              // 已经放弃的没有新的调用，但要写出一共拒绝了多少
+  const uint32_t part = e->part ? e->part : 1;
+  link_log("encoder: %s, frame %u, last %u calls took %u us on average, %u at most, %u without output yet, %u refused, %u dropped, %u missing (and %u at the end), "
+           "%u us apart, usage %d", when, e->frames, e->part, (uint32_t)(e->sum / part), (uint32_t)e->most, e->waiting, e->refused, e->dropped, e->rhythm.missing,
+           rhythm_tail(&e->rhythm), (uint32_t)(e->rhythm.step / 1000), (int)e->confirmed);
   e->sum = e->most = e->part = 0;
 }
 
@@ -57,8 +59,8 @@ static OSStatus use(struct encoder *e, int32_t usage) {
   CFNumberRef value = number(usage);
   const OSStatus status = base_of(e)->set ? base_of(e)->set(e->inner, CFSTR("EncoderUsage"), value) : NOT_SUPPORTED;
   CFRelease(value);
-  e->quick = !status && usage == CALLS;
-  link_log("encoder: usage %d (%d)", usage, (int)status);
+  if (!status) e->confirmed = usage;
+  link_log("encoder: usage %d wanted (%d), %d in use", (int)usage, (int)status, (int)e->confirmed);
   return status;
 }
 
@@ -86,13 +88,14 @@ static bool ready_for_calls(void) {
 static OSStatus start(CMBaseObjectRef object, void *session, uint64_t size, CFDictionaryRef attributes) {
   struct encoder *e = storage(object);
   const OSStatus status = class_of(e)->start(e->inner, session, size, attributes);
-  if (!status && !__atomic_load_n(&calls_failed, __ATOMIC_RELAXED) && ready_for_calls()) use(e, CALLS);
+  if (!status && ready_for_calls()) use(e, CALLS);           // 每次录像都重新试：上一次失败可能只是暂时的
   link_log("encoder: %ux%u in %s, process %d -> %d", (uint32_t)size, (uint32_t)(size >> 32), getprogname(), getpid(), (int)status);
   return status;
 }
 
 static OSStatus encode(CMBaseObjectRef object, void *frame, CVPixelBufferRef picture, CMTime at, CMTime duration, CFDictionaryRef options, uint32_t *flags) {
   struct encoder *e = storage(object);
+  if (e->over) { e->refused++; return e->over; }
   uint32_t result = 0;
   const uint64_t begin = mach_absolute_time();
   const OSStatus status = class_of(e)->encode(e->inner, frame, picture, at, duration, options, &result);
@@ -100,10 +103,10 @@ static OSStatus encode(CMBaseObjectRef object, void *frame, CVPixelBufferRef pic
   if (flags) *flags = result;
   // 参数在第一帧才生效。用途 1 失败时，后面的帧退回默认的用途：声音和画面差半秒，但能录。
   // 这一帧不再送一次：不知道编码器有没有收下它，送两次可能使它在录像里出现两次。暂时没有输出（NOTHING_YET）不是失败
-  if (status && status != NOTHING_YET && e->quick && !e->frames) {
-    __atomic_store_n(&calls_failed, true, __ATOMIC_RELAXED);
+  // 连退回也被拒绝时，编码器仍停在用途 1 上，再送下去不知道会得到什么，所以结束这一次
+  if (status && status != NOTHING_YET && e->confirmed == CALLS && !e->frames) {
     link_error("encoder: usage %d FAILED on the first frame (%d), the frame is lost", CALLS, (int)status);
-    use(e, RECORDINGS);
+    if ((e->over = use(e, RECORDINGS))) link_error("encoder: usage %d refused as well (%d), this recording will be EMPTY", RECORDINGS, (int)e->over);
   }
   if (at.timescale) rhythm_add(&e->rhythm, (int64_t)((double)at.value / at.timescale * 1e9));
   e->frames++;
@@ -147,7 +150,7 @@ static OSStatus set(CMBaseObjectRef object, CFStringRef key, CFTypeRef value) {
   if (!status && CFEqual(key, CFSTR("EncoderUsage"))) {      // 系统自己选了用途
     int32_t usage = 0;
     if (value && CFGetTypeID(value) == CFNumberGetTypeID()) CFNumberGetValue(value, kCFNumberSInt32Type, &usage);
-    e->quick = usage == CALLS;
+    e->confirmed = usage;
   }
   return status;
 }
@@ -200,15 +203,16 @@ static bool register_encoder(void) {
 
 // 编码失败时 CMCapture 只写日志，录像照样进行，最后得到一个空的文件。所以没有编码器时，在开始那一步就返回错误，应用会马上得知录像失败
 // （_captureSession_fileStartRecording 收到错误后发出 DidStopRecording，带着这个错误）
-static int refuse_recording(object self, selector name) {
-  (void)self; (void)name;
+// 只录声音的不需要它，照常进行：那时没有画面的设置
+static int (*start_recording)(object, selector, object settings, object video, float rate, const CMTime *stop, const CMTime *after);
+static int refuse_recording(object self, selector name, object settings, object video, float rate, const CMTime *stop, const CMTime *after) {
+  if (!video) return start_recording(self, name, settings, video, rate, stop, after);
   link_error("recording REFUSED: there is no encoder");
   return CANNOT_RECORD;
 }
 
 void encoder_start(void) {
   if (register_encoder()) return;
-  void *old;
-  if (!replace_method("BWFileCoordinatorNode", "startRecordingWithSettings:videoSettings:maxFrameRate:stopAtPTS:startAfterPTS:", (void *)refuse_recording, &old))
+  if (!replace_method("BWFileCoordinatorNode", "startRecordingWithSettings:videoSettings:maxFrameRate:stopAtPTS:startAfterPTS:", (void *)refuse_recording, (void **)&start_recording))
     link_error("recordings cannot be refused, they will be EMPTY");
 }
