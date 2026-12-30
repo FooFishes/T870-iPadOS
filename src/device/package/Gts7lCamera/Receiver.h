@@ -9,7 +9,7 @@ struct ReceiverInput {
   bool generator;                // 用 CSID 自带的测试数据，不需要传感器
 };
 
-// 让相机硬件能访问这些缓冲区。每次打开相机都要调用：映射一直保留，这里只核对它还在，缺了哪一部分就补上。
+// 让相机硬件能访问这些缓冲区。每次打开相机都要调用：映射一直保留，这里只核对它还在，缺了哪一部分就补上。先调用 receiver_rest，正在写的时候不能改。
 // 映射表只建一次，所以每次都要给同一组缓冲区
 bool receiver_memory(IOBufferMemoryDescriptor *const *buffers, unsigned count);
 bool receiver_start(const ReceiverInput &input, int first, int second);

@@ -59,13 +59,14 @@ void clearBuffers() {
 
 // 从断电到画面开始。s 为空时用 CSID 自带的测试数据。每一步都先登记再做，因为做到一半失败也要撤销
 bool begin(const sensor *s, uint32_t width, uint32_t height, unsigned pattern) {
-  if (!receiver_memory(memory, CAMERA_BUFFERS)) { LOG("no memory the camera can reach"); return false; }
   if (!power_open()) return false;                       // 失败时它自己撤销
   stages = powered | onBus;
   if (!cci_open()) return false;
   if (!power_memory_ready()) { LOG("no path to memory, not receiving"); return false; }
   input = {width, height, s ? s->phy : 0u, s ? s->lanes : 4u, s ? s->settle : 0u, !s};
-  if (!receiver_rest(input.phy)) return false;           // 上次可能没有停下，还在写缓冲区，所以不能清空它们
+  // 上次可能没有停下，还在写缓冲区。确认停下之前，不能改它用的映射，也不能清空缓冲区。复位要先有供电和时钟，所以排在这里
+  if (!receiver_rest(input.phy)) return false;
+  if (!receiver_memory(memory, CAMERA_BUFFERS)) { LOG("no memory the camera can reach"); return false; }
   clearBuffers();
   rowBytes = 0;
   frameMs = 40;

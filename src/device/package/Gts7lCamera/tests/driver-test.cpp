@@ -51,11 +51,11 @@ bool power_close() {
   hardware.powered = hardware.writing = false;
   return true;
 }
-bool power_memory_ready() { return hardware.powered; }
+bool power_memory_ready() { return hardware.powered && !hardware.no_path; }
 void power_look() {}
 bool receiver_clocks(unsigned, bool) { return hardware.powered; }
 bool sensor_supply(const sensor &, bool on) { hardware.step(on ? "sensor on" : "sensor off"); return true; }
-bool cci_open() { hardware.step("bus on"); return true; }
+bool cci_open() { hardware.step("bus on"); return !hardware.bus_fails; }
 void cci_close() { hardware.step("bus off"); }
 static std::atomic<uint32_t> frameLines;
 bool sensor_read(const sensor &s, uint16_t, unsigned, uint16_t *value) { *value = s.id; return true; }
@@ -172,8 +172,16 @@ static void failing(Client &a) {
   bytes[100] = 0x5a;
   a.start(0, kIOReturnIOError);
   CHECK(hardware.writing && bytes[100] == 0x5a);
+  // 还在写的时候，它用的登记和映射表也不能动，哪怕已经缺了
+  uint32_t match[16];
+  memcpy(match, hardware.match, sizeof match);
+  memset(hardware.match, 0, sizeof hardware.match);
+  hardware.bank = false;
+  const int programmed = hardware.programmed, placed = hardware.placed;
   a.start(0, kIOReturnIOError);                            // 再试也一样，不能因为试过一次就当成停好了
-  CHECK(hardware.writing && bytes[100] == 0x5a);
+  CHECK(hardware.writing && bytes[100] == 0x5a && hardware.programmed == programmed && hardware.placed == placed);
+  memcpy(hardware.match, match, sizeof match);
+  hardware.bank = true;
   hardware.reset_fails = false;
   n = a.start();
   CHECK(bytes[100] != 0x5a);
@@ -186,6 +194,20 @@ static void failing(Client &a) {
   CHECK(!hardware.writing);
   hardware.reset_fails = false;
   a.call(CAMERA_STOP, {a.start()});
+
+  // 每一步失败时，只撤销做过的。传感器和接收端都还没有碰过，缓冲区也没有清空
+  bytes[100] = 0x5a;
+  bool *const switches[] = {&hardware.bus_fails, &hardware.no_path, nullptr};
+  for (bool *fails : switches) {
+    if (fails) *fails = true; else hardware.bank = false;  // 最后一种：确认停下之后，映射表不能用
+    clear();
+    a.start(0, kIOReturnIOError);
+    CHECK((hardware.steps == std::vector<std::string>{"power on", "bus on", "bus off", "power off"}));
+    CHECK(bytes[100] == 0x5a && !hardware.powered);
+    if (fails) *fails = false; else hardware.bank = true;
+  }
+  a.call(CAMERA_STOP, {a.start()});
+  CHECK(bytes[100] != 0x5a);
   shared->release();
 }
 

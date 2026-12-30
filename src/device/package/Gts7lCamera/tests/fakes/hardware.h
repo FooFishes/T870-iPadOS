@@ -6,7 +6,7 @@ struct Hardware {
   std::recursive_mutex mutex;
   std::map<uint64_t, uint32_t> registers;
   std::vector<std::string> steps;                // 供电、传感器和接收端各做了什么
-  bool open_fails = false, reset_fails = false, off_fails = false;
+  bool open_fails = false, bus_fails = false, no_path = false, reset_fails = false, off_fails = false, program_fails = false;
   bool powered = false, writing = false;         // writing：直写通道开着，随时会写内存
   uint64_t frame = 0;                            // 上一帧写完的时间
   uint32_t address[2] = {}; int queued = 0;
@@ -59,7 +59,7 @@ struct SmmuBank {
   ArmSmmu4KProgramResult result = {};
   ArmSmmu4KStatus status = ArmSmmu4KSuccess;
   bool readTable() { for (unsigned i = 0; i < 16; i++) { smr[i] = hardware.match[i]; s2cr[i] = hardware.target[i]; } return true; }
-  bool program(const ArmSmmu4KConfig *, const ArmSmmu4KResult *, unsigned first, unsigned) { number = first; hardware.programmed++; return hardware.bank = true; }
+  bool program(const ArmSmmu4KConfig *, const ArmSmmu4KResult *, unsigned first, unsigned) { number = first; hardware.programmed++; return hardware.bank = !hardware.program_fails; }
   bool attach(unsigned entry, uint32_t match) { hardware.match[entry] = match; hardware.target[entry] = gpu_s2cr(number); hardware.placed++; return true; }
   uint32_t fault() const { return 0; }
   uint64_t faultAddress() const { return 0; }
