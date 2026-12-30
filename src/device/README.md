@@ -110,6 +110,6 @@ GMU 运行过之后再重启，ramoops 里的内核日志会丢失（原因未�
 
 Bootloader 上报的三段内存中，后两段首尾相接：`0xc0000000`–`0x280000000`，共 7 GiB。安全监控、TIMA、RKP、协处理器固件和 framebuffer 都在第一段（`0xbbb00000` 以下），所以 XNU 只用后两段，不需要在内核里处理第一段的大量保留区。
 
-这 7 GiB 都是内核的窗口。`0x100000000` 起、长 `0x0ad00000` 的 sec_debug 转储区在中间，不能使用：引导时由 DarwinBoot 列进 `/chosen/darwinboot-memory-excluded`（`board.toml` 的 `owned_memory_excluded_ranges`），补丁 `patches/xnu/memory-holes.patch` 让内核不映射、不分配这些页。这张表少了任何一项，内核都会拒绝启动：表里各段之和必须等于 DarwinBoot 另外给出的保留总量，并且要盖住 `board.toml` 里 `gts7l-memory-reserved` 登记的区间。用 `patches/tests/run.sh` 在电脑上检查。DarwinBoot 自动计算窗口时只看 4 GiB 以上的内存，所以要用 `window-auto=0` 和 `owned_memory_floor` 指定。
+这 7 GiB 都是内核的窗口。`0x100000000` 起、长 `0x0ad00000` 的 sec_debug 转储区在中间，不能使用：引导时由 DarwinBoot 列进 `/chosen/darwinboot-memory-excluded`（`board.toml` 的 `owned_memory_excluded_ranges`），补丁 `patches/xnu/memory-holes.patch` 让内核不映射、不分配这些页。这张表少了任何一项，内核都会拒绝启动：裁剪、合并以后剩下的内存不能比 DarwinBoot 另外给出的可用总量多，并且要盖住 `board.toml` 里 `gts7l-memory-reserved` 登记的区间，没有登记也不启动。用 `patches/tests/run.sh` 在电脑上检查。DarwinBoot 自动计算窗口时只看 4 GiB 以上的内存，所以要用 `window-auto=0` 和 `owned_memory_floor` 指定。
 
 最初只给 896 MiB。iPadOS 能启动，但空闲内存只剩约 6 MiB，系统文件的内存页反复被丢弃又读回，非常慢。
