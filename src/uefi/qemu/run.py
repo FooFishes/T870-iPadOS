@@ -93,6 +93,9 @@ def report_writes(base, overlay):
         table = f.read(128 * 128)
     parts = [(*struct.unpack_from("<QQ", table, i + 32), table[i + 56 : i + 128].decode("utf-16-le").rstrip("\0"))
              for i in range(0, len(table), 128) if table[i : i + 16] != bytes(16)]
+    # ipados-hashes 末尾留给重启记录的 64 块单独算，见 package/Gts7lUfs 的 prepareRecord。最后一块属于启动菜单
+    place = next((b - 64 for a, b, name in parts if name == "ipados-hashes" and b - a >= 64), None)
+    record = bytearray(64 * 4096)
     written = collections.Counter()
     data = next(((a, b) for a, b, name in parts if name == "ipados-data"), None)
     after = open(overlay.parent / "data-after.img", "wb") if data else None
@@ -134,10 +137,16 @@ def report_writes(base, overlay):
                 # 一簇有多个块，覆盖层会连同旁边没写过的块一起复制，所以逐块比较
                 for k in range(cluster // 4096):
                     if new[k * 4096 : k * 4096 + 4096] != old[k * 4096 : k * 4096 + 4096]:
+                        if place is not None and place <= at + k < place + 64:
+                            written["重启记录"] += 1
+                            record[(at + k - place) * 4096 : (at + k - place + 1) * 4096] = new[k * 4096 : k * 4096 + 4096]
+                            continue
                         written[next((name for a, b, name in parts if a <= at + k <= b), "分区之外")] += 1
                         if after and data[0] <= at + k <= data[1]:
                             os.pwrite(after.fileno(), new[k * 4096 : k * 4096 + 4096], (at + k - data[0]) * 4096)
-    print("改动过的块：" + ("，".join(f"{name} {n}" for name, n in written.items()) or "没有"))
+    if written["重启记录"]:
+        (overlay.parent / "record.txt").write_bytes(record.rstrip(b"\n") + b"\n")
+    print("改动过的块：" + ("，".join(f"{name} {n}" for name, n in written.items() if n) or "没有"))
     return set(written)
 
 
@@ -254,7 +263,7 @@ def main():
     p.add_argument("--kernel", type=Path)
     p.add_argument("--ufs", type=Path, action="append", default=[], help="作为 UFS 逻辑单元接入的磁盘镜像，可多次给出")
     p.add_argument("--state", type=Path, help="以前一次运行留下的 lu0.qcow2：从那时的磁盘状态继续，省去十几分钟的首次开机准备。与 --overlay 一起用")
-    p.add_argument("--overlay", action="store_true", help="第一个磁盘的写入放进 lu0.qcow2，不改动原镜像，结束后检查只写过 ipados-data")
+    p.add_argument("--overlay", action="store_true", help="第一个磁盘的写入放进 lu0.qcow2，不改动原镜像，结束后检查只写过 ipados-data 和重启记录的位置")
     p.add_argument("--profile", action="store_true", help="每半秒记录一次各 CPU 的调用栈，写到 stacks.txt；需要 --kernel")
     p.add_argument("--slot", type=int, default=0, help="引导器随机选的内核位置：0 到 63，每格 32 KiB")
     p.add_argument("--shots", type=int, default=0, help="每隔这么多秒更新一次 console.log，并保存一张缩小的屏幕画面 shot-<秒>.png（画面没变时不保存）")
@@ -351,8 +360,8 @@ def main():
     if not console:
         raise SystemExit("ramoops 里没有日志")
     print(f"日志 {console} 字节 -> {out / 'console.log'}")
-    if a.overlay and not report_writes(a.ufs[0], out / "lu0.qcow2") <= {"ipados-data"}:
-        raise SystemExit("写到了数据分区以外")
+    if a.overlay and not report_writes(a.ufs[0], out / "lu0.qcow2") <= {"ipados-data", "重启记录"}:
+        raise SystemExit("写到了不该写的位置")
     if a.kernel:
         explain_kernel(symbols, out, registers, frames)
 
