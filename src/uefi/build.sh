@@ -24,7 +24,7 @@ DTB=$IPADOS/t870/firmware/boot/base.dtb
 SEED=$IPADOS/t870/firmware/boot/chip-seed
 BUILD=$CORE/out/gts7lwifi/ipados-17.7.11-21H461/gts7lwifi
 # 每一项都在真机上单独验证过，含义见 src/device/README.md
-DAILY_ARGS='"ps-hold=0xc264000", "gts7l-pmgr=1", "gts7l-ufs=2", "gts7l-touch=1", "gts7l-gpu=10", "gpu-prime=0", "fb-gpu=1", "gts7l-power=1", "gts7l-health=1", "gts7l-last=1", "gts7l-wifi=1", "gts7l-bluetooth=2", "gts7l-cpufreq=6", "gts7l-memory-bus=1", "kern.swap_all_apps=1", "vm_compressor=4", "gts7l-swap=1", "gts7l-flip=3", "gts7l-watchdog=30", "gts7l-backlight=4", "gts7l-dsp=8", "gts7l-dsp-use=3", "gts7l-motion=1", "gts7l-pen=4", "gts7l-mic=8", "gts7l-audio-out=1", "gts7l-late=30", "gts7l-shutdown-keep=1", "gts7l-shutdown=45"'
+DAILY_ARGS='"ps-hold=0xc264000", "gts7l-pmgr=1", "gts7l-ufs=2", "gts7l-touch=1", "gts7l-gpu=10", "gpu-prime=0", "fb-gpu=1", "gts7l-power=1", "gts7l-health=1", "gts7l-last=1", "gts7l-wifi=1", "gts7l-bluetooth=2", "gts7l-cpufreq=6", "gts7l-memory-bus=1", "kern.swap_all_apps=1", "vm_compressor=4", "gts7l-swap=1", "gts7l-flip=3", "gts7l-watchdog=30", "gts7l-backlight=4", "gts7l-dsp=8", "gts7l-dsp-use=3", "gts7l-motion=1", "gts7l-pen=4", "gts7l-mic=8", "gts7l-audio-out=1", "gts7l-late=30", "gts7l-shutdown-keep=1", "gts7l-shutdown=45", "gts7l-poweroff=2"'
 QEMU_DEFAULT_ARGS='"autoreset=30", "gts7l-pmgr=1", "gts7l-ufs=0"'
 export NO_COLOR=1 CLANG_BIN=${CLANG_BIN:-/usr/bin} PATH=$VENV/bin:$PATH
 
