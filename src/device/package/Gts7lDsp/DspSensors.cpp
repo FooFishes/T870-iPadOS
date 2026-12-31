@@ -409,7 +409,9 @@ void onEvent(void *context, const sensor_event *event) {
     struct sensor_sample sample;
     if (!sensor_sample(event->payload, event->bytes, &sample)) { failedOnce(s); return; }
     const uint32_t value[3] = {sample.bits[0], sample.count > 1 ? sample.bits[1] : 0, sample.count > 2 ? sample.bits[2] : 0};
-    const uint64_t time = sensor_time(&sensorClock, arrived, event->ticks);
+    uint64_t came, time;
+    absolutetime_to_nanoseconds(arrived, &came);
+    nanoseconds_to_absolutetime(sensor_time(&sensorClock, came, sensor_nanoseconds(event->ticks)), &time);
     if (s.kind >= 0) gts7l_motion_sample(s.kind, value, time);
     // 光线变化超过八分之一时马上写进日志，可以和屏幕的变化对照
     const int32_t before = sensor_milli(s.last.bits[1]), now = sensor_milli(value[1]), change = now > before ? now - before : before - now;

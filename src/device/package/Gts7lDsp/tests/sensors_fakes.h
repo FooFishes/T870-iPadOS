@@ -17,6 +17,7 @@ static void *const kernel_task = nullptr;
 template <class T> T min(T a, T b) { return a < b ? a : b; }
 inline uint64_t mach_absolute_time() { return static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) * speed; }
 inline void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+inline void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
 inline void clock_interval_to_deadline(uint32_t count, uint32_t scale, AbsoluteTime *out) { *out = mach_absolute_time() + static_cast<uint64_t>(count) * scale; }
 inline void IOSleep(unsigned milliseconds) { std::this_thread::sleep_for(std::chrono::microseconds(milliseconds * 1000ull / speed)); }
 inline int IOLockSleepDeadline(IOLock *l, const void *, AbsoluteTime until, int) {

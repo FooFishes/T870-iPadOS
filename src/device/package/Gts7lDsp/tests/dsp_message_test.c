@@ -213,8 +213,10 @@ static void rates(void) {
   CHECK(sensor_time(&c, 3000, base + 1500) == 2500);             // 晚到了 500
   CHECK(sensor_time(&c, 4000, base + 3100) == 4000);             // 到得更快，差值更准
   CHECK(sensor_time(&c, 5000, base + 4000) == 4900 && c.offset == 4000 - (base + 3100));
-  CHECK(sensor_time(&c, 5000 + 19200000ull * 3, base + 4000) == 5000 + 19200000ull * 3);   // 内核时间跳走
+  CHECK(sensor_time(&c, 5000 + 3000000000ull, base + 4000) == 5000 + 3000000000ull);   // 内核时间跳走
   CHECK(sensor_time(&c, 6000, base + 5000) == 6000);             // 又跳回来
+  CHECK(sensor_nanoseconds(19200000) == 1000000000 && sensor_nanoseconds(1) == 52 && sensor_nanoseconds(11) == 572 && sensor_nanoseconds(12) == 625);
+  CHECK(sensor_nanoseconds(19200000ull * 86400 * 365 * 100) == 1000000000ull * 86400 * 365 * 100);
 }
 static void reports(void) {
   // 两个事件：查询结果、一个样本
