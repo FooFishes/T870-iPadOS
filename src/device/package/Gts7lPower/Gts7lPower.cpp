@@ -162,7 +162,7 @@ int temperatureOf(Thermistors &thermistors, Thermistors::Input input, enum therm
   static uint32_t failures;
   uint32_t microvolts = 0;
   if (thermistors.read(input, &microvolts)) return thermistor_decode(kind, microvolts);
-  if (worthLogging(++failures)) LOG("cannot read temperature input %02x: %s (%u times)", input, thermistors.problem(), failures);
+  if (worthLogging(++failures)) LOG("cannot read temperature input %02x: %s, arbiter answered %x (%u times)", input, thermistors.problem(), thermistors.answer(), failures);
   return INT32_MIN;
 }
 

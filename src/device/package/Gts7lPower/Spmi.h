@@ -4,6 +4,7 @@
 
 class Spmi {
   Registers core, observer;
+  uint32_t refusal = 0;
 
 public:
   bool start();
@@ -11,6 +12,7 @@ public:
   int channel(unsigned chip, unsigned peripheral);
   // 从通道读 1 到 4 个相邻的寄存器，低地址在低位
   bool read(int channel, uint8_t offset, unsigned count, uint32_t *value);
+  uint32_t refused() const { return __atomic_load_n(&refusal, __ATOMIC_RELAXED); }   // 最近一次没有读成时仲裁器的答复，0 是没有答复
 };
 
 // 写一个外设的寄存器。能写哪些地址由使用者自己限制，写完要读回来核对

@@ -17,4 +17,5 @@ public:
   // 转换一次，约 2 毫秒，会睡眠。只能由一个线程使用
   bool read(Input input, uint32_t *microvolts);
   const char *problem() const { return failure; }
+  uint32_t answer() const { return pmic ? pmic->refused() : 0; }
 };

@@ -10,10 +10,11 @@ constexpr uint32_t readLong = 1u << 27, statusDone = 1;
 bool serves(const Registers &core, unsigned channel, unsigned chip, unsigned peripheral) {
   return (core.read(channelMap + 4 * channel) >> 8 & 0xfff) == (chip << 8 | peripheral);
 }
-bool finished(const Registers &port, unsigned at) {
+// 仲裁器的答复：最低位表示处理完了，同时有别的位说明没有做成；0 是一直没有答复
+uint32_t answer(const Registers &port, unsigned at) {
   uint32_t state = 0;
   for (int i = 0; i < 1000 && !((state = port.read(at + status)) & statusDone); i++) IODelay(1);
-  return state == statusDone;
+  return state & statusDone ? state : 0;
 }
 }  // namespace
 
@@ -30,8 +31,13 @@ bool Spmi::read(int channel, uint8_t offset, unsigned count, uint32_t *value) {
   if (channel < 0 || count < 1 || count > 4) return false;
   const unsigned at = stride * static_cast<unsigned>(channel);
   observer.write(at + config, 0);
-  observer.write(at + command, readLong | static_cast<uint32_t>(offset) << 4 | (count - 1));
-  if (!finished(observer, at)) return false;
+  // 总线由几个处理器共用，请求偶尔会被挤掉。读取可以重来；没有答复时不重来，上一个请求可能还在排队
+  uint32_t state = 0;
+  for (int tries = 0; tries < 3; tries++) {
+    observer.write(at + command, readLong | static_cast<uint32_t>(offset) << 4 | (count - 1));
+    if ((state = answer(observer, at)) == statusDone || !state) break;
+  }
+  if (state != statusDone) { __atomic_store_n(&refusal, state, __ATOMIC_RELAXED); return false; }
   *value = observer.read(at + readData) & (count == 4 ? ~0u : (1u << 8 * count) - 1);
   return true;
 }
@@ -53,5 +59,5 @@ bool SpmiWriter::write(uint8_t offset, unsigned count, uint32_t value) {
   port.write(config, 0);
   port.write(writeData, value);
   port.write(command, static_cast<uint32_t>(offset) << 4 | (count - 1));
-  return finished(port, 0);
+  return answer(port, 0) == statusDone;
 }
