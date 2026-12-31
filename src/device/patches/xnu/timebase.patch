@@ -1,0 +1,262 @@
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -5889,6 +5889,29 @@
+ 	return error;
+ }
+ #endif
++/* Adds a part of a file to a hash, with the instructions that ml_user_clock_page replaced as they are in the file. */
++static void
++cs_hash_file_data(
++	struct cs_hash const    *hashtype,
++	union cs_hash_union     *context,
++	memory_object_offset_t  offset,
++	const unsigned char     *data,
++	size_t                  size)
++{
++	extern const void *ml_user_clock_original(uint64_t offset, const void *data, size_t size, size_t *at, size_t *bytes);
++	const void *original;
++	size_t at = 0, bytes = 0;
++
++	while ((original = ml_user_clock_original(offset, data, size, &at, &bytes)) != NULL) {
++		hashtype->cs_update(context, data, at);
++		hashtype->cs_update(context, original, bytes);
++		offset += at + bytes;
++		data += at + bytes;
++		size -= at + bytes;
++	}
++	hashtype->cs_update(context, data, size);
++}
++
+ static boolean_t
+ cs_validate_hash(
+ 	struct cs_blob          *blobs,
+@@ -6024,7 +6047,7 @@
+ 				size_t partial_size = MIN(size - i, (1U << blob->csb_hash_firstlevel_pageshift));
+ 
+ 				hashtype->cs_init(&partialctx);
+-				hashtype->cs_update(&partialctx, partial_data, partial_size);
++				cs_hash_file_data(hashtype, &partialctx, page_offset + i, partial_data, partial_size);
+ 				hashtype->cs_final(partial_digest, &partialctx);
+ 
+ 				/* Update cumulative multi-level hash */
+@@ -6033,7 +6056,7 @@
+ 				i += partial_size;
+ 			}
+ 		} else {
+-			hashtype->cs_update(&mdctx, data, size);
++			cs_hash_file_data(hashtype, &mdctx, page_offset, data, size);
+ 		}
+ 		hashtype->cs_final(actual_hash, &mdctx);
+ 
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2161,6 +2161,150 @@
+ }
+ 
+ /*
++ * iPadOS takes the timebase to run at 24 MHz, as on every iPad: Swift turns deadlines into ticks with a fixed 3/125, and the
++ * audio libraries carry the rate as a constant. The counter here runs at 19.2 MHz. So the kernel presents a timebase of
++ * floor(counter * 5 / 4): whatever reads the counter does the conversion, whatever sets the timer undoes it.
++ *
++ * User space reads the counter by itself, in mach_absolute_time. That routine exists in libsystem_kernel and in dyld, and it
++ * gets its extra instruction when the page holding it is brought in and has passed the check of its signature. The files
++ * stay as they are.
++ */
++/* BEGIN user clock */
++#define USER_CLOCK_END 6   /* index of the first instruction to change */
++
++/* isb; 1: ldr x1, [x3]; mrs x0, cntvct_el0; ldr x2, [x3]; cmp x1, x2; b.ne 1b; add x0, x0, x1; ret; (another way to read:) ldr x1, [x3]; mrs x0, cntvctss_el0 */
++static const uint32_t user_clock_read[10] = {
++	0xd5033fdf, 0xf9400061, 0xd53be040, 0xf9400062, 0xeb02003f, 0x54ffff81, 0x8b010000, 0xd65f03c0, 0xf9400061, 0xd53be0c0
++};
++/* add x0, x0, x0, lsr #2; add x0, x0, x1; ret. The last one falls on the way to read that is not used here (user_timebase_type) */
++static const uint32_t user_clock_end[3] = { 0x8b400800, 0x8b010000, 0xd65f03c0 };
++
++/* Where instructions were changed: offsets in the file, 0 for a free entry. There are three copies of the routine. */
++static uint64_t user_clock_places[8];
++
++static bool
++user_clock_remember(uint64_t place, bool *added)
++{
++	*added = false;
++	for (unsigned int i = 0; i < sizeof(user_clock_places) / sizeof(user_clock_places[0]); i++) {
++		uint64_t known = 0;
++
++		if (__atomic_compare_exchange_n(&user_clock_places[i], &known, place, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
++			*added = true;
++			return true;
++		}
++		if (known == place) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Changes the routine if this page holds it. `offset` is where the page is in its file; *place is set when it was found. */
++static bool
++user_clock_change(uint64_t offset, uint32_t *words, size_t count, uint64_t *place, bool *added)
++{
++	const size_t length = sizeof(user_clock_read) / sizeof(user_clock_read[0]);
++
++	for (size_t i = 0; i + length <= count; i++) {
++		if (words[i] != user_clock_read[0] || memcmp(&words[i], user_clock_read, sizeof(user_clock_read)) != 0) {
++			continue;
++		}
++		*place = offset + (i + USER_CLOCK_END) * sizeof(uint32_t);
++		/* A signature covers 4 KB or more at a time: ml_user_clock_original needs the whole routine in one such part. */
++		if ((i * sizeof(uint32_t)) / 4096 != ((i + length) * sizeof(uint32_t) - 1) / 4096 || !user_clock_remember(*place, added)) {
++			return false;
++		}
++		memcpy(&words[i + USER_CLOCK_END], user_clock_end, sizeof(user_clock_end));
++		return true;
++	}
++	return false;
++}
++
++/*
++ * The signature of a page can be checked again after the change. Returns the original instructions if `data`, read from
++ * `offset` of a file, holds a changed routine, and where they belong in it.
++ */
++const void *
++ml_user_clock_original(uint64_t offset, const void *data, size_t size, size_t *at, size_t *bytes)
++{
++	const size_t before = USER_CLOCK_END * sizeof(uint32_t);
++	const uint8_t *start = data;
++	const void *found = NULL;
++
++	for (unsigned int i = 0; i < sizeof(user_clock_places) / sizeof(user_clock_places[0]); i++) {
++		const uint64_t place = __atomic_load_n(&user_clock_places[i], __ATOMIC_ACQUIRE);
++
++		if (place == 0) {
++			break;
++		}
++		if (place < offset + before || place + sizeof(user_clock_end) > offset + size) {
++			continue;
++		}
++		if ((found == NULL || place - offset < *at) &&
++		    memcmp(start + (place - offset) - before, user_clock_read, before) == 0 &&
++		    memcmp(start + (place - offset), user_clock_end, sizeof(user_clock_end)) == 0) {
++			found = &user_clock_read[USER_CLOCK_END];
++			*at = (size_t)(place - offset);
++			*bytes = sizeof(user_clock_end);
++		}
++	}
++	return found;
++}
++
++/* The next tick of the timebase that is `ticks` away is this many ticks of the counter away: never too early */
++static inline uint32_t
++user_clock_to_counter(uint32_t ticks)
++{
++	return (uint32_t)(((uint64_t)ticks * 4 + 4) / 5);
++}
++
++static inline uint64_t
++user_clock_from_counter(uint64_t counter)
++{
++	return counter + (counter >> 2);
++}
++/* END user clock */
++
++static SECURITY_READ_ONLY_LATE(bool) user_clock_scaled = false;
++
++/* From the rate of the counter to the rate of the timebase, once at the start. gts7l-timebase=0 leaves the counter as it is. */
++unsigned long ml_user_clock_rate(unsigned long counter_rate);
++unsigned long
++ml_user_clock_rate(unsigned long counter_rate)
++{
++	uint32_t wanted = 1;
++
++	PE_parse_boot_argn("gts7l-timebase", &wanted, sizeof(wanted));
++	if (counter_rate != 19200000 || wanted == 0) {
++		return counter_rate;
++	}
++	user_clock_scaled = true;
++	return 24000000;
++}
++
++/* A page of a signed file has just passed its check. Nobody can run it yet. */
++void ml_user_clock_page(uint64_t offset, ppnum_t page);
++void
++ml_user_clock_page(uint64_t offset, ppnum_t page)
++{
++	uint64_t place = 0;
++	bool added = false;
++
++	if (!user_clock_scaled) {
++		return;
++	}
++	if (user_clock_change(offset, (uint32_t *)phystokv(ptoa(page)), PAGE_SIZE / sizeof(uint32_t), &place, &added)) {
++		cache_sync_page(page);
++		if (added) {
++			printf("timebase: mach_absolute_time at %llx of its file now counts at 24 MHz\n", place);
++		}
++	} else if (place != 0) {
++		printf("timebase: mach_absolute_time at %llx of its file stays at the rate of the counter\n", place);
++	}
++}
++
++/*
+  * Assumes fiq, irq disabled.
+  */
+ void
+@@ -2170,6 +2314,9 @@
+ 
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+ 	cdp->cpu_decrementer = dec_value;
++	if (user_clock_scaled) {
++		dec_value = user_clock_to_counter(dec_value);
++	}
+ 
+ 	if (cdp->cpu_set_decrementer_func) {
+ 		cdp->cpu_set_decrementer_func(dec_value);
+@@ -2185,7 +2332,9 @@
+ static inline uint64_t
+ speculative_timebase(void)
+ {
+-	return __builtin_arm_rsr64("CNTVCT_EL0");
++	const uint64_t counter = __builtin_arm_rsr64("CNTVCT_EL0");
++
++	return user_clock_scaled ? user_clock_from_counter(counter) : counter;
+ }
+ 
+ /**
+@@ -2309,6 +2458,10 @@
+ 		assert(wide_val == (uint64_t)dec);
+ 	}
+ 
++	/* A timer that is due reads as a negative number and stays as it is. */
++	if (user_clock_scaled && (int32_t)dec > 0) {
++		dec = (uint32_t)MIN(user_clock_from_counter(dec), 0x7fffffffULL);
++	}
+ 	return dec;
+ }
+ 
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -7852,6 +7852,12 @@
+ 	page->vmp_cs_tainted |= tainted;
+ 	page->vmp_cs_nx |= nx;
+ 
++	/* mach_absolute_time counts at the rate that iPadOS expects (machine_routines.c) */
++	if (validated == VMP_CS_ALL_TRUE && tainted == VMP_CS_ALL_FALSE) {
++		extern void ml_user_clock_page(uint64_t offset, ppnum_t page);
++		ml_user_clock_page(mo_offset, VM_PAGE_GET_PHYS_PAGE(page));
++	}
++
+ #if __arm64__
+ 	/* Boot-argument fixups of signed text land after validation, through the physical aperture, before any mapping. */
+ 	if (validated == VMP_CS_ALL_TRUE && tainted == VMP_CS_ALL_FALSE &&
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -79,6 +79,9 @@
+ 				gPEClockFrequencyInfo.timebase_frequency_hz = *(uint32_t const *)value;
+ 			}
+ 		}
++		/* The rate that user space expects (machine_routines.c) */
++		extern unsigned long ml_user_clock_rate(unsigned long counter_rate);
++		gPEClockFrequencyInfo.timebase_frequency_hz = ml_user_clock_rate(gPEClockFrequencyInfo.timebase_frequency_hz);
+ 		gPEClockFrequencyInfo.dec_clock_rate_hz = gPEClockFrequencyInfo.timebase_frequency_hz;
+ 
+ 		/* Find the bus frequency next. */
