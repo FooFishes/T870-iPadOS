@@ -5,10 +5,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = [("readme", "README.md", "项目说明"), ("progress", "PROGRESS.md", "计划与完成情况"),
         ("features", "FEATURES.md", "功能对照表"), ("issues", "KNOWN_ISSUES.md", "已知问题"),
+        ("fixed", "docs/fixed-issues.md", "已修复的问题"), ("history", "docs/history.md", "开发记录"),
         ("hardware", "t870/hardware.md", "本机硬件实测"), ("t870", "t870/README.md", "本机资料目录"),
         ("ref", "ref/README.md", "参考仓库索引"), ("ref-t870", "ref/t870-hardware.md", "他人的 T870 资料"),
         ("third-party", "third-party/README.md", "第三方文件说明"), ("src", "src/README.md", "代码目录说明"),
-        ("device", "src/device/README.md", "设备层说明"), ("uefi", "src/uefi/README.md", "UEFI 说明"), ("remote", "src/remote/README.md", "远程调试"), ("kernel", "src/kernel/README.md", "内核构建说明")]
+        ("device", "src/device/README.md", "设备层说明"), ("uefi", "src/uefi/README.md", "UEFI 说明"), ("remote", "src/remote/README.md", "远程调试"), ("kernel", "src/kernel/README.md", "内核构建说明"),
+        ("metal", "src/metal/README.md", "Metal 插件"), ("dualboot", "src/dualboot/README.md", "双系统"), ("apps", "src/apps/README.md", "安装第三方应用")]
 read = lambda p: (ROOT / p).read_text(encoding="utf-8")
 plain = lambda s: re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s).replace("**", "").replace("`", "").strip()
 
@@ -41,10 +43,11 @@ for title, body in re.findall(r"^## ([^\n]+)\n(.*?)(?=^## |\Z)", read("FEATURES.
     rows = [r if len(r) == 4 else [r[0], "", *r[1:]] for r in tables(body)[0]]
     features.append({"title": title, "items": [{"name": n, "hw": h.strip("–"), "status": STATUS[s], "note": t} for n, h, s, t in rows]})
 issues = []
-for group, body in re.findall(r"^## ([^\n]+)\n(.*?)(?=^## |\Z)", read("KNOWN_ISSUES.md"), re.S | re.M):
-    for title, text in re.findall(r"^### ([^\n]+)\n(.*?)(?=^### |\Z)", body, re.S | re.M):
-        issues.append({"group": group, "title": plain(title), "fixed": group == "已修复",
-                       "points": [[plain(a), plain(b)] for a, b in re.findall(r"^- \*\*([^*]+)\*\*：(.+)$", text, re.M)]})
+for path, fixed in (("KNOWN_ISSUES.md", False), ("docs/fixed-issues.md", True)):
+    for group, body in re.findall(r"^## ([^\n]+)\n(.*?)(?=^## |\Z)", read(path), re.S | re.M):
+        for title, text in re.findall(r"^### ([^\n]+)\n(.*?)(?=^### |\Z)", body, re.S | re.M):
+            issues.append({"group": group, "title": plain(title), "fixed": fixed,
+                           "points": [[plain(a), plain(b)] for a, b in re.findall(r"^- \*\*([^*]+)\*\*：(.+)$", text, re.M)]})
 files = []
 for d in ("t870", "third-party"):
     for f in tomllib.loads(read(f"{d}/MANIFEST.toml"))["file"]:
@@ -53,10 +56,13 @@ for d in ("t870", "third-party"):
 data = {
     "updated": re.search(r"更新日期：(\S+)", prog)[1],
     "phases": phases,
+    # 接下来要做的事：加粗的标题、说明
+    "next": [[plain(a), plain(b)] for a, b in re.findall(r"^\d+\. \*\*(.+?)\*\*：(.+)$", section(prog, "接下来"), re.M)],
     "version": re.search(r"真机版本 (v\d+)", read("FEATURES.md"))[1], "features": features, "issues": issues,
-    # 日期、加粗的标题（可能没有）、正文
-    "log": [[a, plain(b or ""), plain(c)] for a, b, c in
-            re.findall(r"^- \*\*([\d-]+)\*\*：(?:\*\*(.+?)\*\*)?(.*)$", section(prog, "记录"), re.M)],
+    # 日期、加粗的标题、正文（可能没有）
+    "log": [[day, plain(a), plain(b)] for day, body in
+            re.findall(r"^## ([\d-]+)\n(.*?)(?=^## |\Z)", read("docs/history.md"), re.S | re.M)
+            for a, b in re.findall(r"^- \*\*(.+?)\*\*[：。]?(.*)$", body, re.M)],
     "specs": tables(section(hw, "设备"))[0], "software": tables(section(hw, "软件状态"))[0],
     "memory": [[int(x, 16) for x in r] for r in mem[0]], "refTop": int(mem[1][0][2], 16),
     "parts": [[r[1], int(r[2]), int(r[3])] for r in tables(section(hw, "分区"))[0]],
