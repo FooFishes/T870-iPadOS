@@ -24,7 +24,7 @@
 | vendor | `T870XXS8DXH1` |
 | 内核 | 4.19.325‑Paradigm，4 KiB 页 |
 | Root | KernelSU Next，adb shell 可用 `su` |
-| Recovery | TWRP（`twrp_gts7lwifi-eng`，基于 Android 12，2026‑10‑10 构建）；从镜像识别，尚未实际进入 |
+| Recovery | TWRP（`twrp_gts7lwifi-eng`，基于 Android 12，2026‑10‑10 构建），adb 直接是 root |
 | boot 镜像 | header v2，page 4096，内核与 ramdisk 均在其中 |
 
 `getprop` 会显示型号 SM‑X810、Bootloader 已锁定、Knox 未熔断。型号来自移植 ROM，后两项与内核命令行不符。**以 `/proc/cmdline` 为准。**

@@ -19,7 +19,7 @@
 - 安全代价：只认可使用者放进来的这些 CDHash，不是关掉整机的代码签名。授权被 `ipa.py` 限定在普通应用
   范围内（含 `com.apple.private.*`、`platform-application` 等一律拒绝）。代价是：**新应用的 CDHash 必须
   在构建启动镜像时就知道**；设备上临时新增无法在运行时加入——内核锁定后信任列表只读，运行时 `loadModule`
-  会写只读内存而 panic（已在 QEMU 复现，见 KNOWN_ISSUES 草稿 / 本分支报告）。
+  会写只读内存而 panic（已在 QEMU 复现）。
 
 ### 能安装（容器、登记到主屏幕）
 
@@ -28,7 +28,7 @@
 让它接受临时签名的用户应用，再用 `ldid` 式临时签名，交原生安装器登记。参考（**仅参考，GPL，不同机型/系统，
 不照抄**）：`~/unixnu/UniXNU/scripts/appsync`（面向 sheng iPadOS 27 / arm64e）。
 
-本分支先把**计算机侧的回退路径**打通（见下 `make-data.py --ipa`）：构建时把 .ipa 放进数据卷、把 CDHash
+现在先把**电脑侧的回退路径**打通（见下 `make-data.py --ipa`）：构建时把 .ipa 放进数据卷、把 CDHash
 放进启动信任表。设备上“点一下就装”的完整链路（上面的 installd 挂钩 + 这个“安装”应用）是后续工作。
 
 ## 文件
@@ -36,7 +36,7 @@
 - `src/system/ipa.py` —— 核心。`inspect`/`stage`/`module`/`selftest`。解包 .ipa、拒绝 cryptid=1、
   算 CDHash、检查授权、产出信任列表模块和容器。纯标准库，`selftest` 13 项全过，且在真实链接产物
   （Metal 插件）上与 `trust.py` 得到同一 CDHash。
-- `src/system/make-data.py --ipa 应用.ipa …` —— 回退路径（计算机侧）。校验后把应用包放进数据卷的
+- `src/system/make-data.py --ipa 应用.ipa …` —— 回退路径（电脑侧）。校验后把应用包放进数据卷的
   `containers/Bundle/Application/<UUID>/`，原始 .ipa 放进 `mobile/Media/Install/`，并在输出目录生成
   `apps.trustcache`（交给 `build.sh`）。
 - `src/uefi/build.sh` —— `pack()` 多了一段：存在 `OUT_DIR/apps.trustcache` 时并入启动信任列表。
@@ -59,5 +59,4 @@
 - `ipa.py selftest` 与 `tests/run.sh`（在 WSL 里运行）：主机即可跑，不需设备。
 - 启动信任模块：把 `ipa.py module` 产出的模块放到固件 `OUT_DIR/apps.trustcache`，
   `build.sh` 会并入启动镜像，内核日志出现 “loaded external trust cache module: 3”。
-- 完整“装上并出现在主屏幕”：需要 MacBook 构建的数据卷（`make-data.sh`）+ 设备上的安装器/挂钩，
-  本分支尚未验证（见报告的待办步骤）。
+- 完整“装上并出现在主屏幕”：需要 MacBook 构建的数据卷（`make-data.sh`）和设备上的安装器、挂钩，还没有验证。
