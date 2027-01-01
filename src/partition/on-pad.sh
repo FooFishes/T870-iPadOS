@@ -102,7 +102,7 @@ ready() { # 与制定方案时一致，可以缩小
 
 # 平板的 4.19 内核缩小 f2fs 后，检查点的 SIT 日志里可能留下指向已删除区段的空记录，重启后挂载失败
 # （dmesg：Wrong journal entry on segno …）。fsck.f2fs 对它只提示 build_sit_entries: segno(…) is invalid，仍然返回 0，
-# 所以要看输出的内容，再实际挂载一次。处理经过见 PROGRESS.md；没有核实那些记录指向什么之前不要清除
+# 所以要看输出的内容，再实际挂载一次。处理经过见 docs/history.md；没有核实那些记录指向什么之前不要清除
 sound() {
   command -v fsck.f2fs > /dev/null || stop "没有 fsck.f2fs，不能检查文件系统，这次没有改分区表"
   fsck.f2fs --dry-run "$user" > fsck.txt 2>&1 || stop "fsck 报告错误，见 fsck.txt，这次没有改分区表"
